@@ -1,0 +1,203 @@
+{# Report card (DESIGN §1.3 step 3 / §6.1 / §1B): the IntakeReport rendered as the 3-layer
+   host / guest / network sections + entry point + fidelity risks + suggestions. ``manifest`` is the
+   IntakeReport model dumped to JSON (a dict); ``runbook`` + ``suggestions`` are the other artifacts.
+   No further polling — this fragment replaces the live view and the loop stops. #}
+{% set ep = manifest.entry_point %}
+{% set layers = manifest.layers or {} %}
+{% set host = layers.host or {} %}
+{% set guest = layers.guest or {} %}
+{% set network = layers.network or {} %}
+{% set inv = manifest.investigation or {} %}
+{% set g = inv.grounding or {} %}
+<div class="report">
+  <header class="report-head">
+    <h2>{{ manifest.verdict or "Analysis report" }}</h2>
+    <p class="badges">
+      <span class="badge status-{{ status }}">{{ status }}</span>
+      <span class="badge">confidence: {{ manifest.confidence or "?" }}</span>
+      {% if manifest.work_kind %}<span class="badge">{{ manifest.work_kind }}</span>{% endif %}
+    </p>
+  </header>
+
+  {# Investigation — the agentic analyst's deliverable: what the work IS, its crucial parts, and
+     every network endpoint judged generically. This is the headline of the new pipeline. #}
+  {% if inv.what_it_is or inv.components %}
+  <section class="investigation">
+    <h3>Investigation <span class="muted">(analyst)</span></h3>
+    {% if inv.what_it_is %}<p>{{ inv.what_it_is }}</p>{% endif %}
+    {% if inv.runtime %}<p><strong>Runtime:</strong> {{ inv.runtime }}</p>{% endif %}
+    <p class="badges">
+      <span class="badge">{{ "complete" if inv.complete else "incomplete" }}{% if inv.partial %} · partial{% endif %}</span>
+      <span class="badge">citations ok: {{ g.citations_valid if g.citations_valid is not none else "?" }}</span>
+      <span class="badge">hallucinated: {{ (g.citations_hallucinated or []) | length }}</span>
+    </p>
+    {% if inv.components %}
+    <table class="components">
+      <thead><tr><th>component</th><th>role</th><th>evidence</th></tr></thead>
+      <tbody>
+        {% for c in inv.components %}
+        <tr>
+          <td>{{ c.name }}</td>
+          <td>{{ c.role }}{% if c.summary %} — {{ c.summary }}{% endif %}</td>
+          <td>{% for e in (c.evidence or [])[:4] %}<code>{{ e }}</code><br>{% endfor %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+    {% if inv.unknowns %}
+    <p class="muted">Flagged unknowns:</p>
+    <ul>{% for u in inv.unknowns %}<li>{{ u }}</li>{% endfor %}</ul>
+    {% endif %}
+    {% if inv.unexplored %}
+    <p class="muted">Deliberately unexplored:</p>
+    <ul>{% for u in inv.unexplored %}<li>{{ u }}</li>{% endfor %}</ul>
+    {% endif %}
+  </section>
+  {% endif %}
+
+  {# Entry point — authority is deterministic (DESIGN §3, Part B #2). #}
+  <section class="entry-point">
+    <h3>Entry point</h3>
+    {% if ep %}
+      <p><code>{{ ep.path }}</code> — {{ ep.kind }}
+         <span class="badge authority-{{ ep.authority }}">{{ ep.authority }}</span>
+         <span class="badge">confidence: {{ ep.confidence }}</span></p>
+      {% if ep.evidence %}<p class="muted">{{ ep.evidence }}</p>{% endif %}
+    {% else %}
+      <p class="muted">Unresolved.</p>
+    {% endif %}
+  </section>
+
+  {# Behavior map — the SEMANTIC "how it works together" picture a researcher reads first.
+     Rendered client-side by mermaid (index.html drives it on htmx:afterSwap). The structural
+     run graph rides in a <details> below it. #}
+  {% if behavior_diagram or run_diagram %}
+  <section class="diagrams">
+    <h3>How it works together</h3>
+    {% if behavior_diagram %}
+    <figure class="diagram">
+      <figcaption>Behavior map — components, behaviours, assets, endpoints (<code>!</code> = observed running, <code>?</code> = conflict).</figcaption>
+      <div class="mermaid">{{ behavior_diagram }}</div>
+    </figure>
+    {% endif %}
+    {% if run_diagram %}
+    <details class="diagram-run">
+      <summary>Structural run graph</summary>
+      <figure class="diagram">
+        <div class="mermaid">{{ run_diagram }}</div>
+      </figure>
+    </details>
+    {% endif %}
+  </section>
+  {% endif %}
+
+  {# The 3 conservation layers (DESIGN §1B). #}
+  <section class="layers">
+    <article class="layer host">
+      <h3>Host / machine</h3>
+      <ul>
+        <li>Base OS: {{ host.base_os or "?" }}</li>
+        <li>Arch: {{ host.arch or "?" }}</li>
+        <li>Display: {{ host.display or "?" }}</li>
+        <li>Resolution: {{ host.resolution or "?" }}</li>
+      </ul>
+    </article>
+
+    <article class="layer guest">
+      <h3>Guest / application</h3>
+      <ul>
+        <li>Runtime: {{ (guest.runtime or []) | join(", ") or "?" }}</li>
+        <li>Entry point: <code>{{ guest.entry_point or "?" }}</code></li>
+      </ul>
+      {% if guest.dependency_graph %}
+      <p class="muted">Dependencies:</p>
+      <ul class="deps">
+        {% for dep in guest.dependency_graph %}
+        <li><code>{{ dep["from"] }}</code> needs {{ dep.needs | join(", ") }} — {{ dep.status }}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </article>
+
+    <article class="layer network">
+      <h3>Network / service</h3>
+      {% if network.endpoints %}
+      <ul>
+        {% for e in network.endpoints %}
+        <li>{{ e.url }}{% if e.origin %} <span class="badge">{{ e.origin }}</span>{% endif %}
+            — {{ e.status }} → {{ e.handling }}</li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p class="muted">No outbound endpoints detected.</p>
+      {% endif %}
+    </article>
+  </section>
+
+  {# Fidelity risks — identity-defining experiential properties (DESIGN §6.1 Part B #1). #}
+  <section class="fidelity">
+    <h3>Fidelity risks</h3>
+    {% if manifest.fidelity_risks %}
+    <ul>
+      {% for fr in manifest.fidelity_risks %}
+      <li><span class="badge layer-{{ fr.layer }}">{{ fr.layer }}</span>
+          <strong>{{ fr.property }}</strong> — {{ fr.note }}
+          {% if fr.verify_in_rvmc %}<span class="badge">verify in rvmc</span>{% endif %}</li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="muted">None recorded.</p>
+    {% endif %}
+  </section>
+
+  {# Suggestions — base-VM + tool set (DESIGN §6.3). #}
+  {% if suggestions %}
+  <section class="suggestions">
+    <h3>Suggestions</h3>
+    {% set base = suggestions.suggested_base_vm or {} %}
+    <p>Base VM: <strong>{{ base.pick or "?" }}</strong>
+       {% if base.alternatives %}(alt: {{ base.alternatives | join(", ") }}){% endif %}</p>
+    {% if suggestions.suggested_tools %}
+    <ul class="tools">
+      {% for t in suggestions.suggested_tools %}
+      <li><code>{{ t.tool_id }}</code> — {{ t.why }} <span class="muted">[{{ t.match }}]</span></li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
+  {% endif %}
+
+  {# Revival runbook — the ordered env-construction plan (DESIGN §6.2), collapsed. #}
+  {% if runbook and (runbook.steps or runbook.verify) %}
+  <details class="runbook">
+    <summary>Revival runbook ({{ (runbook.steps or []) | length }} step(s))</summary>
+    {% if runbook.steps %}
+    <ol>
+      {% for s in runbook.steps %}
+      <li><span class="badge layer-{{ s.layer }}">{{ s.layer }}</span> {{ s.text }}
+          {% if s.note %}<span class="muted">— {{ s.note }}</span>{% endif %}</li>
+      {% endfor %}
+    </ol>
+    {% endif %}
+    {% if runbook.verify %}
+    <p class="muted">Verify in rvmc:</p>
+    <ul>{% for v in runbook.verify %}<li>{{ v.text }}</li>{% endfor %}</ul>
+    {% endif %}
+  </details>
+  {% endif %}
+
+  {# Phase trace, collapsed (transparency — DESIGN §6.1 footer). #}
+  {% if manifest.phase_trace %}
+  <details class="phase-trace">
+    <summary>Phase trace ({{ manifest.phase_trace | length }} steps)</summary>
+    <ol>
+      {% for line in manifest.phase_trace %}<li>{{ line }}</li>{% endfor %}
+    </ol>
+  </details>
+  {% endif %}
+
+  <p class="actions">
+    <a href="/jobs/{{ job_id }}/artifacts">Download artifacts (KB · Runbook · Suggestions)</a>
+  </p>
+</div>

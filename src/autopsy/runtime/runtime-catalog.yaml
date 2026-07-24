@@ -1,0 +1,1129 @@
+# runtime-catalog.yaml — the data-driven RUNTIME MODULE catalog for artwork-autopsy
+#
+# WHAT THIS IS
+#   The "supply-the-engine" mapping (DESIGN §3A / playbook `supply_the_engine`) made into DATA.
+#   Each entry is a RUNTIME MODULE: a self-contained expert a dispatcher loads once its `matches`
+#   fires. It bundles DETECTION (ext/magic/container/embedded-strings) + a runtime-specific
+#   ANALYSIS PLAN (which decompiler/dumper to run, what to extract) + an ORDERED ENV RECIPE
+#   (the conservation runbook: base-OS era → install player → deps → config) + the modern
+#   RE-RUNNER + identity-defining FIDELITY notes + the runtime's known (dead) network ENDPOINTS.
+#
+# HOW IT'S CONSUMED  (see runtime-detection-design.md + runtime-modules-design.md)
+#   detect_runtime walks the catalog in LAYERED order (declared → ext → magic → container →
+#   embedded-string), loads ALL modules whose `matches` fires (multi-runtime is normal:
+#   a Java/QuickTime work = java + quicktime), and emits guest `runtime` findings + a `runtime-suggestion`
+#   per module. The graph projection then unions the modules' analysis plans, MERGES their
+#   env_recipes into one runbook, and combines fidelity + endpoints. Unmatched formats fall to
+#   the `_fallback` AI module (open-world tail → flag needs-human, never force a wrong guess).
+#
+# IT IS DATA, NOT CODE  (charter: catalogs/playbooks are config). Conservators extend it as the
+#   collection's "zoo" grows; the approach compounds instead of resetting per artwork.
+#
+# FIELD SCHEMA (every entry)
+#   name              human label of the runtime
+#   id                stable module id (dispatch key; also the declared-runtime alias target)
+#   aliases           strings a HUMAN/KB "declared runtime" may use → routes straight to this module
+#   layer             primary conservation layer (DESIGN §1B): host|guest|network
+#   extensions        [".ext", ...]  — cheap first-pass signal (low confidence alone)
+#   magic_bytes       [{offset, hex, ascii, note}] — byte signatures (high confidence)
+#   container         structural signals (RIFF chunks, ZIP members, PE dirs, atom 4ccs)
+#   embedded_strings  ASCII/import signatures that pin a PACKAGED projector/runtime EXE
+#   pronom            PUID(s) where they exist (many legacy-art formats have none)
+#   confidence        confidence of a *positive* match on the STRONGEST signal present
+#   era_os_hint       era → base-OS class (feeds suggestions.base_vm)
+#   analysis_plan     runtime-specific deep-read: {tool, extract:[...]} — NOT generic
+#   env_recipe        ORDERED steps to actually RUN it (base_os, then install/config) — the runbook
+#   re_runner         {modern:[...], original:[...]} engines (Ruffle/DirPlayer/X_ITE/CheerpJ/…)
+#   fidelity_notes    identity-defining experiential risks for THIS runtime (variable-media)
+#   known_endpoints   the runtime's known (now-dead) servers → network layer / wayback proxy
+#   notes             caveats / disambiguation
+
+version: 2
+schema: runtime-module/v2
+
+# ───────────────────────────────────────────────────────────────────────────────────────────
+#  DECLARED-RUNTIME ROUTING (dispatch input, not a module)
+#  If the conservator's JobContext.runtime or the KB description names a runtime, the dispatcher
+#  matches it against every module's `aliases` (case-insensitive substring) and loads THAT module
+#  directly — detection then only CONFIRMS/REFINES. Undeclared works fall back to auto-detection.
+# ───────────────────────────────────────────────────────────────────────────────────────────
+
+modules:
+
+  # ═══════════════════════════════════════════ DIRECTOR / SHOCKWAVE ═══════════════════════════
+  - name: Macromedia/Adobe Director & Shockwave
+    id: director
+    aliases: [director, shockwave, macromedia director, lingo, dcr, dxr, dir]
+    layer: guest
+    extensions: [".dir", ".dxr", ".dcr", ".cst", ".cxt", ".cct", ".x32", ".x16"]
+    magic_bytes:
+      - {offset: 0, hex: "52 49 46 58", ascii: "RIFX", note: "RIFF-like container, BIG-endian (PPC/Mac authoring lineage)"}
+      - {offset: 0, hex: "58 46 49 52", ascii: "XFIR", note: "byte-reversed: LITTLE-endian on-disk form (Win/Intel). In XFIR every 4cc is also byte-reversed."}
+    container:
+      header: "[magic(4)][int32 len-8 in container endianness][codec 4cc @ offset 8]"
+      codec_4cc:    # the 4cc at offset 8 decides DIR vs cast vs compressed (BE form shown; XFIR stores reversed)
+        - {cc: "MV93", hex: "4D 56 39 33", means: "movie (uncompressed)",        ext: ".dir/.dxr"}
+        - {cc: "MC95", hex: "4D 43 39 35", means: "external cast",                ext: ".cst/.cxt"}
+        - {cc: "FGDM", hex: "46 47 44 4D", means: "Afterburner compressed MOVIE", ext: ".dcr",  note: "strongest signature; PRONOM fmt/486"}
+        - {cc: "FGDC", hex: "46 47 44 43", means: "Afterburner compressed CAST",  ext: ".cct"}
+        - {cc: "APPL", hex: "41 50 50 4C", means: "projector wrapper (movie embedded in EXE/Mac app)", ext: "inside .exe / Mac app"}
+      chunk_spine: ["imap (69 6D 61 70)", "mmap (6D 6D 61 70)", "KEY* (4B 45 59 2A)", "CASt", "VWSC", "Lscr/Lctx (Lingo bytecode)"]
+      afterburner_spine: ["Fver", "Fcdr", "ABMP (zlib resource map)", "FGEI", "zlib-compressed blobs"]   # FGDM/FGDC have no plain mmap
+    embedded_strings:   # how to tell a Director PROJECTOR .exe from a generic PE
+      projector_movie_marker: ["XFIR....LPPA", "RIFX....APPL"]   # whole-file scan; APPL/LPPA codec = projector. DEFINITIVE.
+      dlls:    ["IML32.DLL", "DIRAPI.DLL", "Proj.dll", "lingo"]
+      strings: ["Macromedia", "Director Player", "Shockwave", "Lingo", "XtraInfo", "Xtras", "*.x32"]
+    pronom:
+      - {puid: "x-fmt/341", desc: "Director movie (PC)"}
+      - {puid: "fmt/317",   desc: "Director movie (Macintosh)"}
+      - {puid: "fmt/486",   desc: "Director Compressed Resource (.dcr/.cct)", mime: "application/x-director"}
+    confidence: high     # codec-4cc match @offset 8 is decisive; ext alone = medium
+    era_os_hint:
+      eras:
+        - {era: "D4 1996",        os: "win3.1/95 + classic Mac OS"}
+        - {era: "D6-D8.5 1997-2001", os: "win98/2000/xp + Mac OS 8/9"}
+        - {era: "MX/MX2004 2002-2004", os: "windows-xp + Mac OS X"}
+      base_vm: windows-xp     # default Win-XP-class for the typical late-90s/2000s CD-ROM Director work
+    analysis_plan:
+      - {tool: "ProjectorRays", action: "decompile", extract: ["Lingo source", ".dcr/.dxr → .dir", "cast structure"], url: "https://github.com/ProjectorRays/ProjectorRays"}
+      - {tool: "director-files-extract", action: "carve projector EXE", extract: ["embedded movies/casts via APPL scan"], url: "https://github.com/n0samu/director-files-extract"}
+      - {tool: "DirectorCastRipper", action: "export assets", extract: ["images", "sounds", "scripts"], url: "https://github.com/n0samu/DirectorCastRipper"}
+    env_recipe:
+      - {layer: host,  step: "Provision a Win-XP-class VM (Win98/2000/XP per era hint) — or SheepShaver for a Mac projector."}
+      - {layer: guest, step: "Install the matching Shockwave/Director Player runtime IN THE VM (EOL 2019 — use an archived installer)."}
+      - {layer: guest, step: "Place any Xtras/ folder beside the projector (DLLs the movie links: IML32/DIRAPI/custom Xtras)."}
+      - {layer: guest, step: "Launch the projector .exe (or the .dcr via the period browser+Shockwave plugin). Original assets stay untouched."}
+      - {layer: guest, step: "ALT modern path: run via DirPlayer (Rust/WASM) or ScummVM Director engine — best-effort, test per title."}
+    re_runner:
+      modern:   ["DirPlayer (igorlira/dirplayer-rs, Rust/WASM, runs Lingo; v0.6.0 2026)", "ScummVM Director engine (D2-D11, ~1595 titles)"]
+      original: ["Shockwave Player (EOL 2019) in a period browser/VM", "Director projector in a period Windows/Mac VM"]
+      decompile_only: ["ProjectorRays (.dcr/.dxr → .dir + Lingo; does NOT run)"]
+    fidelity_notes:
+      - {layer: guest, risk: "frame-rate/tempo timing — playback speed = min(tempo, render cost, CPU); runs TOO FAST on modern CPUs (pacing IS the work)."}
+      - {layer: host,  risk: "stage size / scaling / aspect — fixed authored pixel dims; rescaling alters composition."}
+      - {layer: host,  risk: "if fullscreen: CRT-vs-LCD look (palette, dithering tuned for phosphor)."}
+    known_endpoints:
+      - {host: "download.macromedia.com",  use: "Director Xtras on-demand auto-download + Shockwave CABs", status: "dead → wayback/pywb proxy"}
+      - {host: "fpdownload.macromedia.com", use: "Shockwave/Flash component CABs", status: "dead"}
+    notes: >
+      Folklore "PC=RIFX, Mac=XFIR" is BACKWARDS in many sources — endianness tracks the authoring
+      CPU, not Win-vs-Mac. Treat both magics as "a Director container"; decide format from the
+      offset-8 codec. .dxr/.cxt share .dir/.cst codecs (difference = protection flag + stripped
+      Lingo). .x32/.x16 are PE DLLs (Xtras), NOT RIFX — identify by MoaCreateInstance export + Xtras/ dir.
+    investigation_hints: >
+      The behaviour lives in the Lingo cast scripts — read the decompiled .ls files under
+      analysis/director/*/prays/ (only MCsL-listed casts are trustworthy in --dump-json output).
+      Follow "go to movie"/"play movie" chains between .dir/.dxr files for the boot chain, and
+      external-cast (.cst/.cxt) references for assets. Network idioms: the net-Lingo verbs
+      (getNetText/gotoNetPage/postNetText) and the Multiuser Xtra (connectToNetServer) — check
+      whether a URL is a literal or assembled with & / && concatenation. Xtras/ DLLs name the
+      required plugin surface, not the artwork logic.
+
+  # ═══════════════════════════════════════════ FLASH ═══════════════════════════════════════════
+  - name: Adobe/Macromedia Flash
+    id: flash
+    aliases: [flash, swf, shockwave flash, actionscript, futuresplash]
+    layer: guest
+    extensions: [".swf", ".spl", ".flv", ".fla"]
+    magic_bytes:
+      - {offset: 0, hex: "46 57 53", ascii: "FWS", note: "SWF uncompressed; byte3 = version; bytes4-7 = filelength LE"}
+      - {offset: 0, hex: "43 57 53", ascii: "CWS", note: "SWF zlib (SWF6+/FP6+)"}
+      - {offset: 0, hex: "5A 57 53", ascii: "ZWS", note: "SWF LZMA (SWF13+/FP11+); bytes8-11 = compressed len LE"}
+      - {offset: 0, hex: "46 4C 56", ascii: "FLV", note: "Flash Video (BIG-endian header), byte3=01, DataOffset=9"}
+    container:
+      swf_header: "[FWS|CWS|ZWS][version u8 @3][filelength u32 LE @4]"
+      version_gate: "version byte @3 ≤8 → AVM1 (AS1/2, Ruffle-strong); ≥9 → may be AVM2 (AS3, Ruffle-partial)"
+      fla_pre_cs5: "OLE2 compound file (magic D0 CF 11 E0 A1 B1 1A E1) — authoring source, not playable"
+      fla_cs5_xfl: "ZIP (PK 03 04) with DOMDocument.xml / LIBRARY/ — authoring source, not playable"
+    embedded_strings:   # Flash projector .exe = standalone player + appended SWF
+      projector_trailer: {at: "EOF-8", hex: "56 34 12 FA", value: "0xFA123456 LE; next u32 = appended SWF length; SWF starts at filesize-swflen"}
+      strings: ["Adobe Flash Player", "Macromedia Flash Player", "fpdownload.macromedia.com", "*_win_sa.exe"]
+    pronom:
+      - {puid: "fmt/104..fmt/110", desc: "Flash 1..7 (per-version; key off FWS/CWS + version byte @3)"}
+      - {puid: "fmt/505", desc: "Flash 8"}
+      - {puid: "fmt/757..fmt/775", desc: "Flash 11..29"}
+      - {puid: "x-fmt/382", desc: "FLV (NB: fmt/382 without x- is FoxPro, unrelated)"}
+    confidence: high
+    era_os_hint:
+      eras:
+        - {era: "FutureSplash 1996 / AVM1 v1-8 1996-2006", os: "any (browser plugin era); Ruffle clean"}
+        - {era: "AVM2 v9-13 (AS3/Stage3D) 2007-2013", os: "any; Ruffle partial — test per title"}
+      base_vm: any-browser    # Flash is OS-agnostic; prefer Ruffle, fall back to period browser+plugin VM
+    analysis_plan:
+      - {tool: "JPEXS FFDec", action: "decompile", extract: ["ActionScript 1/2/3 source", "P-code", "all assets (sprites/shapes/images/sounds/fonts/text)", "external URL refs"], url: "https://github.com/jindrapetrik/jpexs-decompiler"}
+      - {tool: "swftools (swfdump/swfextract)", action: "dump+extract", extract: ["tag structure", "AS disasm", "embedded media"], url: "https://github.com/swftools/swftools"}
+    env_recipe:
+      - {layer: guest, step: "PREFERRED modern: load the .swf in Ruffle (native or WASM). Check version byte: ≤8 (AVM1) plays cleanly; ≥9 (AVM2/AS3) test per title."}
+      - {layer: host,  step: "If Ruffle insufficient (AS3/Stage3D edge): provision a period browser VM (or use the standalone Flash Player projector, last 32.0.0.x, from archive/shockpkg)."}
+      - {layer: network, step: "Block Flash phone-home (a 2021 kill-switch time-bomb exists); rewrite fpdownload.macromedia.com → wayback/pywb."}
+      - {layer: guest, step: "For a projector .exe: verify the 0xFA123456 EOF-8 trailer; run as standalone — assets untouched."}
+    re_runner:
+      modern:   ["Ruffle (AVM1 ~99% lang/82% API; AVM2 ~90% lang/79% API — test per title)"]
+      original: ["Flash Player standalone projector (32.0.0.x) via shockpkg/Internet Archive, or under Wine"]
+    fidelity_notes:
+      - {layer: guest, risk: "frame-rate-coupled timing (same Director tempo issue) — pacing/rhythm is the work."}
+      - {layer: host,  risk: "stage scaling / non-integer pixel doubling blurs crisp vector/raster aesthetic."}
+      - {layer: guest, risk: "AVM2/AS3 + Stage3D titles only partially reproduced by Ruffle — flag, verify in rvmc."}
+    known_endpoints:
+      - {host: "fpdownload.macromedia.com", use: "Flash auto-update masterversion.xml + installers", status: "dead/kill-switched → proxy"}
+      - {host: "fpdownload2.macromedia.com", use: "swflash.cab express-install / version-gate", status: "dead"}
+    notes: ".spl (FutureSplash) shares FWS magic — distinguish by ext + low version byte + MIME application/futuresplash."
+    investigation_hints: >
+      The logic is the ActionScript — read the decompiler export (analysis/flash/): frame scripts
+      on the main timeline drive the pacing, button/clip handlers (on(release), onClipEvent) hold
+      the interaction. Network idioms: getURL/loadMovie/loadVariables/XML.load in AS1/2,
+      URLLoader/URLRequest/Socket in AS3 — check literal vs concatenated URLs, and variables
+      injected from the embedding page via FlashVars/_root. The version byte (≤8 AVM1 vs ≥9 AVM2)
+      decides Ruffle fidelity; frame-rate-coupled timing is identity-defining, so note the header
+      frame rate against any timing-sensitive script.
+
+  # ═══════════════════════════════════════════ AUTHORWARE ═══════════════════════════════════════
+  - name: Macromedia/Adobe Authorware
+    id: authorware
+    aliases: [authorware, aware, a7r, aam, shockwave for authorware]
+    layer: guest
+    extensions: [".a7r", ".a7p", ".a6p", ".a5p", ".a4p", ".a3w", ".aam", ".aas", ".aab", ".a7l", ".a5l"]
+    magic_bytes:
+      - {offset: 0, hex: "76 65 72 20", ascii: "ver ", note: "ONLY documented Authorware signature: the .aam web MAP (text). Followed by get/put + 'seg all <file>.aas <off> <len>' lines."}
+    container:
+      binary_pieces: "UNDOCUMENTED — .a*p/.a*r/.aas/.aab binary headers have NO public byte signature (PRONOM/JustSolve blind)."
+      aam_grammar: "ASCII 'ver ' @0 → 'get .' → 'put DOWNLOAD' → 'seg all stanNNNN.aas <offset> <length>' per segment"
+    embedded_strings:   # Authorware projector .exe = piece + runtime engine + appended data blob
+      runtime_exes: ["runa7w32.exe", "runa6w32.exe", "runa5w32.exe", "A4W.EXE", "A3W32.EXE"]
+      strings: ["Authorware", "Macromedia Authorware", "Adobe Authorware", "Macromedia, Inc."]
+      heuristic: "generic PE whose string table has 'Authorware' + a runa?w32 ref + Macromedia copyright + large trailing data blob after PE sections"
+    pronom: []   # NONE exist for any Authorware format. (fmt/2042 for .aab = Android App Bundle — COLLISION, do NOT use.)
+    confidence: low    # only .aam (text) and the projector-EXE string heuristic are reliable; binary pieces are inference-only
+    era_os_hint:
+      eras:
+        - {era: "AW 3-4 1995-1997", os: "win95/98 + classic Mac OS (Mac pieces)"}
+        - {era: "AW 5-7 1998-2004", os: "win98/2000/xp (Windows-only authoring)"}
+      base_vm: windows-xp
+    analysis_plan:
+      - {tool: "text scan", action: "parse .aam map", extract: ["seg list → .aas segments + Xtras the Web Player needs"]}
+      - {tool: "Ghidra / strings", action: "PE string + trailing-blob scan", extract: ["Authorware/runa?w32 markers", "appended packaged-piece offset"]}
+    env_recipe:
+      - {layer: host,  step: "Provision a Win98/2000/XP VM (era hint) — or classic Mac OS for Mac pieces."}
+      - {layer: guest, step: "Install the matching Authorware runtime (runa7w32.exe etc.) OR run the self-contained published .exe directly."}
+      - {layer: guest, step: "Web content (.aam/.aas/.aab): install the Authorware Web Player plug-in (= Shockwave for Authorware, EOL) + a period IE in the VM."}
+      - {layer: network, step: "Serve the .aam-referenced .aas segments locally (they were streamed from the original host)."}
+    re_runner:
+      modern:   []   # HONEST: no modern re-implementation exists. None. period VM only.
+      original: ["original Authorware runtime EXE (matching version) in a period Win/Mac VM", "Authorware Web Player plug-in + period IE (dead)"]
+    fidelity_notes:
+      - {layer: guest, risk: "interaction/branching pacing tuned to period hardware."}
+      - {layer: network, risk: "web-published pieces streamed segments from a now-dead host — must serve locally."}
+    known_endpoints:
+      - {host: "download.macromedia.com", use: "Shockwave-for-Authorware plug-in + Xtras", status: "dead → archived installer"}
+    notes: "Binary magic genuinely undocumented across PRONOM/JustSolve/RE notes. Lean on the .aam text grammar + projector-EXE string heuristic. No re-impl — flag VM-only."
+
+  # ═══════════════════════════════════════════ JAVA ═══════════════════════════════════════════
+  - name: Java (applets + applications)
+    id: java
+    aliases: [java, jvm, applet, jar, java applet, jre, openjdk, processing, j2me, midlet]
+    layer: guest
+    extensions: [".jar", ".class", ".jnlp", ".jad", ".war", ".ear"]
+    magic_bytes:
+      - {offset: 0, hex: "CA FE BA BE", ascii: "(none)", note: "Java .class. bytes4-5=minor, bytes6-7=major (BE). SEE disambiguation vs Mach-O fat below."}
+      - {offset: 0, hex: "50 4B 03 04", ascii: "PK..", note: ".jar = ZIP; identify by META-INF/MANIFEST.MF member"}
+    container:
+      jar: "ZIP containing META-INF/MANIFEST.MF (usually first entry). Manifest 'Main-Class:' → runnable app; 'Class-Path:' → dep jars; no Main-Class + referenced from <applet> → applet pattern. J2ME: MIDlet-1/MIDlet-Name attrs."
+      class_version_table:    # major word @ offset 6-7 (BE) → JDK (see reason/java.py _CLASS_MAJOR_ERA)
+        - {major: 45, jdk: "1.0/1.1 (minor 0 vs 3)"}
+        - {major: 46, jdk: "1.2"}
+        - {major: 47, jdk: "1.3"}
+        - {major: 48, jdk: "1.4"}
+        - {major: 49, jdk: "5"}
+        - {major: 50, jdk: "6"}
+        - {major: 51, jdk: "7"}
+        - {major: 52, jdk: "8"}
+        - {major: 53, jdk: "9"}
+        - {major: 54, jdk: "10"}
+        - {major: 55, jdk: "11"}
+        - {major: 56, jdk: "12"}
+        - {major: 57, jdk: "13"}
+        - {major: 58, jdk: "14"}
+        - {major: 59, jdk: "15"}
+        - {major: 60, jdk: "16"}
+        - {major: 61, jdk: "17"}
+        - {major: 62, jdk: "18"}
+        - {major: 63, jdk: "19"}
+        - {major: 64, jdk: "20"}
+        - {major: 65, jdk: "21"}
+        - {major: 66, jdk: "22"}
+        - {major: 67, jdk: "23"}
+        - {major: 68, jdk: "24"}
+        - {major: 69, jdk: "25"}
+        - {major: 70, jdk: "26"}
+      cafebabe_disambiguation:   # CRITICAL — 0xCAFEBABE is ALSO Mach-O FAT/universal (big-endian)
+        rule: "read BE uint32 @offset 4. Java class = (minor<<16|major) ≥ 45 (shipping JDKs start 45; preview files have minor 0xFFFF → huge). Mach-O fat = nfat_arch, realistically 1-~18. file(1) splits: Mach-O if @4 < 20, Java if @4 > 30. Any threshold in 18..43 separates them."
+        mach_o_thin: "single-arch Mach-O uses FEEDFACE/FEEDFACF (not CAFEBABE) — only the FAT flavor collides."
+      web_start: "MANIFEST Application-Name/Permissions/Codebase → Java Web Start era. A .jnlp descriptor (XML) carries codebase=/href=, <application-desc main-class> or <applet-desc>, <j2se version> (pins JRE) and <jar href> deps → deterministic entry verdict + dead codebase endpoint. java.applet REMOVED in JDK 26 → CheerpJ or period browser."
+      midlet: "MANIFEST MIDlet-1/MIDlet-Name/MicroEdition-Profile → J2ME/MIDP suite → microemulator."
+      signing: "META-INF/*.SF + *.RSA/*.DSA/*.EC (PKCS#7) → signed jar; extract signer CN + validity, flag expired / weak-alg (MD5/SHA1/DSA). Signing records provenance + tamper surface; does not affect runnability."
+      native_libs: "bundled .dll/.so/.jnilib/.dylib (JNI) → PE Machine / ELF EI_CLASS / Mach-O cputype → 32 vs 64-bit → PINS the JRE bitness (a 32-bit native lib needs a 32-bit JRE)."
+    embedded_strings:
+      html_embed: ["<applet code=\"X.class\" archive=\"x.jar\">", "<object classid=\"clsid:8AD9C840-044E-11D1-B3E9-00805F499D93\"> (Java plug-in CLSID)", "<embed type=\"application/x-java-applet\">"]
+      web_start: ["Application-Name:", "Permissions:", "Codebase: (MANIFEST → Web Start)", "*.jnlp <application-desc>/<applet-desc>/<j2se version>"]
+      midlet: ["MIDlet-1:", "MIDlet-Name:", "MicroEdition-Profile:"]
+      signing: ["META-INF/*.SF", "META-INF/*.RSA / *.DSA / *.EC (PKCS#7 block; CN + validity, flag expired/weak-alg)"]
+      native_libs: ["bundled *.dll/*.so/*.jnilib/*.dylib (JNI) → arch/bitness → JRE bitness pin"]
+      obfuscation: ["1-char class names", "no SourceFile / LineNumberTable attribute", "ProGuard / Allatori / Zelix KlassMaster / yGuard markers"]
+    pronom:
+      - {puid: "fmt/415",   desc: "Java compiled class"}
+      - {puid: "x-fmt/412", desc: "JAR (also matches ZIP x-fmt/263; promoted on META-INF/MANIFEST.MF)"}
+    confidence: high     # CAFEBABE (disambiguated) + JAR manifest are decisive
+    era_os_hint:
+      eras:
+        - {era: "applet major 45-48, 1997-2005", os: "any (JVM); browser era → period IE/Netscape + Java plug-in"}
+        - {era: "desktop major 49-52, 2005-2017", os: "any"}
+      base_vm: any        # JVM is OS-agnostic BY DEFAULT; but two things PIN a period Windows base:
+      # OS-PINNING RULES (override base_vm:any → a period Windows VM):
+      #  1. Bundled Windows JNI (native *.dll, PE 32-bit) → the artwork calls into Win32 → base_vm
+      #     windows-2000/xp (a 32-bit period JRE + the DLL's era Windows). 64-bit JNI → xp-x64/win7.
+      #  2. An applet/app pinned to Java <=1.4 (class major <=48) is a late-90s/early-2000s work whose
+      #     visual identity (AWT/Swing L&F, fonts) is the WIN2000-era JVM → base_vm windows-2000.
+      #  3. Applet needing the NPAPI Java plug-in in a period browser → base_vm windows-2000/xp.
+      # JRE<->OS SUPPORT MATRIX (which period JRE actually installs on which base — the load-bearing pin):
+      #   Java 1.1-1.4  -> Win9x / NT4 / Windows 2000        (base_vm: windows-2000)
+      #   Java 5 (1.5)  -> Windows 2000 SP4 / XP             (windows-2000 ok)
+      #   Java 6 early  -> Windows 2000 SP4 / XP; Java 6 LATE (6u25+, incl. 6u45) -> XP+ (NOT Win2000)
+      #   Java 7        -> Windows XP+                       (base_vm: windows-xp)
+      #   Java 8        -> Windows XP SP3+ (DROPPED Win2000) (windows-xp, NOT windows-2000)
+      # => "runs on win2k as a java blob": expect class major <=49 (Java <=5) and/or Win32 JNI; run it on
+      #    the win2000 golden with a Java 1.4/5 (or early-6) JRE. Java 8u261 (staged) will REFUSE Win2000.
+    analysis_plan:
+      - {tool: "java_fingerprint", action: "parse-only fingerprint (worker, no JVM)", extract: ["MANIFEST extras + entry verdict (applet/app/JNLP/MIDlet)", "class min/max major → JDK band", "native-lib arch 32/64 → JRE bitness pin", "signing CN + validity", "obfuscation heuristics", "bundled jars + media assets"]}
+      - {tool: "manifest parse", action: "read META-INF/MANIFEST.MF", extract: ["Main-Class (entry point)", "Class-Path", "MIDlet attrs"]}
+      - {tool: "jdeps", action: "static dependency closure (side-car)", extract: ["media-art framework surface (Java3D/JMF/JOGL/LWJGL/JAI/Processing/Jython/Applet/QTJava)", "native-dep + API-obsolescence notes"]}
+      - {tool: "CFR", action: "decompile (default)", extract: ["modern Java source from old applet jars → analysis/java/<artifact>/src/"], url: "https://github.com/leibnitz27/cfr"}
+      - {tool: "Vineflower", action: "decompile (modern Fernflower fork)", extract: ["Java source (second reading) → src-vineflower/"], url: "https://github.com/Vineflower/vineflower"}
+      - {tool: "Procyon", action: "decompile", extract: ["Java source (strong on old constructs) → src-procyon/"], url: "https://github.com/mstrobel/procyon"}
+      - {tool: "JADX", action: "decompile (if obfuscated)", extract: ["deobfuscated source → src-jadx/", "URLs / referenced resources"], url: "https://github.com/skylot/jadx"}
+      - {tool: "Krakatau", action: "disassemble (last resort)", extract: ["raw bytecode when source decompile fails / obfuscated → disasm/"], url: "https://github.com/Storyyeller/Krakatau"}
+    outputs:
+      report: "analysis/java/<artifact>/java-report.json — manifest, entry-point verdict, class min/max, signing, obfuscation, native-lib inventory+arch, jdeps closure, frameworks+native needs, dead endpoints"
+      sources: "analysis/java/<artifact>/{src (CFR), src-vineflower, src-procyon, src-jadx (if obfuscated), disasm (Krakatau)}"
+      required_jre_verdict: "JDK from class band + 32/64 bitness from native libs + applet/Web-Start note (java.applet REMOVED in JDK 26 → CheerpJ / period JRE)"
+      run_recipe_hints: "java -jar <name> | java -cp <name> <Main-Class> | CheerpJ (applet/Web Start) | J2ME emulator (MIDlet); native libs on java.library.path"
+    env_recipe:
+      - {layer: guest, step: "Read MANIFEST.MF Main-Class (deterministic entry point) — that's the launch target."}
+      - {layer: guest, step: "Pin the JRE version from the contained .class major bytes; install that OpenJDK in the VM (or CheerpJ for browser replay)."}
+      - {layer: guest, step: "APPLICATION: java -jar <name>.jar (or java <Main-Class>)."}
+      - {layer: host,  step: "APPLET: period IE/Netscape + NPAPI Java plug-in in a Win-XP/7 VM — OR CheerpJ 4.x Applet Runner in a modern browser (no plugin)."}
+      - {layer: network, step: "Applet codebase/archive jars + any backend resolve to the original (dead) host → wayback/pywb proxy."}
+    re_runner:
+      modern:   ["CheerpJ 4.x (full OpenJDK→WASM in browser; first-class applet + Web Start support)"]
+      original: ["OpenJDK/Oracle JRE (pinned version) in a VM; for applets a period browser + Java plug-in (NOTE: java.applet REMOVED in JDK 26, March 2026 — no current JRE runs applets)"]
+    fidelity_notes:
+      - {layer: guest, risk: "AWT/Swing look-and-feel + font-metric drift across JRE versions — where the GUI is the work, the image changes."}
+      - {layer: network, risk: "SecurityManager + network removed in modern Java; networked applets break → pinned period JRE in emulation."}
+    known_endpoints:
+      - {host: "java.com / javadl.oracle.com", use: "JRE/plug-in auto-download (deployJava.js / <object>)", status: "legacy plug-in path dead → proxy"}
+      - {host: "(per-artwork) original applet codebase/archive host", use: "jars + backend", status: "dead → serve original page host from archive"}
+    notes: "0xCAFEBABE/Mach-O-fat collision is the key gotcha — always check the @4 uint32 before declaring Java."
+    investigation_hints: >
+      Start from the manifest's Main-Class (or the page's <applet code=> class) and read the
+      decompiled sources under analysis/java/ — behaviour clusters in the entry class, its event
+      listeners/threads, and the paint()/run() loops. Network reach hides behind java.net
+      (URL/URLConnection/Socket), JMF/javax.sound streaming, and applet-relative
+      getDocumentBase()/getCodeBase() fetches — URLs are often assembled by string concatenation,
+      not stored as literals. Bundled JNI libraries (.dll/.so/.jnilib) pin OS + bitness and mark
+      native seams the decompile cannot see; for obfuscated jars fall back to string constants and
+      the disassembly.
+
+  # ═══════════════════════════════════════════ QUICKTIME ═══════════════════════════════════════
+  - name: Apple QuickTime
+    id: quicktime
+    aliases: [quicktime, mov, qt, qtvr, sorenson, qdesign]
+    layer: guest
+    extensions: [".mov", ".qt", ".qtl"]
+    magic_bytes:
+      - {offset: 4, hex: "6D 6F 6F 76", ascii: "moov", note: "classic QT: top-level atom 4cc @4 (no ftyp). Also mdat/cmov/pnot/skip/free/wide before moov."}
+      - {offset: 4, hex: "66 74 79 70 71 74 20 20", ascii: "ftyp qt  ", note: "ftyp + brand 'qt  ' (qt+2 spaces) = QuickTime (vs isom/mp41/mp42 = MP4, NOT the QT runtime)"}
+    container:
+      atom_structure: "[size u32 BE][type 4cc]; size 1 → 64-bit ext size; size 0 → to EOF. Top-level: ftyp/moov/mdat/free/skip/wide/pnot/udta/uuid."
+      ftyp_brands: {quicktime: "'qt  ' → x-fmt/384", mp4: "'isom'/'iso2'/'mp41'/'mp42' → ISO-BMFF, different runtime"}
+      runtime_pinning_codecs:   # which CODEC inside stsd pins the QuickTime RUNTIME (not just any player)
+        needs_quicktime: ["SVQ1", "SVQ3 (Sorenson Video, ~1998-2005)", "QDM2/QDMC (QDesign Music — weak FOSS decode)", "rpza", "smc (Apple)"]
+        ffmpeg_suffices: ["cvid (Cinepak)", "rle  (Animation)", "jpeg (Photo-JPEG)", "mjpa/mjpb"]
+        qtvr: "panorama/object tracks (pano/qtvr) — QuickTime-only; FreePV for panos"
+    embedded_strings:
+      html_embed: ["<embed type=\"video/quicktime\">", "<object classid=\"clsid:02BF25D5-8C17-4B23-BC80-D3488ABDDC6B\"> (QT ActiveX plugin)"]
+      win_app_imports: ["QTMLClient.dll", "QuickTime.qts", "QuickTimeEssentials.qtx"]   # a Win NATIVE app needing the QT runtime
+    pronom:
+      - {puid: "x-fmt/384", desc: "QuickTime movie", mime: "video/quicktime"}
+    confidence: high     # atom 4cc @4 + 'qt  ' brand decisive; codec 4cc decides runtime-vs-transcode
+    era_os_hint:
+      eras:
+        - {era: "moov/mdat-first no-ftyp, pre-2004", os: "Mac OS 9 / early OS X / Win9x QuickTime era"}
+        - {era: "ftyp 'qt  ', QT6.3/7, 2004+", os: "Mac OS X / Windows + QuickTime 7"}
+      base_vm: windows-xp     # for QT-on-Windows artworks; SheepShaver/OS X VM for Mac-only QTVR
+    analysis_plan:
+      - {tool: "MP4Box (GPAC)", action: "atom dump", extract: ["full atom/box tree (-info -diso)", "track/sample tables", "codec 4ccs"], url: "https://github.com/gpac/gpac"}
+      - {tool: "ffprobe", action: "codec id", extract: ["codec_tag_string (SVQ1/SVQ3/rpza/QDM2) → runtime-vs-transcode decision"], url: "https://www.ffmpeg.org/ffprobe-all.html"}
+      - {tool: "exiftool", action: "metadata walk", extract: ["-v3 atom structure", "QT metadata / tooling fingerprint"], url: "https://exiftool.org/"}
+    env_recipe:
+      - {layer: guest, step: "Atom-dump (MP4Box) + codec id (ffprobe). If codec ∈ {cvid,rle,jpeg}: ffmpeg/VLC transcode-for-access suffices."}
+      - {layer: guest, step: "If codec ∈ {SVQ1/SVQ3, QDM2/QDMC} or QTVR: install QuickTime 7 in a period VM (keep OFFLINE — EOL/insecure)."}
+      - {layer: host,  step: "Mac-only QTVR / classic .mov: SheepShaver (Mac OS 9) or an OS X VM."}
+      - {layer: guest, step: "STANDALONE WIN APP importing QTMLClient.dll: install QuickTime-for-Windows runtime in the VM (the app won't launch without it)."}
+    re_runner:
+      modern:   ["ffmpeg/VLC (transcode common codecs to H.264/MP4 for access)"]
+      original: ["QuickTime Player 7 in a Win-XP/7 or Mac OS X VM (Sorenson/QDesign/QTVR)", "FreePV (QTVR panoramas)"]
+    fidelity_notes:
+      - {layer: host,  risk: "codec generational loss — SVQ1/SVQ3/QDM2 are lossy; transcoding stacks a 2nd pass; the codec's artifacts are part of the look."}
+      - {layer: host,  risk: "Mac↔PC gamma shift (Mac 1.8 vs Win 2.2) — same file washes out / darkens cross-platform; which gamma is 'correct' is curatorial."}
+    known_endpoints:
+      - {host: "swscan.apple.com / swcdn.apple.com", use: "QuickTime component/codec Software Update", status: "dead → proxy/archived component"}
+      - {host: "apple.com/quicktime", use: "player/component pages", status: "QT-for-Windows discontinued 2016"}
+    notes: "Container is open (ffmpeg parses it); what pins QuickTime is a legacy CODEC dependency. .qtl = small XML media-link telling the QT plugin what to load."
+    investigation_hints: >
+      The codec 4ccs in each track's stsd decide everything — read them from the atom dump, never
+      from the extension: SVQ/QDesign/QTVR pin the QuickTime runtime, cvid/rle/jpeg mean a generic
+      player suffices. Interactivity hides in the NON-video tracks: sprite/wired-action tracks
+      (QuickTime's own event scripting), HREF tracks carrying URLs, text/chapter tracks — a "movie"
+      can be an interactive work. Network references live in HREF tracks, .qtl link files and
+      data-reference atoms pointing off-bundle. Fidelity: Mac-vs-Win gamma and the period codec's
+      own artifacts are part of the look; a transcode stacks a second lossy pass.
+
+  # ═══════════════════════════════════════════ VRML / X3D ═══════════════════════════════════════
+  - name: VRML / X3D (3D web)
+    id: vrml_x3d
+    aliases: [vrml, x3d, cosmo, cosmo player, cortona, blaxxun, wrl, web3d]
+    layer: guest
+    extensions: [".wrl", ".wrz", ".vrml", ".x3d", ".x3dv", ".x3db"]
+    magic_bytes:
+      - {offset: 0, hex: "23 56 52 4D 4C 20 56 31 2E 30 20 61 73 63 69 69", ascii: "#VRML V1.0 ascii", note: "VRML 1.0 (Open Inventor subset)"}
+      - {offset: 0, hex: "23 56 52 4D 4C 20 56 32 2E 30 20 75 74 66 38", ascii: "#VRML V2.0 utf8", note: "VRML97 (VRML 2.0)"}
+      - {offset: 0, hex: "1F 8B", ascii: "(gzip)", note: ".wrz = gzip-compressed VRML; gunzip → #VRML header"}
+      - {offset: 0, hex: "(text)", ascii: "#X3D V3.0 utf8", note: ".x3dv classic-VRML X3D encoding"}
+    container:
+      x3d_xml: "<?xml?> + optional <!DOCTYPE X3D> + root <X3D profile= version=> → .x3d (model/x3d+xml)"
+      x3d_binary: ".x3db = ISO/IEC 24824-1 Fast Infoset (detect by FI header, not an ASCII line)"
+      header_authoritative: "the first-line header (#VRML V2.0 utf8 vs #X3D V3.x utf8) discriminates, NOT the extension (.wrl can hold VRML97-encoded X3D)"
+    embedded_strings:
+      html_embed: ["<embed type=\"model/vrml\">", "<embed type=\"x-world/x-vrml\">", "pluginspage=...cosmo/cortona/blaxxun"]
+    pronom:
+      - {puid: "fmt/93", desc: "VRML 1.0"}
+      - {puid: "fmt/94", desc: "VRML 2.0 / VRML97"}
+      - {puid: "fmt/579..fmt/582", desc: "X3D 3.0..3.3 (XML)"}
+    confidence: high     # the mandatory first-line header is a strong text signature
+    era_os_hint:
+      eras:
+        - {era: "VRML 1.0 1995-1997 / VRML97 1997-2002", os: "win9x/xp + classic Mac OS (Cosmo Player plugin)"}
+        - {era: "X3D 2004+", os: "any (modern web via X_ITE)"}
+      base_vm: any        # prefer X_ITE/FreeWRL on modern host; period IE+Cosmo VM only for plugin-specific behavior
+    analysis_plan:
+      - {tool: "header read", action: "classify", extract: ["VRML1/VRML97/X3D version from first line"]}
+      - {tool: "aopt (InstantReality)", action: "convert/inspect", extract: ["ClassicVRML ↔ X3D-XML ↔ X3DOM/HTML5", "geometry"], url: "https://www.instantreality.org/"}
+      - {tool: "Web3D X3D validators", action: "validate", extract: ["DTD/XSD conformance for .x3d"], url: "https://www.web3d.org/x3d/content/examples/X3dResources.html"}
+    env_recipe:
+      - {layer: guest, step: "PREFERRED modern: render .wrl/.x3d in X_ITE (pure WebGL, no plugin) on a modern host."}
+      - {layer: host,  step: "Desktop alt: Castle Model Viewer (ex-view3dscene) or FreeWRL."}
+      - {layer: host,  step: "If the work depends on Cosmo/Cortona-specific extensions or exact navigation: period IE/Netscape + the original plugin in a Win9x/XP VM."}
+    re_runner:
+      modern:   ["X_ITE (WebGL, most complete web runtime)", "Castle Model Viewer / view3dscene", "FreeWRL"]
+      original: ["Cosmo Player / Cortona3D / blaxxun Contact plugin in a period browser VM"]
+    fidelity_notes:
+      - {layer: guest, risk: "navigation model (EXAMINE/WALK/FLY, avatar size/speed, collision) tuned for Cosmo — modern viewers move differently; navigating-through IS the experience."}
+      - {layer: host,  risk: "headlight default + lighting/shading model differs Cosmo-vs-modern → visibly different image."}
+      - {layer: host,  risk: "anti-aliasing / texture filtering: software/early-GL raster vs modern GPU changes the look."}
+    known_endpoints:
+      - {host: "cosmosoftware.com", use: "Cosmo Player plugin download", status: "dead (SGI→Platinum→CA) → archive.org/details/sgi_cosmo_player"}
+      - {host: "blaxxun.com / cai.com", use: "Contact / WorldView plugins", status: "defunct"}
+    notes: "Cosmo Player stopped working in IE ~April 2006. X_ITE is the access surrogate; period plugin in emulation for faithful presentation."
+
+  # ═══════════════════════════════════════════ NATIVE WINDOWS PE ═══════════════════════════════
+  - name: Native Windows executable (PE)
+    id: native_pe
+    aliases: [native, win32, pe, exe, c++, mfc, visual basic, vb6, opengl, directx, openframeworks, cinder]
+    layer: guest
+    extensions: [".exe", ".dll", ".scr"]
+    magic_bytes:
+      - {offset: 0, hex: "4D 5A", ascii: "MZ", note: "DOS stub. Read u32 @0x3C (e_lfanew) → seek to real header."}
+      - {at: "e_lfanew", hex: "50 45 00 00", ascii: "PE\\0\\0", note: "Win32/64 PE"}
+      - {at: "e_lfanew", hex: "4E 45", ascii: "NE", note: "16-bit New Executable → Win3.x"}
+      - {at: "e_lfanew", hex: "4C 45 / 4C 58", ascii: "LE/LX", note: "Linear Executable → DOS4GW extender / OS2 → DOSBox"}
+    container:
+      optional_header_magic: {"0x10B": "PE32 (32-bit)", "0x20B": "PE32+ (64-bit)"}
+      subsystem: {"1": "NATIVE/driver", "2": "WINDOWS_GUI (the art case)", "3": "WINDOWS_CUI (console)"}
+      data_directories: {"index 1": "IMPORT table (the DLL→runtime map)", "index 14": "COM_DESCRIPTOR (CLR/.NET flag — non-zero = managed)"}
+      dll_runtime_map:    # walk import dir (index 1), map imported DLL → runtime
+        - {dll: "OPENGL32.DLL / GLU32.DLL / GLUT32.DLL", runtime: "OpenGL"}
+        - {dll: "DDRAW.DLL", runtime: "DirectDraw (DX 2D/fullscreen)"}
+        - {dll: "D3D8.DLL / D3D9.DLL", runtime: "Direct3D 8/9 (DX8 ~2001 / DX9 ~2002)"}
+        - {dll: "DINPUT.DLL / DINPUT8.DLL / DSOUND.DLL", runtime: "DirectInput / DirectSound"}
+        - {dll: "MFC42.DLL / MFC71.DLL", runtime: "MFC C++ (VC6 ~1998 / VC7.1 ~2003)"}
+        - {dll: "MSVBVM60.DLL", runtime: "Visual Basic 6 runtime (definitive)"}
+        - {dll: "MSVCRT.DLL / MSVCP*.DLL / MSVCR71/80/90.DLL", runtime: "VC C/C++ runtime (version = era hint)"}
+        - {dll: "QTMLClient.dll", runtime: "QuickTime-for-Windows (compose → quicktime module!)"}
+        - {dll: "SDL.dll / SDL2.dll", runtime: "SDL (cross-platform game/art)"}
+        - {dll: "fmod.dll / fmodex.dll / BASS.dll", runtime: "FMOD / BASS audio"}
+        - {dll: "winmm.dll", runtime: "legacy WinMM (MCI/MIDI/wave; common 90s CD-ROM; timeGetTime → timing)"}
+    embedded_strings: {dotnet: ["mscoree.dll import", "BSJB (42 53 4A 42) metadata sig", "version string v2.0.50727 / v4.0.30319"]}
+    pronom:
+      - {puid: "fmt/899", desc: "Windows PE EXE (generic)"}
+      - {puid: "x-fmt/411", desc: "NE 16-bit Windows EXE"}
+    confidence: high     # MZ+PE structural read is deterministic; import map decisive for the runtime
+    era_os_hint:
+      eras:
+        - {era: "NE 16-bit 1990-1995", os: "windows-3.1"}
+        - {era: "Win32 GUI 1995-2001", os: "windows-98"}
+        - {era: "Win32 GUI 2001-2008", os: "windows-xp"}
+      base_vm: windows-xp     # default; Win98 for mid-90s; +CRT display risk if fullscreen GL/DX
+    analysis_plan:
+      - {tool: "Ghidra (pyghidra-mcp)", action: "decompile", extract: ["C-like decompile", "imports", "referenced resources/files (exe→config edges)", "strings/URLs", "call graph"], url: "https://github.com/NationalSecurityAgency/ghidra"}
+      - {tool: "capa", action: "capability triage", extract: ["high-level capabilities before deep RE"], url: "https://github.com/mandiant/capa"}
+      - {tool: "pefile/LIEF", action: "header parse", extract: ["subsystem (GUI/console)", "import DLL list → dll_runtime_map", "CLR dir 14 → .NET"]}
+    env_recipe:
+      - {layer: host,  step: "Provision a period Windows VM per era hint (3.1 / 98 / XP). Install original GPU drivers IN the VM for OpenGL."}
+      - {layer: guest, step: "Install the runtime(s) the import map named: VB6 runtime, VC redist, .NET Framework version, MFC, QuickTime (if QTMLClient)."}
+      - {layer: guest, step: "Launch the GUI entry .exe. Original assets/config (e.g. params.txt) untouched on disk."}
+      - {layer: host,  step: "Old DirectDraw/D3D8/9 on modern GPU: add dgVoodoo2 or dxwrapper (dxwrapper supports XP)."}
+      - {layer: host,  step: "ALT: Wine/Proton for many Win32-GUI apps; wrap everything in bwFLA/EaaS for a browsable curated service."}
+    re_runner:
+      modern:   ["period Windows VM under QEMU/VirtualBox/86Box (period-accurate)", "Wine/Proton (+DXVK)", "dgVoodoo2 / dxwrapper (legacy DirectDraw/D3D)"]
+      original: ["the original OS in a VM is the faithful path"]
+    fidelity_notes:
+      - {layer: host,  risk: "CRT-vs-LCD look (scanlines/phosphor/aperture-grille; dithering tuned for phosphor blending) — the CRT is a SIGNIFICANT PROPERTY (cf. JODI Untitled Game)."}
+      - {layer: host,  risk: "refresh-rate-coupled animation (logic tied to 60/50Hz vsync runs wrong at 120/144Hz)."}
+      - {layer: guest, risk: "WinMM timeGetTime + GUI loop → timing-sensitive playback."}
+      - {layer: host,  risk: "8-bit/palettized color + palette cycling: motion lives in the palette; truecolor pipelines lose it."}
+    known_endpoints: []   # per-artwork; surfaced by Ghidra string/URL extraction (e.g. exe→config→endpoint)
+    notes: >
+      Decision tree: MZ? → seek e_lfanew → PE/NE/LE → for PE read Magic(32/64) + Subsystem(GUI/console);
+      dir-14≠0 OR mscoree OR BSJB → .NET (read version string); else walk imports → dll_runtime_map.
+      RetroArch/libretro is console-oriented — NOT for desktop PC art (only DOSBox-Pure, for DOS).
+    investigation_hints: >
+      The import table is the map — walk imported DLLs against the dll_runtime_map and read the
+      decompile around the entry point and the window/message-loop procedures; art logic tends to
+      sit in WM_PAINT/WM_TIMER handlers and the render loop. Network calls hide behind
+      wsock32/ws2_32 (raw sockets), wininet/winhttp (HTTP) and urlmon (URLDownloadToFile) imports —
+      cross-reference their call sites with string-table and stack-built URLs. Config/data files the
+      binary reads at startup (referenced-member edges) often carry the paths, endpoints and timing
+      constants the code itself does not; timing sources (timeGetTime/QueryPerformanceCounter) and
+      fullscreen output mark the standing fidelity risks.
+
+  # ═══════════════════════════════════════════ .NET / CLR ═══════════════════════════════════════
+  - name: .NET / CLR managed application
+    id: dotnet
+    aliases: [.net, dotnet, clr, c#, managed, mono]
+    layer: guest
+    extensions: [".exe", ".dll"]
+    magic_bytes:
+      - {offset: 0, hex: "4D 5A", ascii: "MZ", note: "still a PE; managed flag is in data-dir 14"}
+      - {at: "metadata root", hex: "42 53 4A 42", ascii: "BSJB", note: "0x424A5342 metadata signature — always present in managed PE"}
+    container:
+      flags: ["data-directory index 14 (COM_DESCRIPTOR) non-zero → CLR header (IMAGE_COR20_HEADER, size 0x48)", "imports exactly one mscoree.dll function (_CorExeMain/_CorDllMain)", "BSJB metadata root"]
+      framework_version: "read the metadata STORAGESIGNATURE version string (v2.0.50727 = .NET 2/3.5; v4.0.30319 = .NET 4.x). CLR header RuntimeVersion field is UNRELIABLE."
+    embedded_strings: {dlls: ["mscoree.dll", "mscorlib", "System.Windows.Forms", "System.Drawing", "PresentationFramework (WPF)"]}
+    pronom: []   # detected structurally (PE + dir-14 + BSJB), no dedicated PUID
+    confidence: high
+    era_os_hint:
+      eras:
+        - {era: ".NET FW 1.x-2.0 2002-2006", os: "windows-xp"}
+        - {era: ".NET FW 3.5-4.x 2007-2015", os: "windows-7"}
+      base_vm: windows-7
+    analysis_plan:
+      - {tool: "ilspycmd (ILSpy CLI) / dnSpy", action: "decompile", extract: ["C# source from IL", "referenced assemblies", "resources"], deep_reader: "reason/dotnet.py DotNetDeepReader (side-car)"}
+      - {tool: "reason/dotnet.py (pure-Python struct)", action: "header parse", extract: ["dir-14 present", "CLR metadata version string", "AssemblyRef names", "TargetFramework moniker", "entry-point token + subsystem"]}
+    env_recipe:
+      - {layer: host,  step: "Provision a Windows VM matching the framework era (XP for FW1-2, Win7 for FW3.5-4)."}
+      - {layer: guest, step: "Install the exact .NET Framework version the metadata names (side-by-side runtimes)."}
+      - {layer: guest, step: "Launch the managed .exe. ALT: Mono/.NET on Linux for portable cases."}
+    re_runner:
+      modern:   ["Mono / modern .NET runtime (portable cases)"]
+      original: ["matching .NET Framework version in a period Windows VM"]
+    fidelity_notes:
+      - {layer: guest, risk: "WinForms/WPF rendering + DPI scaling drift across framework versions and modern high-DPI displays."}
+    known_endpoints: []
+    notes: "A .NET PE also fires native_pe's MZ — dispatcher prefers the more specific dotnet module (dir-14/BSJB) and the two compose cleanly."
+    investigation_hints: >
+      Read the decompiled C# (ilspycmd output) rather than the PE: the entry chain starts at the
+      Main() the CLI header names; app behaviour concentrates in Form/Window classes and their
+      event handlers. Config conventions: <name>.exe.config + app.config XML next to the binary,
+      Settings.Designer.cs, embedded .resources. Network idioms: HttpClient/WebClient/TcpClient
+      and runtime-built Uri/string.Format URLs. AssemblyRef rows separate framework dependencies
+      from the artwork's own satellite DLLs — those satellites are usually where the work's logic
+      hides.
+
+  # ═══════════════════════════════════════════ CLASSIC MAC OS ═══════════════════════════════════
+  - name: Classic Mac OS (forks / HyperCard / carriers)
+    id: classic_mac
+    aliases: [hypercard, classic mac, mac os 9, supercard, stuffit, resource fork, stak, 68k, ppc mac]
+    layer: host
+    # NB: a bare ``.bin`` is NOT listed — it is a promiscuous extension (TensorFlow weights, firmware,
+    # disk chunks) and false-fired classic_mac on non-Mac ``.bin`` files. Real MacBinary is caught by
+    # the precise ``mBIN`` (MacBinary III) magic below, not by the extension.
+    extensions: [".hqx", ".sit", ".sitx", ".dmg", ".img", ".toast", ".hc"]
+    magic_bytes:
+      - {offset: 0, hex: "00 05 16 07", ascii: "(AppleDouble)", note: "resource-fork sidecar (._file) — DO NOT flatten"}
+      - {offset: 102, hex: "6D 42 49 4E", ascii: "mBIN", note: "MacBinary III signature at offset 102 (precise — replaces the promiscuous .bin extension)"}
+      - {offset: 0, hex: "00 05 16 00", ascii: "(AppleSingle)", note: "combined data+resource+metadata"}
+      - {offset: 0, hex: "53 49 54 21", ascii: "SIT!", note: "StuffIt classic (rLau @10)"}
+      - {offset: 0, hex: "(text)", ascii: "(This file must be converted with BinHex", note: "BinHex 4.0 .hqx"}
+      - {offset: 1024, hex: "42 44", ascii: "BD", note: "HFS volume signature (kHFSSigWord)"}
+      - {offset: 1024, hex: "48 2B", ascii: "H+", note: "HFS+ volume header (kHFSPlusSigWord); HX = HFSX"}
+    container:
+      hypercard: "type code STAK / creator WILD (lost on non-Mac FS). Data fork = typed blocks: first block STAK, then CARD/BKGD/BMAP. Resource fork holds graphics/sounds."
+      macbinary: "128-byte header heuristic: byte0=0x00, byte74=0x00, byte122≥0x81, CRC@124 (MacBinary II)"
+      dmg: "koly trailer block at EOF; contained FS usually HFS/HFS+ (detect via offset-1024 sig)"
+    embedded_strings: {hypercard: ["STAK", "WILD", "HyperCard"], supercard: ["SuperCard"]}
+    pronom:
+      - {puid: "x-fmt/416", desc: "BinHex 4.0"}
+      - {puid: "fmt/966 / fmt/503", desc: "AppleDouble / AppleDouble resource fork"}
+    confidence: medium     # PRONOM largely blind here; fork-carrier + volume-sig heuristics are the levers
+    era_os_hint:
+      eras:
+        - {era: "68k System 6-7.5", os: "Basilisk II / Mini vMac"}
+        - {era: "PPC Mac OS 7.5.2-9.0.4", os: "SheepShaver"}
+      base_vm: mac-os-9
+    analysis_plan:
+      - {tool: "unar/The Unarchiver", action: "expand", extract: ["fork-preserving unpack of .sit/.hqx/.bin"]}
+      - {tool: "HFSExplorer / hfsleuth", action: "mount image", extract: ["walk HFS/HFS+ .dmg/.img/.toast as a disk image"], url: "https://www.catacombae.org/hfsexplorer/"}
+      - {tool: "hypercard deep-reader (pure-Python STAK parse, reason/hypercard.py)", action: "parse stack", extract: ["STAK header: format/version, card+background counts", "block directory (CARD/BKGD/BMAP/…)", "HyperTalk scripts + handler names", "XCMD/XFCN externals + network capability"]}
+      - {tool: "HyperCardPreview", action: "parse stack (visual/graphics)", extract: ["STAK block tree", "cards/backgrounds/scripts", "card bitmaps"], url: "https://github.com/PierreLorenzi/HyperCardPreview"}
+    env_recipe:
+      - {layer: host,  step: "PRESERVE the resource fork — do NOT zip-flatten (DESIGN §9.1 fork_aware_disk_image_first). Treat carriers as disk images."}
+      - {layer: host,  step: "Provision SheepShaver (PPC, Mac OS 7.5-9) or Basilisk II/Mini vMac (68k) per era."}
+      - {layer: guest, step: "STACK (type STAK / creator WILD → mac_resource kind=hypercard): install HyperCard/SuperCard, open the stack. APPLICATION (type APPL, cfrg=PPC or CODE=68k → kind=application): launch the app directly — no HyperCard needed."}
+    re_runner:
+      modern:   ["partial: HyperCard.js / Stacksmith (not production-grade)"]
+      original: ["SheepShaver (PPC Mac OS 7.5-9.0.4)", "Basilisk II (68k System 7)", "Mini vMac (early 68k)", "QEMU/PearPC (PPC)"]
+    fidelity_notes:
+      - {layer: host,  risk: "1-bit / indexed-color CRT look of classic Mac; B/W dithering is the aesthetic."}
+      - {layer: guest, risk: "HyperTalk/SuperTalk timing + sound tied to period hardware."}
+    known_endpoints: []
+    notes: "PRONOM has NO HyperCard entry (playbook fork_aware_disk_image_first). The fork carrier MUST survive intake — flag fork_carriers in structure, never plan a fork-stripping probe."
+    investigation_hints: >
+      The carrier is half the story: verify the forks survived (AppleDouble ._ sidecars, MacBinary
+      headers, HFS/HFS+ images) before judging content — a stripped resource fork silently amputates
+      CODE resources, XCMD/XFCN externals and UI. Finder type/creator codes tell application from
+      document (APPL vs STAK etc.); CODE (68k) vs cfrg (PPC) resources pin the emulator era.
+      Network-era classic-Mac works reach out via MacTCP/OpenTransport calls and helper-app bridges
+      (AppleEvents / "tell application" to a period browser) — look in the resource fork and
+      embedded strings, not only the data fork.
+
+  # ═══════════════════════════════════════════ HYPERCARD ═══════════════════════════════════════
+  - name: HyperCard stack (HyperTalk)
+    id: hypercard
+    aliases: [hypercard, hypertalk, hypercard stack, home stack, xcmd, xfcn]
+    layer: guest
+    extensions: [".hc", ".stack"]   # extensions are rare — a real Mac FS used type STAK / creator WILD
+    magic_bytes:
+      - {offset: 4, hex: "53 54 41 4B", ascii: "STAK", note: "first typed block of the data fork: [u32 size][4cc 'STAK'] — the stack-header block. Often wrapped in a MacBinary/AppleSingle/AppleDouble carrier (unwrap first; classic_mac handles the carrier)."}
+    container:
+      block_stream: "typed blocks [u32 size][4cc type][s32 id][u32 filler]: STAK, then MAST/LIST/PAGE/CARD/BKGD/BMAP/STBL/FREE/TAIL. HyperTalk scripts ride as trailing MacRoman strings inside STAK/BKGD/CARD blocks."
+      finder_metadata: "type STAK / creator WILD on a Mac FS — LOST on non-Mac filesystems; detect by the block magic, never the filename."
+      externals: "XCMD/XFCN resources in the RESOURCE fork extend HyperTalk (incl. network: MacTCP/OpenTransport XCMDs, URLDownLoad) — the fork must survive intake (classic_mac carrier rules)."
+    embedded_strings: {hypertalk: ["on mouseUp", "on openStack", "end mouseUp", "HyperCard"]}
+    pronom: []   # PRONOM has NO HyperCard entry (playbook fork_aware_disk_image_first)
+    confidence: high     # the STAK 4cc at block-header offset 4 (after carrier unwrap) is decisive
+    era_os_hint:
+      eras:
+        - {era: "HyperCard 1.x 1987-1990 (B/W, 68k System 6)", os: "Mini vMac / Basilisk II"}
+        - {era: "HyperCard 2.x 1990-1998 (68k/PPC, System 7 - Mac OS 9)", os: "Basilisk II / SheepShaver"}
+      base_vm: mac-os-9
+    analysis_plan:
+      - {tool: "hypercard deep-reader (pure-Python STAK parse, reason/hypercard.py)", action: "parse stack", extract: ["STAK header: format/version, card+background counts", "block directory (CARD/BKGD/BMAP/…)", "HyperTalk scripts + handler names (full dump under analysis/hypercard/)", "XCMD/XFCN externals + network capability", "embedded URLs → dead-link findings"]}
+      - {tool: "HyperCardPreview", action: "parse stack (visual/graphics)", extract: ["card bitmaps", "backgrounds", "layout"], url: "https://github.com/PierreLorenzi/HyperCardPreview"}
+    env_recipe:
+      - {layer: host,  step: "PRESERVE the resource fork (XCMD/XFCN externals live there) — carrier handling per classic_mac; never zip-flatten."}
+      - {layer: host,  step: "Provision Mini vMac / Basilisk II (68k, System 6/7) or SheepShaver (PPC, Mac OS 8/9) per era."}
+      - {layer: guest, step: "Install HyperCard (2.4.1 for late stacks; the run-only HyperCard Player suffices for distribution stacks) IN the emulated Mac, then open the stack — the stack is data, HyperCard is the engine."}
+      - {layer: network, step: "Network-capable stacks (XCMD/URLDownLoad/'open url') point at dead hosts → wayback/pywb proxy reachable from the emulated network."}
+    re_runner:
+      modern:   ["partial: HyperCard.js / Stacksmith re-implementations (not production-grade — verify per stack)"]
+      original: ["HyperCard 2.x in Basilisk II / SheepShaver (the faithful path)", "HyperCard Player (run-only) in the same emulators"]
+    fidelity_notes:
+      - {layer: guest, risk: "HyperTalk timing ('wait', visual-effect speeds, sound sync) tuned to period 68k/PPC CPUs — emulation runs scripts faster; pacing is the work."}
+      - {layer: host,  risk: "1-bit B/W dithering on a classic Mac CRT is the aesthetic — color-depth emulation / LCD smoothing changes the image."}
+      - {layer: guest, risk: "XCMD/XFCN externals lost with a stripped resource fork → buttons silently no-op; verify the fork survived before judging behaviour."}
+    known_endpoints: []
+    notes: >
+      The STACK-format module — composes with classic_mac (the CARRIER module: forks,
+      MacBinary/AppleDouble, HFS images). classic_mac covers how the bytes arrived; hypercard reads
+      what the stack IS. The deep reader (reason/hypercard.py) emits module_id "hypercard";
+      detection keys off the STAK block magic after carrier unwrap, never the filename.
+    investigation_hints: >
+      Behaviour lives in the HyperTalk handlers — read the dumped scripts and follow the message
+      path (button/field script → card → background → stack); "go to stack"/"open stack" chains map
+      the multi-stack graph. XCMD/XFCN names mark where HyperTalk hands off to native code in the
+      resource fork — that is also where network reach hides (MacTCP/OpenTransport XCMDs,
+      URLDownLoad, "open url", AppleScript/AppleEvent bridges to a period browser); check whether
+      targets are literals or assembled with & concatenation. Fidelity to watch: script pacing
+      (wait/visual effect) and the 1-bit dither look are period-hardware-coupled.
+
+  # ═══════════════════════════════════════════ WEB / HTML+JS (net.art) ═════════════════════════
+  - name: Web / HTML+JS (period-browser net.art)
+    id: web_html
+    aliases: [html, web, net.art, javascript, frameset, ie6, netscape, dhtml, browser]
+    layer: guest
+    extensions: [".html", ".htm", ".js", ".css", ".xml", ".swf?", ".class?"]   # the page is the hub; plugins compose
+    magic_bytes:
+      - {offset: 0, hex: "(text)", ascii: "<!DOCTYPE html / <html / <HTML", note: "HTML page"}
+    container:
+      structure: "frameset (<frameset>/<frame>) + JavaScript + embedded plugins. The HTML is the HUB that composes other runtimes."
+      plugin_embeds:   # enumerate these → load each one's module (multi-module composition).
+        # tag carries the discriminator tokens (MIME / clsid: / <applet / <script type="module" /
+        # named vendor tokens); loads' first word is the composed module id. Both are DATA —
+        # _enumerate_embeds reads them from here (no hardcoded token→id map). A new composing embed
+        # = a new row whose tag carries a recognised token shape; NO code edit needed.
+        - {tag: "<applet code= archive=> / <object type=\"application/x-java-applet\">", loads: "java module"}
+        - {tag: "<embed type=\"application/x-shockwave-flash\"> / <object ...swflash.cab>", loads: "flash module"}
+        - {tag: "<embed type=\"application/x-director\"> / Shockwave plugin", loads: "director module"}
+        - {tag: "<embed type=\"model/vrml\"> / x-world/x-vrml", loads: "vrml_x3d module"}
+        - {tag: "<embed type=\"video/quicktime\"> / clsid:02BF25D5-...", loads: "quicktime module"}
+        - {tag: "<object> Pulse Player ActiveX / <embed type=\"application/x-pulse\" pluginspage=\"http://www.pulse3d.com\"> / .pwc .pws", loads: "pulse3d module (VM-only)"}
+        - {tag: "<script type=\"module\"> ES-module + WebGL + WebAudio kiosk / Chrome+Puppeteer / .crx extension", loads: "modern_web module"}
+      external_urls: "scan href/src/action/XHR/codebase for off-bundle URLs → network layer"
+    embedded_strings: {ie_era: ["MSIE 6.0", "ActiveXObject", "document.all", "<!--[if IE]>", "navigator.plugins"]}
+    pronom:
+      - {puid: "fmt/96 / fmt/471", desc: "HTML (various versions)"}
+    confidence: medium     # HTML is easy to detect; the WORK is the composition of its plugins
+    era_os_hint:
+      eras:
+        - {era: "frameset+DHTML+plugins 1996-2008", os: "windows-xp + IE6 / Netscape (period browser)"}
+      base_vm: windows-xp
+    analysis_plan:
+      - {tool: "HTML/JS parse", action: "enumerate", extract: ["frameset tree", "<applet>/<embed>/<object> plugin embeds → which runtime modules to ALSO load", "JS-injected embeds", "external URLs (href/src/XHR/codebase)"]}
+      - {tool: "(delegate)", action: "load embedded-plugin modules", extract: ["each embed's module runs its OWN analysis_plan (Flash→JPEXS, Java→CFR, ...)"]}
+    env_recipe:
+      - {layer: host,  step: "Provision a period browser VM (Win-XP + IE6, or a Netscape/Win9x VM per era)."}
+      - {layer: guest, step: "Install EVERY plugin the page embeds (Flash + Shockwave + Java + QuickTime + VRML/Pulse3D as enumerated) — MERGED from the composed modules."}
+      - {layer: network, step: "Stand up a wayback / pywb serve-from-archive proxy for all external URLs (the backend is dead); rewrite hostnames to the proxy."}
+      - {layer: guest, step: "Open the entry index.html in the period browser. ALT modern: oldweb.today / Webrecorder replay for browser+plugin in-browser."}
+    re_runner:
+      modern:   ["oldweb.today (period browser+plugins in-browser)", "Webrecorder/ReplayWeb.page (WACZ replay)", "Ruffle/CheerpJ/X_ITE for individual embeds on a modern page"]
+      original: ["period IE6/Netscape + native plugins in a Win-XP/9x VM"]
+    fidelity_notes:
+      - {layer: guest, risk: "IE6 quirks-mode layout + proprietary DHTML (document.all/ActiveX) — modern browsers render differently; the broken-by-design layout may be the work."}
+      - {layer: network, risk: "live backend / counters / guestbooks gone — serve from archive; missing assets change the work."}
+      - {layer: guest, risk: "plugin composition: if ANY embedded runtime (Pulse3D/Shockwave) has no re-runner, the page is incomplete → VM-only."}
+    known_endpoints:
+      - {host: "(per-artwork) original page host + linked sites", use: "frames/assets/backend", status: "dead → wayback/pywb"}
+      - {host: "plugin auto-download (macromedia/java/apple/cosmo)", use: "express-install version gates", status: "dead → proxy (see composed modules)"}
+    notes: >
+      THE net.art category (a sample work = HTML frameset + JS + IE6 + Pulse3D). The HTML page is the
+      composition HUB: detection enumerates its plugin embeds and the dispatcher ALSO loads each
+      embed's module; env_recipes merge into one period-browser-plus-all-plugins runbook. Conifer
+      (Rhizome) sunsetting June 2026 → migrate to Webrecorder/Browsertrix.
+    investigation_hints: >
+      The HTML page is the composition hub: start at the entry page, walk frameset/iframe/src
+      chains and <script> includes to map the page graph; plugin <embed>/<object>/<applet> tags
+      name the composed runtimes. Behaviour lives in the JS — grep for document.write, window.open,
+      setTimeout loops (timing is often the work) and the XHR/fetch/WebSocket/new Image() network
+      idioms; URLs are frequently assembled from location.* parts at runtime. Relative links that
+      leave the bundle mark dead external dependencies worth flagging.
+
+  # ═══════════════════════════════════════════ DOS ═════════════════════════════════════════════
+  - name: DOS program / game
+    id: dos
+    aliases: [dos, dosbox, ms-dos, dos4gw, real-mode]
+    layer: host
+    extensions: [".exe", ".com", ".bat"]
+    magic_bytes:
+      - {offset: 0, hex: "4D 5A", ascii: "MZ", note: "MZ with NO valid PE/NE at e_lfanew → real-mode DOS. .com files have no magic (raw code @0x100)."}
+      - {at: "e_lfanew", hex: "4C 45 / 4C 58", ascii: "LE/LX", note: "DOS-extended (DOS4GW/Pharlap)"}
+    container: {detect: "MZ present but e_lfanew points to nothing valid (no PE/NE) → DOS; or LE/LX extender header"}
+    embedded_strings: {dos4gw: ["DOS/4GW", "DOS/4G", "PMODE", "CWSDPMI"]}
+    pronom:
+      - {puid: "x-fmt/409", desc: "MS-DOS executable"}
+    confidence: medium
+    era_os_hint:
+      eras:
+        - {era: "DOS 1985-1997", os: "ms-dos / dosbox"}
+      base_vm: dosbox
+    analysis_plan:
+      - {tool: "Ghidra (16/32-bit)", action: "decompile", extract: ["real-mode/extended code", "strings"]}
+    env_recipe:
+      - {layer: host,  step: "Provision DOSBox-X (Win3.x/9x DOS apps) or DOSBox Staging (games). DOS4GW bundled in DOSBox-X."}
+      - {layer: guest, step: "Mount the bundle dir, run the entry .exe/.com."}
+    re_runner:
+      modern:   ["DOSBox-X (accuracy, Win3.x apps)", "DOSBox Staging (games)", "DOSBox-Pure (libretro core)"]
+      original: ["a real MS-DOS in QEMU/86Box for exact timing"]
+    fidelity_notes:
+      - {layer: host, risk: "cycle-count timing (too fast/slow); VGA/CRT mode-13h palette look; PC speaker/Adlib/SB audio."}
+    known_endpoints: []
+    notes: "Upstream DOSBox abandoned (no release since 2010) — use DOSBox-X / Staging."
+
+  # ═══════════════════════════════════════════ ScummVM-engine multimedia ═══════════════════════
+  - name: ScummVM-engine multimedia (mTropolis / MediaStation / Groovie)
+    id: scummvm_engine
+    aliases: [mtropolis, mediastation, groovie, scummvm]
+    layer: guest
+    extensions: [".mpl", ".cxt?", ".dxr?"]   # engine-specific; detected by ScummVM's detection tables
+    magic_bytes: []   # engine titles identified by ScummVM detection tables (file fingerprints), not a single magic
+    container: {detect: "ScummVM detection tables fingerprint the title's data/projector files"}
+    embedded_strings: {mtropolis: ["mTropolis", "mTOON"], mediastation: ["MediaStation"]}
+    pronom: []
+    confidence: low     # confirm by running ScummVM detection over the bundle
+    era_os_hint:
+      eras:
+        - {era: "CD-ROM multimedia 1994-2001", os: "win9x / classic Mac OS (originally) → ScummVM (now)"}
+      base_vm: any
+    analysis_plan:
+      - {tool: "scummvm --detect / --add", action: "engine detect", extract: ["which engine + title id matches the bundle"], url: "https://www.scummvm.org/"}
+    env_recipe:
+      - {layer: guest, step: "Run scummvm --add on the bundle dir; if an engine matches, launch via ScummVM (engine brings the runtime, assets untouched — the canonical supply-the-engine move)."}
+      - {layer: host,  step: "If no engine matches: period Win9x/Mac VM with the original player."}
+    re_runner:
+      modern:   ["ScummVM (mTropolis: functional e.g. Obsidian; MediaStation: early WIP; Groovie: mature; Director engine: see director module)"]
+      original: ["original projector in a period VM"]
+    fidelity_notes:
+      - {layer: guest, risk: "engine reimplementation may diverge in timing/transitions — test per title, verify in rvmc."}
+    known_endpoints: []
+    notes: "ScummVM is the 'supply-the-engine' poster child — it brings the engine to the original assets. Coverage varies sharply by engine/title."
+
+  # ═══════════════════════════════════════════ MODERN WEB (Chrome/Puppeteer kiosk) ═════════════
+  - name: Modern web (Chrome/Chromium + Puppeteer kiosk, CRX extensions)
+    id: modern_web
+    aliases: [chrome, chromium, puppeteer, kiosk, crx, chrome extension, web app, es module, webgl, webaudio, headless chrome, playwright, electron, electron-builder, asar, nw.js]
+    layer: guest
+    extensions: [".crx"]   # the page/app itself is HTML+JS (composes under web_html); .crx = packaged extension; an Electron app is a native launcher + resources/app.asar (content-detected below)
+    magic_bytes:
+      - {offset: 0, hex: "43 72 32 34", ascii: "Cr24", note: "CRX package (Chrome extension). byte4 = format version (2 or 3); CRX3 = protobuf header, CRX2 = pubkey+sig, then a ZIP payload."}
+    container:
+      crx: "[Cr24][u32 version LE][CRX2: pubkey_len+sig_len+DER key+sig | CRX3: u32 header_len + CRXFileHeader protobuf] then a ZIP (PK 03 04) holding manifest.json + content/background scripts."
+      extension_manifest: "manifest.json with manifest_version (2 = MV2/deprecated, 3 = MV3/service-worker). Keys: permissions, host_permissions, content_scripts[].{matches,js,css}, background.{service_worker|scripts|page}, action/browser_action, web_accessible_resources, externally_connectable."
+      web_app: "package.json + a lockfile (package-lock.json / yarn.lock / pnpm-lock.yaml). A 'puppeteer' / 'puppeteer-core' / 'playwright' dependency (or a .puppeteerrc) marks the kiosk-automation harness; 'scripts'/'main'/'module' name the entry; ES-module HTML (<script type=\"module\">) + WebGL/WebAudio surfaces mark a modern-JS artwork (e.g. a sibling kiosk work)."
+      kiosk_stack: "Chrome/Chromium launched headful in kiosk mode by a Puppeteer/Playwright driver: cookie-banner auto-click, playlist/refresh loop, extension loader (--load-extension), input/DNS hardening. The Choose-Your-Filter foundation for 11 CYF works."
+    embedded_strings:
+      html_embed: ["<script type=\"module\" src=...>", "navigator.serviceWorker.register", "new AudioContext()", "canvas.getContext(\"webgl\")", "chrome.runtime / chrome.storage / chrome.tabs (extension APIs)"]
+      npm: ["\"puppeteer\"", "\"puppeteer-core\"", "\"playwright\"", ".puppeteerrc", "webpack / vite / esbuild bundle banners"]
+    # Text-member content markers → detection for a runtime with NO fixed magic/extension: a pure
+    # kiosk / package.json+puppeteer / manifest.json bundle (the CYF 11-work fleet) that ships no
+    # .crx and no ES-module HTML would otherwise escape composition entirely. Scanned on non-binary
+    # members only; specific enough that a text file carrying one is genuinely a modern-web member.
+    content_markers:
+      - '"puppeteer"'
+      - '"puppeteer-core"'
+      - '"playwright"'
+      - '.puppeteerrc'
+      - '"manifest_version"'
+      - 'chrome.runtime'
+      - 'navigator.serviceWorker.register'
+      # Electron app markers — a native launcher wrapping a bundled Chromium+Node; the real logic is
+      # in resources/app.asar, but the packaging tools + `require("electron")` in the main process are
+      # unmistakable in package.json / lockfile / main.js text members.
+      - 'electron-builder'
+      - 'electron-packager'
+      - 'require("electron'
+      - "require('electron"
+      - 'app.asar'
+    pronom: []   # no PUID for CRX / manifest.json / modern JS bundles
+    confidence: high     # Cr24 magic decisive for a .crx; the kiosk/web-app surface is content-detected in analysis
+    era_os_hint:
+      eras:
+        - {era: "Chrome-kiosk / Puppeteer 2016-present", os: "modern Linux (Debian/Ubuntu) or modern Windows"}
+        - {era: "MV2 extensions ≤2024 / MV3 2023-present", os: "any (Chromium build pinned)"}
+        - {era: "Electron desktop app 2016-present", os: "the OS the app was packaged for (Win/mac/Linux) — Electron bundles its OWN Chromium+Node, so no auto-update time-bomb but the runtime is frozen at the packaged version"}
+      base_vm: modern-browser   # a MODERN OS + a pinned modern Chromium (NOT the period any-browser → winxp); Electron ships its own
+    analysis_plan:
+      - {tool: "CRX unpack", action: "strip Cr24 header → unzip", extract: ["manifest.json", "content/background scripts", "web_accessible_resources"]}
+      - {tool: "asar unpack (Electron)", action: "extract resources/app.asar (npx @electron/asar extract)", extract: ["main-process entry (package.json main)", "renderer HTML/JS", "bundled node_modules", "the pinned Electron version → its exact Chromium+Node baseline"]}
+      - {tool: "manifest parse", action: "read manifest.json", extract: ["manifest_version (MV2 vs MV3)", "permissions + host_permissions → endpoints", "content_scripts matches/js", "background service_worker/scripts", "externally_connectable"]}
+      - {tool: "lockfile + package.json parse", action: "resolve dep closure", extract: ["puppeteer/puppeteer-core/playwright harness", "pinned Chrome/Node versions", "framework deps", "entry scripts (scripts/main/module)"]}
+      - {tool: "webcrack / de-webpack + js-beautify", action: "unbundle + prettify", extract: ["original module tree from a webpack/vite bundle", "readable JS"], url: "https://github.com/j4k0xb/webcrack"}
+      - {tool: "source-map extract", action: "reconstruct sources", extract: ["original TS/JS from //# sourceMappingURL or a bundled .map"]}
+      - {tool: "retire.js", action: "dependency-vuln + version ID", extract: ["bundled library versions (three.js/jQuery/…) + known-vuln flags"], url: "https://github.com/RetireJS/retire.js"}
+      - {tool: "fetch/XHR/WS endpoint scan", action: "static scan", extract: ["fetch()/XMLHttpRequest/WebSocket/EventSource URLs → network layer", "hard-coded API hosts"]}
+      - {tool: "Playwright render-capture", action: "instrumented render (observation only, not analysis-by-execution)", extract: ["actual network requests", "console + DOM snapshot"], url: "https://github.com/microsoft/playwright"}
+    env_recipe:
+      - {layer: host,  step: "Provision a modern Linux VM (the CYF Puppeteer-kiosk carrier — Debian/Ubuntu) or a modern Windows VM."}
+      - {layer: guest, step: "PIN an exact Chromium/Chrome build (record the version); pin Node + the lockfile'd deps. Do NOT let Chrome auto-update (a moving target breaks reproducibility)."}
+      - {layer: guest, step: "Install the Puppeteer/Playwright kiosk harness (cookie-banner auto-click, playlist/refresh loop, --load-extension loader, input/DNS hardening) from the foundation project."}
+      - {layer: guest, step: "For a CRX: load unpacked (MV2 needs an OLD Chromium — MV2 support removed mid-2024) or repack for the pinned build."}
+      - {layer: guest, step: "For an Electron app: PIN the exact Electron version (it ships its own Chromium+Node — the whole runtime travels with the app, no auto-update); unpack resources/app.asar to read/patch, repack to run. The native launcher (PE/Mach-O/ELF) is just the loader."}
+      - {layer: network, step: "Serve/proxy every hard-coded fetch/XHR/WS endpoint from archive (the live API/site is dead or drifts); rewrite hosts to the proxy."}
+    re_runner:
+      modern:   ["pinned Chromium/Chrome build under Puppeteer/Playwright kiosk (record the exact version)"]
+      original: ["the exact Chrome build shipped with the work, in a snapshotted modern-OS VM (auto-update disabled)"]
+    fidelity_notes:
+      - {layer: guest, risk: "Chrome auto-update TIME-BOMB — a self-updating browser silently changes the runtime; pin + freeze the build or the work drifts/breaks."}
+      - {layer: guest, risk: "MV2 → MV3 kill: Manifest V2 extensions are being force-disabled (2024-2025); an MV2 artwork extension needs an OLD Chromium or an MV3 port (which changes behaviour)."}
+      - {layer: network, risk: "live web dependencies (CDNs, third-party APIs, the open web itself) drift or die — the work reads a moving internet; snapshot/proxy or the piece changes daily."}
+      - {layer: host,  risk: "WebGL/WebAudio output varies by GPU/driver/OS (ANGLE backend, audio latency); the exact rendering is hardware-coupled."}
+      - {layer: guest, risk: "Electron app: the real logic lives inside resources/app.asar, NOT the launcher binary — analyse the unpacked asar, and note the frozen bundled Chromium version (a security liability, but a preservation asset — it never drifts)."}
+    known_endpoints:
+      - {host: "(per-artwork) hard-coded fetch/XHR/WS API hosts", use: "live data / images / sockets the JS calls", status: "drifts/dead → serve-from-archive proxy"}
+      - {host: "clients2.google.com / chromewebstore.google.com", use: "CRX auto-update (update_url in manifest)", status: "dead for sideloaded → strip update_url / pin"}
+      - {host: "(per-artwork) DuckDuckGo image API / vendor APIs (e.g. a sibling kiosk work)", use: "image/search backends", status: "drifts → proxy/shim"}
+    notes: >
+      The Choose-Your-Filter Chrome/Puppeteer-kiosk fleet (11 sibling kiosk works). Composes UNDER web_html (a kiosk
+      page is HTML that can also embed a WASM/WebGL surface). Detection: Cr24 magic (.crx) is
+      decisive; the web-app/kiosk surface (manifest.json manifest_version, package.json + puppeteer
+      dep, ES-module+WebGL+WebAudio HTML) is content-identified in the analysis_plan (no fixed magic).
+      No period VM needed — the conservation challenge is PINNING against Chrome auto-update + MV2→MV3.
+      An Electron desktop app is ALSO modern_web: a native launcher (PE/Mach-O/ELF) + resources/app.asar
+      holding a Chromium renderer + the app's HTML/JS, pinned to the bundled Electron version. Detected
+      by the packaging markers (electron-builder/electron-packager, require("electron"), app.asar) in
+      package.json/lockfile/main.js — unpack the asar and it analyses like any modern-web bundle.
+
+  # ═══════════════════════════════════════════ FIREFOX / MOZILLA EXTENSION ═════════════════════
+  - name: Firefox / Mozilla browser extension (.xpi)
+    id: firefox_extension
+    aliases: [firefox extension, mozilla addon, add-on, xpi, xul, overlay, webextension, greasemonkey, npapi plugin, jetpack, add-on sdk, cfx, jpm]
+    layer: guest
+    extensions: [".xpi"]
+    # NO magic_bytes: an .xpi is just a renamed ZIP (PK 03 04) — a bare-ZIP magic would false-match
+    # EVERY .jar/.zip/.crx. Detection = the .xpi extension + the firefox-SPECIFIC content markers
+    # below (install.rdf's em:targetApplication / Gecko app-GUID / browser_specific_settings), never
+    # the generic ZIP header. (Chrome .crx has the distinguishing Cr24 magic; .xpi has no equivalent.)
+    magic_bytes: []
+    container:
+      xul_overlay: "install.rdf (RDF/XML: em:id/em:name/em:version, em:targetApplication → em:minVersion/em:maxVersion pins the Firefox range) + optional chrome.manifest, chrome/ (XUL overlays), components/ (XPCOM), defaults/preferences. Firefox <57 (pre-2017). Some ship a bootstrap.js (restartless)."
+      webextension: "manifest.json (manifest_version 2 or 3; name/version/permissions/host_permissions/content_scripts[].{matches,js}/background/browser_specific_settings.gecko.{id,strict_min_version}). Firefox 57+ (2017+); runs on a MODERN Firefox."
+      npapi_bundle: "binary plugins/ or platform*/{*.dll,*.so,*.dylib} — an NPAPI plugin bundled in the xpi (needs the plugin's OWN runtime; NPAPI removed from Firefox 52+)."
+      jetpack_sdk: "Add-on SDK / Jetpack SOURCE (2010-2017, the bridge era between XUL and WebExtensions): package.json with an em-style `id` (e.g. dev@add-art.org), `engines.firefox`, a `main` (index.js), + lib/ (require(\"sdk/…\") modules: sdk/self, sdk/tabs, sdk/page-mod, sdk/panel) + data/ (web assets) + a .jpmignore. Built with cfx/jpm into an .xpi (install.rdf GENERATED at build — the raw source has NO install.rdf/manifest.json). Runs on the period Firefox the SDK targeted (jpm-era Firefox ~35-56)."
+    embedded_strings:
+      xul: ["<em:targetApplication", "{ec8030f7-c20a-464f-9b0e-13a3a9e97384}", "chrome://", "install.rdf", "XPCOMUtils"]
+      webext: ["\"manifest_version\"", "browser.runtime", "chrome.runtime", "content_scripts"]
+    content_markers:   # firefox-SPECIFIC only — NOT bare "manifest_version" (Chrome .crx shares it)
+      - '<em:targetApplication'
+      - '{ec8030f7-c20a-464f-9b0e-13a3a9e97384}'
+      - 'browser_specific_settings'
+      # Jetpack / Add-on SDK source (no install.rdf/manifest.json until built) — the require("sdk/…")
+      # idiom + the jpm/cfx build hooks are unmistakable and Firefox-only.
+      - 'require("sdk/'
+      - "require('sdk/"
+      - 'jpm run'
+    pronom: []
+    confidence: high     # the root manifest (install.rdf vs manifest.json) is decisive for era + runtime
+    era_os_hint:
+      eras:
+        - {era: "XUL/overlay (Firefox 1.5-56, ~2005-2017)", os: "period Firefox pinned to em:minVersion/maxVersion — winxp/win7 golden"}
+        - {era: "Add-on SDK / Jetpack (cfx/jpm, Firefox ~4-56, 2010-2017)", os: "the jpm/cfx-era Firefox the SDK targeted (engines.firefox); a bridge era, restartless but pre-WebExtension"}
+        - {era: "WebExtension (Firefox 57+, 2017-present)", os: "modern Firefox on any modern OS"}
+      base_vm: windows-xp   # legacy XUL default; a WebExtension pins a modern Firefox instead
+    analysis_plan:
+      - {tool: "firefox_ext (autopsy static tool)", action: "unzip + manifest parse", extract: ["era XUL-overlay vs Add-on-SDK vs WebExtension", "extension id/name/version", "target Firefox min/max", "permissions", "NPAPI binaries"]}
+      - {tool: "jetpack SDK parse (source)", action: "read package.json + lib/ + data/", extract: ["id/engines.firefox → era", "main + require(\"sdk/…\") module graph (sdk/self, sdk/tabs, sdk/page-mod)", "permissions array", "data/ web assets", "NOTE: install.rdf is GENERATED by cfx/jpm — build to get the runnable .xpi"]}
+      - {tool: "period-Firefox pin", action: "resolve runtime", extract: ["exact Firefox build from em:maxVersion (XUL) / engines.firefox (Jetpack) / strict_min_version (WebExt)"]}
+    env_recipe:
+      - {layer: host,  step: "Provision the era VM (winxp/win7 for a XUL/overlay add-on; a modern OS for a WebExtension)."}
+      - {layer: guest, step: "Install the pinned period Firefox (XUL: a build within em:minVersion..maxVersion; ESR where possible). Disable auto-update + signature enforcement (xpinstall.signatures.required=false) for an unsigned legacy xpi."}
+      - {layer: guest, step: "Install the .xpi; if it bundles an NPAPI plugin, install that plugin's runtime too."}
+      - {layer: network, step: "Proxy/serve any update_url + hard-coded fetch/XHR endpoints from archive (AMO + the add-on's backends drift/die)."}
+    re_runner:
+      modern:   ["WebExtension: a current Firefox (or ESR) — behaviour may differ from the authored era"]
+      original: ["XUL/overlay: the exact period Firefox in a winxp/win7 VM (signature enforcement off)", "Firefox ESR bracketing em:maxVersion"]
+      decompile_only: ["firefox_ext static parse (manifest + permission inventory; does NOT run)"]
+    fidelity_notes:
+      - {layer: guest, risk: "XUL apocalypse (Firefox 57, 2017) — legacy overlay/XPCOM add-ons DO NOT load on any modern Firefox; a period build is mandatory, not optional."}
+      - {layer: guest, risk: "signature enforcement — modern Firefox refuses unsigned xpis; the period build + xpinstall.signatures.required=false is required to sideload."}
+      - {layer: network, risk: "AMO update_url + the add-on's own backends are dead/drift — proxy or the extension silently degrades."}
+    known_endpoints:
+      - {host: "addons.mozilla.org (AMO) / versioncheck.addons.mozilla.org", use: "add-on update_url / blocklist", status: "legacy versions dead → strip update_url / pin"}
+    notes: >
+      A Firefox-extension work ships a Firefox extension (.xpi). Era is decided by the root manifest: install.rdf =
+      legacy XUL/overlay (needs a PERIOD Firefox — the 2017 XUL apocalypse means it will not load on a
+      modern build), manifest.json = WebExtension (modern Firefox). A THIRD era is the Add-on SDK /
+      Jetpack SOURCE (2010-2017): package.json + lib/require("sdk/…") + data/ with NO install.rdf or
+      manifest.json — cfx/jpm generates the install.rdf at build; detect it by the require("sdk/…")
+      idiom + jpm hooks, and BUILD it to get the runnable .xpi. Composes with web_html when the
+      add-on injects content scripts into pages. .crx (Chrome) → modern_web; .xpi (Firefox) is THIS module.
+    investigation_hints: >
+      The root manifest decides the era AND where the logic sits: install.rdf → XUL overlays under
+      chrome/ + XPCOM under components/ (period-Firefox-only code), manifest.json → content_scripts
+      + background scripts (WebExtension). Read permissions/host_permissions and
+      content_scripts[].matches first — they scope exactly which pages the extension touches, and
+      the injected content scripts are usually where the work's behaviour lives. Network reach
+      hides in fetch/XMLHttpRequest in background/content scripts, in XPCOM channel APIs
+      (nsIChannel/nsIHttpChannel) for XUL-era code, and in the update_url; bundled NPAPI binaries
+      mark native seams that need their own runtime.
+
+  # ═══════════════════════════════════════════ SAFARI EXTENSION (legacy .safariextz) ═══════════
+  - name: Safari extension (legacy .safariextz / .safariextension bundle)
+    id: safari_extension
+    aliases: [safari extension, safariextz, safariextension, safari global page, safari app extension]
+    layer: guest
+    extensions: [".safariextz"]   # the .safariextension/ is a DIR (Info.plist inside); .safariextz = packaged (xar)
+    magic_bytes:
+      - {offset: 0, hex: "78 61 72 21", ascii: "xar!", note: "xar archive — the .safariextz package (signed xar wrapping the .safariextension bundle: Info.plist + global/injected scripts). NB: macOS .pkg is also xar — the Safari-only Info.plist keys below disambiguate."}
+    container:
+      safariextension_bundle: "<name>.safariextension/ dir with Info.plist (Apple plist XML): CFBundleIdentifier (reverse-DNS), Chrome.{Global Page,Popovers,Toolbar Items}, Content.{Scripts.Start/End, Stylesheets, Whitelist/Blacklist}, Permissions.Website Access.{Level, Include Secure Pages}, Update Manifest URL, Builder Version, ExtensionInfoDictionaryVersion. Global Page = background.html."
+      safariextz: "xar! archive (signed) wrapping the .safariextension bundle — the distributable, installed via the (dead) Safari Extensions Gallery or a self-hosted Update Manifest URL (.plist)."
+      app_extension_note: "Safari 10+ (2016) introduced App-Store-only Safari App Extensions (a macOS .app + Swift/JS); legacy .safariextz was deprecated at Safari 12 and CUT OFF at Safari 13 (2018) — it can no longer install on a modern Safari, so a period macOS is mandatory."
+    embedded_strings:
+      plist: ["ExtensionInfoDictionaryVersion", "Builder Version", "Website Access", "Global Page", "Update Manifest URL"]
+    content_markers:   # Safari-SPECIFIC Info.plist keys (a Chrome/.crx or Firefox/.xpi manifest has NONE of these)
+      - 'extensioninfodictionaryversion'
+      - 'builder version'
+      - 'global page'
+      - 'update manifest url'
+    pronom: []
+    confidence: high     # the xar! magic (.safariextz) + the Safari-only Info.plist keys are decisive
+    era_os_hint:
+      eras:
+        - {era: ".safariextz legacy extension (Safari 5-12, 2010-2018)", os: "period macOS (OS X 10.6-10.14) + the exact Safari build — cannot install on Safari 13+"}
+      base_vm: osx-legacy   # period OS X (10.6-10.14) — NOT classic Mac OS 9 (osx-* avoids the mac* → SheepShaver heuristic)
+    analysis_plan:
+      - {tool: "xar unpack (.safariextz)", action: "extract the signed xar → the .safariextension bundle", extract: ["Info.plist", "global page + injected start/end scripts", "signing cert chain"]}
+      - {tool: "Info.plist parse", action: "read the Apple plist", extract: ["CFBundleIdentifier + version", "Chrome.Global Page (background)", "Content.Scripts + Whitelist/Blacklist → which pages", "Permissions.Website Access.Level", "Update Manifest URL → dead update host"]}
+      - {tool: "injected-script scan", action: "static JS scan", extract: ["safari.extension / safari.self.tab messaging APIs (the background↔content seam)", "fetch/XHR endpoints → network layer", "the DOM targets the work rewrites"]}
+    env_recipe:
+      - {layer: host,  step: "Provision a PERIOD macOS VM (an OS X release matching the Builder Version era) — a legacy .safariextz will NOT load on Safari 13+."}
+      - {layer: guest, step: "Install the exact period Safari; enable the Develop menu + 'Allow Unsigned Extensions' (or import the signed .safariextz) to sideload."}
+      - {layer: guest, step: "Load the .safariextension bundle; the Global Page (background.html) + injected content scripts run against the Whitelisted pages."}
+      - {layer: network, step: "Serve/proxy the Update Manifest URL + any hard-coded fetch/XHR endpoints from archive (the update .plist host + backends are dead)."}
+    re_runner:
+      modern:   []   # HONEST: no modern re-runner — Safari dropped .safariextz; a WebExtension/App-Extension port is a rewrite
+      original: ["the exact period Safari in a period macOS VM (OS X 10.x), unsigned-extensions allowed"]
+      decompile_only: ["xar unpack + Info.plist/JS static read (does NOT run)"]
+    fidelity_notes:
+      - {layer: guest, risk: "Safari killed legacy .safariextz (deprecated Safari 12, removed Safari 13 / 2018) — a period macOS + period Safari is MANDATORY; no modern Safari runs it, and an App-Extension/WebExtension port is a rewrite, not the same work."}
+      - {layer: host,  risk: "period macOS in a VM is itself a preservation problem (Apple licensing + hardware coupling) — the HOST layer is harder here than for Chrome/Firefox."}
+      - {layer: network, risk: "the Update Manifest URL + the extension's backends are dead — proxy or the extension silently degrades / refuses to update."}
+    known_endpoints:
+      - {host: "(per-artwork) Update Manifest URL (self-hosted update.plist)", use: "extension auto-update", status: "dead → strip / serve-from-archive"}
+      - {host: "extensions.apple.com (Safari Extensions Gallery)", use: "legacy gallery distribution", status: "shut down 2018 → dead"}
+    notes: >
+      Some browser-artworks shipped a Safari build alongside Chrome + Firefox (e.g. the F.A.T. Lab
+      ad-blockers: Olwimpics/Dash-Out/Tinted-Sheen). Detection: the xar! magic for a packaged
+      .safariextz, OR the Safari-only Info.plist keys (ExtensionInfoDictionaryVersion / Builder
+      Version / Global Page / Update Manifest URL) inside a .safariextension/ bundle — none of which a
+      Chrome (.crx/modern_web) or Firefox (.xpi/firefox_extension) manifest carries. Composes with
+      web_html when the injected scripts rewrite pages. The hard part is the HOST layer: a period
+      macOS + period Safari VM.
+    investigation_hints: >
+      The Info.plist decides scope + entry: Chrome.Global Page names the background page,
+      Content.Scripts.Start/End are the injected content scripts (where the behaviour lives), and
+      Content.Whitelist/Blacklist + Permissions.Website Access scope exactly which pages the work
+      touches. Network reach hides in fetch/XMLHttpRequest in the global page + injected scripts and
+      in the Update Manifest URL; the safari.extension / safari.self messaging APIs mark the
+      background↔content seam. Builder Version dates the authoring Safari/OS X for the period VM.
+
+  # ═══════════════════════════════════════════ PULSE 3D ═════════════════════════════════════════
+  - name: Pulse 3D (Pulse Player web plugin)
+    id: pulse3d
+    aliases: [pulse3d, pulse 3d, pulse player, pwc, pws, superscape]
+    layer: guest
+    extensions: [".pwc", ".pws"]
+    magic_bytes: []   # no public byte signature for .pwc/.pws — detected by extension + the web embed
+    container:
+      web_embed: "<embed type=\"application/x-pulse\" pluginspage=\"http://www.pulse3d.com/...\"> OR <object classid=... (Pulse Player ActiveX; classid per plugin version)>. .pwc = Pulse world/content, .pws = Pulse stream/scene."
+      no_format_spec: "the .pwc/.pws binary format is UNDOCUMENTED (proprietary Pulse Entertainment) — no PRONOM, no parser, no decompiler."
+    embedded_strings:
+      html_embed: ["<embed type=\"application/x-pulse\">", "pluginspage=...pulse3d.com", "<object> Pulse Player ActiveX (classid per plugin version)"]
+    pronom: []
+    confidence: low     # extension + the HTML embed are the only reliable signals; the binary is opaque
+    era_os_hint:
+      eras:
+        - {era: "Pulse Player 1999-2005 (web 3D plugin era)", os: "windows-xp + IE (Pulse Player 5.x NPAPI/ActiveX)"}
+      base_vm: windows-xp
+    analysis_plan:
+      - {tool: "text/HTML scan", action: "locate embeds", extract: ["<embed application/x-pulse> + pluginspage", "referenced .pwc/.pws assets", "the Pulse Player version the page requests"]}
+      - {tool: "(no decompiler)", action: "inventory only", extract: ["file inventory + sizes; the .pwc/.pws content cannot be decompiled — flag VM-only"]}
+    env_recipe:
+      - {layer: host,  step: "Provision a Win-XP VM (composes with the web_html period-browser recipe)."}
+      - {layer: guest, step: "Install Pulse Player 5.2 + a period IE in the VM (the ONLY way to render Pulse content — no re-implementation exists)."}
+      - {layer: guest, step: "Open the host page in the period IE; the Pulse Player plugin loads the .pwc/.pws. Original assets untouched."}
+      - {layer: network, step: "Serve the plugin installer + any streamed .pws from archive (pulse3d.com is dead)."}
+    re_runner:
+      modern:   []   # HONEST: no modern re-implementation of Pulse 3D exists.
+      original: ["Pulse Player 5.2 plug-in + period IE in a Win-XP VM"]
+    fidelity_notes:
+      - {layer: guest, risk: "HARD VM-only: no decompiler and no modern player — the work is only reproducible inside the period IE+Pulse-Player VM. If the plugin can't be installed, the piece is effectively lost."}
+      - {layer: host,  risk: "3D navigation/rendering tuned to the Pulse Player's software/early-GL pipeline; look + interaction differ from any modern viewer (there is none)."}
+    known_endpoints:
+      - {host: "www.pulse3d.com / pulse3d.com", use: "Pulse Player plugin download + pluginspage + streamed scenes", status: "dead → archived installer / serve-from-archive"}
+    notes: >
+      A sample work's hardest dependency (Pulse 3D plugin v5.2 in the IE6/IE8 period browser).
+      Primarily a web_html composition CHILD — a page embeds it via <embed type=application/x-pulse>
+      (see web_html plugin_embeds). No open decompiler and no modern re-runner: detection + a HARD
+      VM-only flag is the honest verdict (routing.py routes it to the flagged-note VM-only seam).
+
+
+  # ═══════════════════════════════════════════ UNITY ═══════════════════════════════════════════
+  - name: Unity engine build (Windows / Mac / Linux player + WebGL)
+    id: unity
+    aliases: [unity, unity3d, unity engine, il2cpp, mono, unityplayer, monobleedingedge]
+    layer: guest
+    extensions: [".unity3d", ".assetbundle", ".unityweb"]   # asset bundles / WebGL data; the player is a PE (native_pe) beside a *_Data/ dir
+    magic_bytes:
+      - {offset: 0, hex: "55 6E 69 74 79 46 53 00", ascii: "UnityFS\\0", note: "UnityFS asset bundle (UnityFS + int32 BE version + two NUL-strings: generation + exact engine revision e.g. 2019.4.1f1)"}
+      - {offset: 0, hex: "55 6E 69 74 79 57 65 62", ascii: "UnityWeb", note: "legacy UnityWeb bundle (pre-5.3 Web Player era)"}
+      - {offset: 0, hex: "55 6E 69 74 79 52 61 77", ascii: "UnityRaw", note: "legacy UnityRaw (uncompressed) bundle"}
+    container:
+      bundle_layout: "A Unity work is a BUNDLE, not a file: a player (.exe/.app/.x86_64 or a WebGL Build/) + a <name>_Data/ dir holding SerializedFiles (globalgamemanagers, *.assets, level*) + the scripting backend."
+      serializedfile: "globalgamemanagers / *.assets are SerializedFiles: BE header metadata_size u32 @0, file_size u32 @4, format_version u32 @8, data_offset u32 @12; format>=9 → endianness+reserved @16 then NUL-terminated unity-version string @20 (format>=22 → 64-bit fields, string @48). The version string (e.g. 2019.4.1f1) → era + player VM."
+      scripting_backend: "Mono → <Data>/Managed/Assembly-CSharp.dll (+ UnityEngine.dll) = standard .NET IL, cleanly decompilable (ilspycmd/dnSpy); MonoBleedingEdge runtime bundled. IL2CPP → GameAssembly.dll (or libil2cpp.so/.dylib) + <Data>/il2cpp_data/Metadata/global-metadata.dat = AOT native, needs an il2cpp dumper (Il2CppDumper/Il2CppInspector) + Ghidra. Backend is identity-defining for recovery."
+      platforms: "Windows: <name>.exe + UnityPlayer.dll + <name>_Data/. Mac: <name>.app/Contents/Resources/Data. Linux: <name>.x86_64 + UnityPlayer.so + <name>_Data/. WebGL: Build/ with *.wasm + *.data(.unityweb) + *.loader.js + *.framework.js."
+    embedded_strings:   # a packaged Unity launcher/engine PE is otherwise a generic native_pe
+      dlls: ["UnityPlayer.dll", "UnityCrashHandler64.exe", "UnityCrashHandler32.exe", "GameAssembly.dll"]
+      strings: ["UnityEngine", "il2cpp", "MonoBleedingEdge", "globalgamemanagers", "Unity Technologies"]
+    pronom: []   # no PUID for Unity SerializedFiles / asset bundles
+    confidence: high     # UnityFS magic + the UnityPlayer.dll launcher marker are decisive; the *_Data layout confirms
+    era_os_hint:
+      eras:
+        - {era: "Unity 4.x/5.x 2012-2016", os: "windows-7 / OS X; Web Player (EOL 2016) for .unity3d"}
+        - {era: "Unity 2017-2019 LTS 2017-2020", os: "windows-10 / modern macOS / Linux; IL2CPP common"}
+        - {era: "Unity 2020-2022 LTS / Unity 6 2020-2024+", os: "modern Windows/macOS/Linux; pin the matching Editor/Player"}
+      base_vm: windows-10     # typical contemporary Unity build; adjust to era (win7 for 5.x, modern for 2021+)
+    analysis_plan:
+      - {tool: "unity-deep-read (data-layout)", action: "parse-only fingerprint (worker, no engine)", extract: ["Unity version from globalgamemanagers/*.assets SerializedFile header (or UnityFS bundle)", "Mono vs IL2CPP scripting backend", "platform (Win/Mac/Linux/WebGL)", "Assembly-CSharp.dll pointer → .NET reader"]}
+      - {tool: "AssetRipper", action: "export assets + scripts (side-car)", extract: ["scenes/prefabs/assets → project tree", "recovered C# (Mono) or stubs (IL2CPP)", "embedded URLs/endpoints"], url: "https://github.com/AssetRipper/AssetRipper"}
+      - {tool: "ilspycmd / dnSpy", action: "decompile Mono game code", extract: ["C# from Managed/Assembly-CSharp.dll (standard .NET IL)"], url: "https://github.com/icsharpcode/ILSpy"}
+      - {tool: "Il2CppDumper / Il2CppInspector", action: "dump IL2CPP metadata (side-car)", extract: ["type/method names from global-metadata.dat + GameAssembly base → Ghidra symbols"], url: "https://github.com/Perfare/Il2CppDumper"}
+    env_recipe:
+      - {layer: guest, step: "Read the Unity version from <name>_Data/globalgamemanagers — that pins the Editor/Player era to install."}
+      - {layer: guest, step: "Determine the backend: Managed/Assembly-CSharp.dll = Mono (decompile with ilspycmd/dnSpy); il2cpp_data/Metadata/global-metadata.dat + GameAssembly = IL2CPP (dump, then Ghidra)."}
+      - {layer: host,  step: "Run the ORIGINAL build directly on a matching-era OS (Win: the .exe beside *_Data/; Mac: the .app; Linux: the .x86_64). Original assets untouched."}
+      - {layer: guest, step: "WebGL: serve the build dir over HTTP (the loader + *.wasm/*.data need a web server; file:// won't load) — a modern browser runs it, but PIN the exact build."}
+      - {layer: network, step: "Scan exported scripts/scenes (AssetRipper) for hard-coded backend URLs → serve-from-archive proxy (leaderboards/analytics/asset CDNs are dead or drift)."}
+    re_runner:
+      modern:   ["the original Unity Player build on a matching-era OS (Unity builds are self-contained — supply the OS, not a re-implementation)", "WebGL build served over HTTP in a pinned modern browser"]
+      original: ["the exact Unity Editor/Player version (from globalgamemanagers) for rebuild/inspection", "period Windows/macOS VM for a 4.x/5.x build"]
+      decompile_only: ["AssetRipper (asset+script export; does NOT run)", "ilspycmd/dnSpy (Mono → C#)", "Il2CppDumper/Il2CppInspector (IL2CPP metadata)"]
+    fidelity_notes:
+      - {layer: host,  risk: "GPU/driver-coupled rendering (shader compilation, post-processing, HDR) — the exact image varies by GPU/graphics API (D3D11/Vulkan/Metal/WebGL); record the target hardware."}
+      - {layer: guest, risk: "frame-rate-coupled logic (physics/animation tied to Time.deltaTime vs fixed timestep) — behaviour can drift at a different framerate/refresh."}
+      - {layer: guest, risk: "IL2CPP builds have NO managed assemblies — game logic is only recoverable via a metadata dump + native RE; if the backend is IL2CPP, plan for a much harder analysis."}
+      - {layer: network, risk: "online features (leaderboards, analytics, asset bundles fetched at runtime) point at dead/drifting servers — proxy or the work degrades."}
+    known_endpoints:
+      - {host: "(per-artwork) game backend / leaderboard / analytics hosts", use: "runtime API/asset-bundle fetches embedded in scripts", status: "dead/drifts → serve-from-archive proxy"}
+      - {host: "config.uca.cloud.unity3d.com / cdp.cloud.unity3d.com", use: "Unity Analytics / Remote Config phone-home", status: "version-dependent → block/proxy for a faithful offline replay"}
+    notes: >
+      Contemporary media-art works increasingly ship as Unity builds. Detection keys off the DATA
+      layout (a *_Data/ dir + SerializedFiles) + the UnityFS bundle magic + the UnityPlayer.dll
+      launcher marker — NOT the filename. The Windows launcher .exe also fires native_pe (a thin PE
+      bootstrapper); routing.py reroutes it to the Unity reader (like a projector). The single most
+      important recovery fact is Mono-vs-IL2CPP: Mono → clean C# decompile; IL2CPP → AOT native, hard.
+    investigation_hints: >
+      Establish the scripting backend first — Managed/Assembly-CSharp.dll (Mono) yields real C# via
+      the decompile/AssetRipper export, where behaviour lives in MonoBehaviour subclasses
+      (Start/Update/coroutines); IL2CPP yields only type/method names from the metadata dump. Grep
+      the exported scripts for UnityWebRequest/WWW/HttpClient/Socket usages AND the serialized
+      scene/asset text for URL-carrying fields — endpoints are as often data as code.
+      globalgamemanagers pins the exact engine version; frame-rate-coupled logic
+      (Time.deltaTime vs fixed timestep) and GPU/driver-coupled shaders are the fidelity risks to
+      note against anything timing- or image-critical.
+
+# ───────────────────────────────────────────────────────────────────────────────────────────
+#  GENERIC / UNKNOWN FALLBACK MODULE  (the open-world "zoo" tail)
+#  Loaded ONLY when no concrete module's `matches` fires. It NEVER forces a wrong guess: it flags
+#  needs-human and lets the cheap AI (analysis/fast) reason about the unidentified member.
+# ───────────────────────────────────────────────────────────────────────────────────────────
+_fallback:
+  name: Generic / unknown runtime (AI-assisted)
+  id: _fallback
+  layer: guest
+  matches: "no concrete module fired (no ext/magic/container/string hit, and no declared runtime)"
+  confidence: low
+  analysis_plan:
+    - {tool: "magika + format-ID", action: "best-effort classify", extract: ["coarse type guess"]}
+    - {tool: "scan_strings", action: "string scan", extract: ["embedded URLs/paths/runtime hints"]}
+    - {tool: "analysis/fast LLM", action: "reason", extract: ["hypothesis about the runtime, flagged as LLM_FALLBACK authority (lowest precedence)"]}
+  env_recipe:
+    - {layer: guest, step: "FLAG needs-human: runtime unidentified. Record the strongest partial signal + the LLM hypothesis as a GUESS (verify_in_rvmc=true)."}
+    - {layer: host,  step: "Suggest a generic period VM from any era hint the AI inferred; never assert a base_vm with confidence."}
+  re_runner: {modern: [], original: ["unknown — human determination required"]}
+  fidelity_notes:
+    - {layer: guest, risk: "runtime unknown → all fidelity properties unknown; do NOT claim resolution from static analysis."}
+  known_endpoints: []
+  notes: >
+    Graceful open-world handling (charter: flag every guess). An unmatched member becomes a
+    flagged GUEST finding + a runbook FLAG, never a forced classification. The cheap AI proposes;
+    a deterministic signal or a human always overrides (Authority: LLM_FALLBACK < HUMAN < DETERMINISTIC).

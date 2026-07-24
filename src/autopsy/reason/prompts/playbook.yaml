@@ -1,0 +1,119 @@
+# The black-box approach playbook (DESIGN §3A) — reusable, teachable strategies for cracking an
+# unknown born-digital artwork. TWO roles: documentation for conservators, AND priors fed to the
+# think-model in Phase 2 (a strategy library it pattern-matches the file tree + facts against).
+#
+# It is DATA, not code (charter: prompts/playbook are config). It grows as conservators learn new
+# black-box patterns, so the approach compounds instead of resetting each artwork.
+#
+# Each strategy: a TRIGGER (what in the KB activates it) and a MOVE (what to probe / what to write
+# into the runbook). EVERY move obeys ENV-FIRST, ART-UNTOUCHED (DESIGN §1A): build/adapt the
+# environment around the work; never alter the artwork itself.
+#
+# `layer` ties the strategy to the host/guest/network conservation model (DESIGN §1B).
+
+version: 1
+governing_principles:
+  - env_first_art_untouched: >
+      Never alter the artwork. Build/adapt the environment around it ("own the original, supply the
+      runtime" — ScummVM/OpenMW bring the engine, never touch the assets). The runbook describes
+      ENVIRONMENT construction, not art-patching.
+  - deterministic_owns_ground_truth: >
+      Header/manifest parses own the facts (entry point, deps, formats). The LLM plans, disambiguates
+      intent, and writes prose — it never overrides a deterministic fact. A contradicting header is a
+      hard override of any LLM guess.
+  - flag_every_guess_cite_every_fact: >
+      Each KB/runbook claim carries evidence + a confidence; inferred-not-verified items are marked;
+      access-copy vs preservation-master is always stated.
+  - parse_never_execute: >
+      Binaries are parsed (pefile/LIEF/readelf -d, RE-MCP decompile), never executed and never `ldd`.
+      Good preservation practice (don't trip a legacy installer mid-characterization), not a security
+      control — it is art, not malware.
+
+strategies:
+  - id: format_to_runtime_matching
+    layer: guest
+    trigger: >
+      A known PUID/MIME with a known player (Flash/Director/VRML/QuickTime…) appears in the formats.
+    move: >
+      Name the runtime. (Fleet) resolve it to tools-box catalog rows via handles_mime/handles_ext.
+      The runbook installs the *runtime*, never the art.
+
+  - id: autorun_entry_point_reading
+    layer: guest
+    trigger: >
+      An autorun.inf, projector .exe, JAR Main-Class, package.json main, .desktop Exec=, or
+      index.html is present.
+    move: >
+      Read the DETERMINISTIC entry point (§3) from the header/manifest; the runbook launches *that*.
+      The think-model may only disambiguate which launcher is "the work" — never override the header.
+
+  - id: supply_the_engine
+    layer: guest
+    trigger: >
+      Open/standard assets plus a re-implementable engine exists (ScummVM / OpenMW / Ruffle /
+      DirPlayer / ProjectorRays).
+    move: >
+      Bring the engine to the original assets; NEVER touch the assets. The cleanest env-first move.
+
+  - id: fork_aware_disk_image_first
+    layer: host
+    trigger: >
+      Mac OS 9 / HyperCard / resource-fork carriers (AppleDouble, `._*` sidecars, HFS/HFS+ images);
+      PRONOM is blind here (no HyperCard entries).
+    move: >
+      Preserve the resource fork (do NOT zip-flatten it). Treat the carrier as a disk image and walk
+      it as an image. Flag fork carriers in the KB (structure.fork_carriers); note a Classic env in
+      the runbook. Never plan a probe that strips the fork.
+
+  - id: dependency_closure
+    layer: guest
+    trigger: >
+      PE/ELF imports list libraries/runtimes (DT_NEEDED sonames, imported DLLs), or dependency
+      manifests/lockfiles are present.
+    move: >
+      Resolve each dependency to a provisioning step (a runtime/lib install). Any unresolved edge
+      becomes a runbook FLAG "requires execution to resolve — verify in rvmc". Mark the dependency
+      graph 'closed' only when every edge is identified or flagged.
+
+  - id: packed_or_obfuscated
+    layer: guest
+    trigger: >
+      High-entropy sections, a packer signature, or unreadable/obfuscated code in a binary member.
+    move: >
+      RE-MCP decompile (pyghidra-mcp / radare2) the flagged member to read intent WITHOUT executing.
+      If still opaque, write a runbook FLAG "packed section — confirm behavior at runtime in rvmc".
+
+  - id: dead_backend_network_dependency
+    layer: network
+    trigger: >
+      Embedded URLs, absolute server paths, or backend/socket strings surface (scan_strings).
+    move: >
+      Runbook FLAG: provision a capture/replay or Wayback proxy in rvmc (wayback-cache-proxy); note
+      "dead-soon, capture early". Record the endpoint with handling = proxy/serve-from-archive.
+
+  - id: copy_protection_suspected
+    layer: guest
+    trigger: >
+      CD-check strings, dongle references, or odd disc geometry.
+    move: >
+      Runbook FLAG "requires execution to resolve — verify in rvmc" + (v2) a flux-imaging note.
+      DO NOT attempt a crack here (analysis-only; a §1201 legal gate is v2).
+
+  - id: fidelity_defining_properties
+    layer: any            # distributes across all three layers (DESIGN §1B)
+    trigger: >
+      Frame-rate-sensitive playback, CRT-look intent, latency-critical interaction, or networked
+      behavior is indicated.
+    move: >
+      Record as a `fidelity_risk` (§6) tagged by layer (timing → guest, display → host, live-service
+      → network). Static analysis FLAGS it; the runbook tells the rvmc operator what to watch when
+      running. If reproduced wrong, it is a DIFFERENT work — never claim it resolved from static
+      analysis alone (cf. Flanagan [phage] ran too fast; jodi flat on LCD vs CRT).
+
+  - id: patch_the_art_last_resort
+    layer: guest
+    trigger: >
+      Nothing above resolves the work without altering it.
+    move: >
+      An explicit `patch_art` runbook flag with rationale — NEVER the default. The original stays
+      untouched on disk; patching the art is a flagged deviation, the last resort only.

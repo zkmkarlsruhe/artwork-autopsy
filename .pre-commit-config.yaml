@@ -1,0 +1,24 @@
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.9.1
+    hooks:
+      - id: ruff
+        args: [--fix]
+      - id: ruff-format
+
+  - repo: https://github.com/pre-commit/mirrors-mypy
+    rev: v1.14.1
+    hooks:
+      - id: mypy
+        files: ^src/autopsy/domain/
+        additional_dependencies: [pydantic]
+
+  - repo: local
+    hooks:
+      # Framework-isolation rule #1 (charter): pydantic_ai only inside reason/.
+      - id: import-ban-pydantic-ai
+        name: ban pydantic_ai outside reason/
+        entry: python scripts/check_import_ban.py
+        language: system
+        pass_filenames: false
+        always_run: true

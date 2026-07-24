@@ -1,0 +1,327 @@
+"""Fixture-based test for the reference static tool ``unpack`` + the plugin registry pattern."""
+
+from __future__ import annotations
+
+import shutil as _shutil
+import subprocess as _subprocess
+from pathlib import Path
+
+import pytest
+
+from autopsy.domain.model import IntakeReport, Layer
+from autopsy.static.registry import REGISTRY
+from autopsy.static.tools.unpack import unpack
+
+
+def test_unpack_self_registered() -> None:
+    """The tool self-registers JUST BY EXISTING (auto-import in static/tools/__init__)."""
+    import autopsy.static.tools  # noqa: F401  triggers auto-import
+
+    names = {spec.name for spec in REGISTRY.all()}
+    assert "unpack" in names
+    spec = REGISTRY.get("unpack")
+    assert 1 in spec.phases and 3 in spec.phases
+
+
+def test_unpack_extracts_and_builds_tree(sample_archive: Path, empty_kb: IntakeReport) -> None:
+    findings = unpack(str(sample_archive), empty_kb)
+
+    tree = [f for f in findings if f.kind == "tree"]
+    assert len(tree) == 1
+    assert tree[0].layer is Layer.GUEST
+    assert tree[0].detail["members"] == 3
+    assert "sha256" in tree[0].detail
+
+    dest = Path(tree[0].detail["dest"])  # type: ignore[arg-type]
+    assert (dest / "PLAY.exe").is_file()
+    assert (dest / "assets" / "main.dir").is_file()
+
+
+def test_unpack_flags_resource_fork_carrier(sample_archive: Path, empty_kb: IntakeReport) -> None:
+    """AppleDouble ``._*`` sidecars are flagged as fork carriers, NOT silently flattened (DESIGN §9.1)."""
+    findings = unpack(str(sample_archive), empty_kb)
+    carriers = [f for f in findings if f.kind == "fork-carrier"]
+    assert any("._PLAY.exe" in f.summary for f in carriers)
+    assert all(f.layer is Layer.HOST for f in carriers)
+
+
+def test_unpack_via_registry_spec(sample_archive: Path, empty_kb: IntakeReport) -> None:
+    """A registered ToolSpec is callable through the Tool port (charter rule #2)."""
+    spec = REGISTRY.get("unpack")
+    findings = spec(str(sample_archive), empty_kb)
+    assert any(f.kind == "tree" for f in findings)
+
+
+def test_generic_bin_is_not_a_mac_archive(tmp_path: Path) -> None:
+    """A plain ``.bin`` asset must NOT be misrouted as a StuffIt/MacBinary carrier (codex P1)."""
+    from autopsy.static.tools.unpack import _is_mac_archive
+
+    elf = tmp_path / "firmware.bin"
+    elf.write_bytes(b"\x7fELF" + b"\x00" * 300)
+    assert _is_mac_archive(elf) is False
+    blob = tmp_path / "data.bin"
+    blob.write_bytes(b"just some random payload bytes " * 8)
+    assert _is_mac_archive(blob) is False
+    # a real StuffIt magic still IS detected
+    sit = tmp_path / "art.sit"
+    sit.write_bytes(b"SIT!" + b"\x00" * 200)
+    assert _is_mac_archive(sit) is True
+
+
+def test_mac_archive_without_unar_degrades_to_note(tmp_path: Path, empty_kb: IntakeReport) -> None:
+    """A StuffIt archive with ``unar`` absent flags a note — never raises (codex P2 / never-crash)."""
+    import shutil
+
+    from autopsy.static.tools import unpack as unpack_mod
+
+    sit = tmp_path / "mac-work.sit"
+    sit.write_bytes(b"SIT!" + b"\x00" * 400)
+    # Force the unar-missing branch deterministically regardless of the host.
+    orig_which = shutil.which
+    unpack_mod.shutil.which = lambda name: None if name == "unar" else orig_which(name)
+    try:
+        findings = unpack_mod.unpack(str(sit), empty_kb)
+    finally:
+        unpack_mod.shutil.which = orig_which
+    assert len(findings) == 1
+    assert findings[0].kind == "re-deep-read"
+    assert findings[0].detail["runtime"] == "classic_mac"
+    assert "unar" in findings[0].detail["tool"]
+
+
+# ---------------------------------------------------------------------------
+# EXTRACTION BRIDGE #1 — installer executables (magic-driven detection)
+# ---------------------------------------------------------------------------
+
+
+def _pe(body: bytes = b"") -> bytes:
+    """A minimal PE-ish prefix ('MZ' stub) so the sample looks like a real executable."""
+    return b"MZ\x90\x00" + b"\x00" * 60 + body
+
+
+def test_installer_kind_detects_by_magic(tmp_path: Path) -> None:
+    """Installers are identified by MAGIC/signature, NOT filename (a bare setup.exe / setup)."""
+    from autopsy.static.tools.unpack import _installer_kind
+
+    # NSIS — the DEADBEEF + "NullsoftInst" marker sits inside the PE (7z: offset=4).
+    nsis = tmp_path / "setup.exe"
+    nsis.write_bytes(_pe(b"\xef\xbe\xad\xdeNullsoftInst" + b"\x00" * 100))
+    assert _installer_kind(nsis) == "nsis"
+
+    # Inno Setup — the appended "Inno Setup Setup Data" data-marker.
+    inno = tmp_path / "install"  # NO extension — pure magic
+    inno.write_bytes(_pe(b"Inno Setup Setup Data (6.2.0)"))
+    assert _installer_kind(inno) == "inno"
+
+    # InstallShield (string) and its CAB (offset-0 magic), Wise, Mac VISE.
+    ishield = tmp_path / "Setup.exe"
+    ishield.write_bytes(_pe(b"...InstallShield Wizard..."))
+    assert _installer_kind(ishield) == "installshield"
+    cab = tmp_path / "data1.cab"
+    cab.write_bytes(b"MSCF\x00\x00\x00\x00" + b"\x00" * 40)
+    assert _installer_kind(cab) == "mscab"
+    iscab = tmp_path / "data1.hdr"
+    iscab.write_bytes(b"ISc(\x00\x00\x00\x00" + b"\x00" * 40)
+    assert _installer_kind(iscab) == "installshield"
+    wise = tmp_path / "wsetup.exe"
+    wise.write_bytes(_pe(b"WiseMain\x00 blah"))
+    assert _installer_kind(wise) == "wise"
+    vise = tmp_path / "Installer"  # Mac VISE self-extractor, no extension
+    vise.write_bytes(b"\x00" * 20 + b"Installer VISE 3.6" + b"\x00" * 20)
+    assert _installer_kind(vise) == "vise"
+
+
+def test_plain_executable_is_not_an_installer(tmp_path: Path, empty_kb: IntakeReport) -> None:
+    """A normal game/art .exe has NO installer signature → unpack leaves it for the deep-readers."""
+    from autopsy.static.tools.unpack import _installer_kind, unpack
+
+    play = tmp_path / "PLAY.EXE"
+    play.write_bytes(_pe(b"just a normal projector, no installer strings here"))
+    assert _installer_kind(play) is None
+    # unpack returns NOTHING and creates NO .unpacked dir (it is not a wrapper we expand).
+    assert unpack(str(play), empty_kb) == []
+    assert not (tmp_path / "PLAY.EXE.unpacked").exists()
+
+
+def test_installer_without_tool_degrades_to_note(tmp_path: Path, empty_kb: IntakeReport) -> None:
+    """An NSIS installer with NO capable extractor CLI flags a note — never raises (never-crash)."""
+    from autopsy.static.tools import unpack as unpack_mod
+
+    nsis = tmp_path / "setup.exe"
+    nsis.write_bytes(_pe(b"\xef\xbe\xad\xdeNullsoftInst" + b"\x00" * 100))
+    orig = _shutil.which
+    unpack_mod.shutil.which = lambda name: None  # no extractor present at all
+    try:
+        findings = unpack_mod.unpack(str(nsis), empty_kb)
+    finally:
+        unpack_mod.shutil.which = orig
+    assert len(findings) == 1
+    assert findings[0].kind == "re-deep-read"
+    assert findings[0].detail["container"] == "installer:nsis"
+    assert "7z" in findings[0].detail["tool"]
+
+
+# ---------------------------------------------------------------------------
+# EXTRACTION BRIDGE #2 — disk images (magic-driven detection)
+# ---------------------------------------------------------------------------
+
+
+def _iso_bytes(payload: bytes = b"") -> bytes:
+    """Bytes with the ISO-9660 primary-volume-descriptor id 'CD001' at 0x8001."""
+    buf = bytearray(0x8000)
+    buf += b"\x01CD001\x01\x00"  # descriptor type 1, id, version
+    buf += payload
+    return bytes(buf)
+
+
+def test_disk_image_kind_detects_by_magic(tmp_path: Path) -> None:
+    """ISO (CD001@0x8001), DMG (koly trailer), HFS+ (H+@1024) are identified by MAGIC, not ext."""
+    from autopsy.static.tools.unpack import _disk_image_kind
+
+    iso = tmp_path / "artwork.bin"  # deliberately wrong ext — magic must still win
+    iso.write_bytes(_iso_bytes())
+    assert _disk_image_kind(iso) == "iso"
+
+    dmg = tmp_path / "artwork.dmg"
+    dmg.write_bytes(b"\x00" * 4096 + b"koly" + b"\x00" * 508)  # koly trailer at the end
+    assert _disk_image_kind(dmg) == "dmg"
+
+    hfsplus = tmp_path / "vol.img"
+    body = bytearray(2048)
+    body[1024:1026] = b"H+"
+    hfsplus.write_bytes(bytes(body))
+    assert _disk_image_kind(hfsplus) == "hfsplus"
+
+    # ext fallback: an unknown-fs .toast still routes to a 7z/unar sniff attempt.
+    toast = tmp_path / "burn.toast"
+    toast.write_bytes(b"\x00" * 5000)
+    assert _disk_image_kind(toast) == "iso"
+
+    # a plain data blob with a non-image ext is NOT a disk image.
+    blob = tmp_path / "data.bin"
+    blob.write_bytes(b"\x00" * 5000)
+    assert _disk_image_kind(blob) is None
+
+
+def test_disk_image_without_tool_degrades_to_note(tmp_path: Path, empty_kb: IntakeReport) -> None:
+    """A bare .iso with NO capable extractor CLI yields a note, not an exception (never-crash)."""
+    from autopsy.static.tools import unpack as unpack_mod
+
+    iso = tmp_path / "artwork.iso"
+    iso.write_bytes(_iso_bytes())
+    orig = _shutil.which
+    unpack_mod.shutil.which = lambda name: None
+    try:
+        findings = unpack_mod.unpack(str(iso), empty_kb)
+    finally:
+        unpack_mod.shutil.which = orig
+    assert len(findings) == 1
+    assert findings[0].kind == "re-deep-read"
+    assert findings[0].detail["container"] == "disk-image:iso"
+
+
+def test_container_extractor_failure_degrades_to_note(
+    tmp_path: Path, empty_kb: IntakeReport
+) -> None:
+    """A present CLI that FAILS on a (corrupt) image degrades to a flagged note, never a crash."""
+    from autopsy.static.tools import unpack as unpack_mod
+
+    iso = tmp_path / "corrupt.iso"
+    iso.write_bytes(_iso_bytes(b"truncated garbage"))
+    orig_which = unpack_mod.shutil.which
+    orig_run = unpack_mod.subprocess.run
+    unpack_mod.shutil.which = lambda name: "/usr/bin/7z" if name == "7z" else None
+
+    def _boom(*_a, **_k):
+        raise _subprocess.CalledProcessError(2, "7z", stderr=b"corrupt")
+
+    unpack_mod.subprocess.run = _boom
+    try:
+        findings = unpack_mod.unpack(str(iso), empty_kb)
+    finally:
+        unpack_mod.shutil.which = orig_which
+        unpack_mod.subprocess.run = orig_run
+    assert len(findings) == 1
+    assert findings[0].kind == "re-deep-read"
+    assert "extractor failed" in findings[0].summary
+
+
+@pytest.mark.skipif(
+    _shutil.which("genisoimage") is None or _shutil.which("7z") is None,
+    reason="needs genisoimage (build the fixture) + 7z (extract it)",
+)
+def test_unpack_extracts_real_iso(tmp_path: Path, empty_kb: IntakeReport) -> None:
+    """END-TO-END: a real ISO-9660 image is expanded so its members become normal files."""
+    payload = tmp_path / "payload"
+    (payload / "sub").mkdir(parents=True)
+    (payload / "ART.EXE").write_bytes(b"MZ fake projector")
+    (payload / "sub" / "main.dir").write_bytes(b"XFIR movie")
+    iso = tmp_path / "artwork.iso"
+    _subprocess.run(
+        ["genisoimage", "-quiet", "-r", "-J", "-V", "ARTCD", "-o", str(iso), str(payload)],
+        check=True,
+        capture_output=True,
+    )
+
+    findings = unpack(str(iso), empty_kb)
+    tree = [f for f in findings if f.kind == "tree"]
+    assert len(tree) == 1
+    assert tree[0].detail["container"] == "disk-image:iso"
+    assert tree[0].detail["members"] >= 2
+    dest = Path(tree[0].detail["dest"])  # type: ignore[arg-type]
+    names = {p.name.lower() for p in dest.rglob("*") if p.is_file()}
+    assert "art.exe" in names and "main.dir" in names
+
+
+@pytest.mark.skipif(
+    _shutil.which("genisoimage") is None or _shutil.which("7z") is None,
+    reason="needs genisoimage + 7z",
+)
+def test_recursively_unpack_reaches_iso_inside_zip(tmp_path: Path, empty_kb: IntakeReport) -> None:
+    """A disk image buried in a .zip is expanded by the recursion so its payload becomes reachable."""
+    import zipfile as _zip
+
+    from autopsy.domain.pipeline import _recursively_unpack, _unpacked_members
+
+    payload = tmp_path / "payload"
+    payload.mkdir()
+    (payload / "install_mrj-work.jar").write_bytes(b"PK\x03\x04 fake jar")
+    iso = tmp_path / "disc.iso"
+    _subprocess.run(
+        ["genisoimage", "-quiet", "-r", "-o", str(iso), str(payload)],
+        check=True,
+        capture_output=True,
+    )
+    ws = tmp_path / "ws"
+    top = ws / "bundle.zip.unpacked"
+    top.mkdir(parents=True)
+    with _zip.ZipFile(top / "inner.zip", "w") as z:
+        z.write(iso, "disc.iso")
+
+    n = _recursively_unpack(empty_kb, ws)
+    members = _unpacked_members(ws)
+    assert n >= 2, f"expected inner.zip + disc.iso expanded, got {n}"
+    assert any(m.endswith("install_mrj-work.jar") for m in members), members
+
+
+def test_recursively_unpack_reaches_doubly_nested(tmp_path: Path, empty_kb: IntakeReport) -> None:
+    """A .zip inside a .zip inside the bundle is expanded to fixpoint, so buried content (a Chrome
+    extension manifest, a Director projector) becomes a reachable member (run-graph-spec Stage 1)."""
+    import zipfile as _zip
+
+    from autopsy.domain.pipeline import _recursively_unpack, _unpacked_members
+
+    ws = tmp_path
+    top = ws / "bundle.zip.unpacked"
+    top.mkdir()
+    deep = ws / "deep.zip"
+    with _zip.ZipFile(deep, "w") as z:
+        z.writestr("Chrome/manifest.json", '{"manifest_version": 2, "name": "x"}')
+    with _zip.ZipFile(top / "inner.zip", "w") as z:
+        z.write(deep, "deep.zip")
+    deep.unlink()
+
+    n = _recursively_unpack(empty_kb, ws)
+    members = _unpacked_members(ws)
+    assert n >= 2, f"expected inner.zip + deep.zip unpacked, got {n}"
+    assert any(m.endswith("manifest.json") for m in members), members

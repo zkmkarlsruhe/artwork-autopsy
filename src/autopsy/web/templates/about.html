@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{{ title }} — researcher hub</title>
+  <link rel="stylesheet" href="/static/app.css{% if css_v %}?v={{ css_v }}{% endif %}" />
+  <link rel="stylesheet" href="/static/about.css" />
+  {% if diagram %}
+  <!-- Vendored locally (no CDN — the box may be air-gapped): static/vendor/. -->
+  <script src="/static/vendor/mermaid.min.js"></script>
+  <script>
+    mermaid.initialize({ startOnLoad: true, theme: "neutral", securityLevel: "loose" });
+  </script>
+  {% endif %}
+</head>
+<body>
+  <main class="wrap hub">
+
+    <header class="hub-head">
+      <p class="kicker">Researcher hub</p>
+      <h1>artwork-autopsy</h1>
+      <p class="tagline">Tear into a born-digital artwork, work out what it is, and figure out how to
+        run it again.</p>
+      <nav class="hub-nav">
+        <a href="/">Analyze a work</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#approach">Approach</a>
+        <a href="#use">How to use</a>
+        <a href="#roadmap">Roadmap</a>
+        <a href="#timeline">Timeline</a>
+        <a href="#contribute">Contribute</a>
+      </nav>
+    </header>
+
+    <!-- WHAT IT IS ------------------------------------------------------- -->
+    <section id="what">
+      <h2>What it is</h2>
+      <p>
+        <code>artwork-autopsy</code> ingests a born-digital artwork — a zip, a disc image, a loose
+        bundle — and produces a concrete, actionable proposal for <strong>how to bring it back to
+        life</strong>: what it is, what's inside, where the <em>entry point</em> is, which legacy
+        runtime(s) and OS it needs, and which tools to throw at it. It is <strong>analysis-only</strong>:
+        it emits three artifacts — a <strong>Knowledge Base</strong>, a <strong>Runbook</strong>, and
+        <strong>Suggestions</strong> (base-VM + tools) — and stops. It never builds an environment or
+        runs the work; that is a human-in-the-loop job downstream (rvmc).
+      </p>
+      <p>
+        It fills a real gap: format-ID tools stop at file statistics and emulation services stop at
+        environment matching — nobody automates <em>runtime-behaviour analysis</em> of an unknown
+        interactive work. We do, with an LLM-orchestrated, <strong>deterministically-gated</strong>
+        pipeline that reasons about cross-file structure, the entry point, dependency closure, and
+        fidelity — then hands a person a runbook.
+      </p>
+    </section>
+
+    <!-- ARCHITECTURE ----------------------------------------------------- -->
+    <section id="architecture">
+      <h2>Architecture</h2>
+      <p class="muted">
+        Intake (+ human context) → reconciling classifier → runtime-module dispatch (declared/detected,
+        multi-module) → RoutingDeepReader (ProjectorRays / JADX / Ghidra) → run graph + the
+        host/guest/network 3-layer → the analyst (agentic investigator session loop) → IntakeReport + runbook → rvmc
+        handoff. Full write-up:
+        <a href="https://github.com/" onclick="return false" title="docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a>.
+      </p>
+      {% if diagram %}
+      <div class="mermaid">{{ diagram }}</div>
+      {% else %}
+      <p class="muted">Diagram source unavailable (docs/ARCHITECTURE.md not found in this deploy).</p>
+      {% endif %}
+    </section>
+
+    <!-- APPROACH --------------------------------------------------------- -->
+    <section id="approach">
+      <h2>The conservation approach</h2>
+      <div class="cards">
+        <div class="card">
+          <h3>Access-first, not precious</h3>
+          <p>Re-exhibition over reverent preservation. Use any tool, accept some loss if it means the
+            work runs and can be shown again. But: <strong>never destroy the original</strong> (the raw
+            bundle is preserved untouched) and <strong>label every guess</strong> (each finding is a
+            fallible proposal for a human to accept).</p>
+        </div>
+        <div class="card">
+          <h3>Host / guest / network</h3>
+          <p>Every work is characterized along three conservation layers — <strong>host</strong> (what
+            it runs <em>on</em>: OS/VM, display, CRT-vs-LCD), <strong>guest</strong> (what the work
+            <em>is</em> + how it launches), <strong>network</strong> (what it <em>reaches out to</em>,
+            usually dead). The KB, report, and runbook are all organized this way.</p>
+        </div>
+        <div class="card">
+          <h3>Supply the engine</h3>
+          <p>A runtime is an expert <strong>module</strong> (data, not code): how to recognise it,
+            crack it open, rebuild its environment, what to re-run it with, what breaks its identity,
+            which dead servers it phoned home to. Real works need several at once, so modules
+            <strong>compose</strong>.</p>
+        </div>
+        <div class="card">
+          <h3>Modify the env, not the art</h3>
+          <p>We never alter the artwork itself — we build the environment <em>around</em> it (the
+            ScummVM/OpenMW pattern: bring the engine, never touch the assets). Patching the art is a
+            last-resort, explicitly-flagged deviation.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- HOW TO USE ------------------------------------------------------- -->
+    <section id="use">
+      <h2>How to use it</h2>
+      <ol class="steps">
+        <li><strong>Drop a zip</strong> on the <a href="/">analyze page</a> (drag-drop / file picker).
+          It accepts <code>.zip</code>, <code>.7z</code>, <code>.rar</code>, <code>.tar.*</code>.</li>
+        <li><strong>Add a description.</strong> Anything you know — title, artist, year, the runtime you
+          believe it uses, intended host OS / display / peripherals, intended behaviour. These become
+          <strong>HUMAN-authority priors</strong> (the things the bytes can't reveal); the bytes still
+          override a human guess.</li>
+        <li><strong>Watch it reason</strong> round by round in the live phase log, then read the
+          report card: the host/guest/network layers, the entry point, fidelity risks, the run graph,
+          and the suggested base-VM + tools.</li>
+        <li><strong>Download the three artifacts</strong> (KB md+json · Runbook · Suggestions) and take
+          them to your environment-build process.</li>
+      </ol>
+      <p class="muted">
+        Prefer to contribute an example for the corpus? Bundle it as <strong>one zip with a top-level
+        description file</strong> — see <a href="#contribute">Contribute</a>.
+      </p>
+    </section>
+
+    <!-- ROADMAP ---------------------------------------------------------- -->
+    <section id="roadmap">
+      <h2>Roadmap</h2>
+      <div class="road">
+        <div class="road-col shipped">
+          <h3>✅ Shipped</h3>
+          <ul>
+            <li>The standalone chassis (API + web + Postgres job store + storage seams)</li>
+            <li>The deterministic static core (no LLM)</li>
+            <li>The structural loop (RunGraph + deep-read + synthesis)</li>
+            <li>The runtime-module framework (17-module catalog) + deep readers</li>
+            <li>The analyst — the agentic investigator session loop</li>
+          </ul>
+        </div>
+        <div class="road-col progress">
+          <h3>🚧 In progress</h3>
+          <ul>
+            <li>Corpus A/B validation of the analyst</li>
+            <li>The web / net.art module (composition hub)</li>
+            <li>The re-eval judge</li>
+            <li>SOTA-model evaluation</li>
+          </ul>
+        </div>
+        <div class="road-col backfill">
+          <h3>🗺️ Backfill order</h3>
+          <ol>
+            <li>Web-first (net.art / period browser)</li>
+            <li>Director / Java</li>
+            <li>Classifier + fingerprint</li>
+            <li>Ensemble AI</li>
+          </ol>
+          <p class="muted">Open-world zoo goal + the examples-corpus drive.</p>
+        </div>
+      </div>
+      <p><a href="https://github.com/" onclick="return false" title="ROADMAP.md">Full roadmap →
+        ROADMAP.md</a></p>
+    </section>
+
+    <!-- TIMELINE --------------------------------------------------------- -->
+    <section id="timeline">
+      <h2>Timeline <span class="muted">— built from git</span></h2>
+      {% if timeline %}
+      <p class="muted">
+        {{ timeline.total_commits }} commits · generated {{ timeline.generated }}. Regenerate with
+        <code>make timeline</code> — the page and <code>docs/TIMELINE.md</code> both derive from
+        <code>git log</code>, so the state of the art never drifts from the history.
+      </p>
+      <div class="timeline">
+        {% for day in timeline.days %}
+        <details class="tl-day"{% if loop.first %} open{% endif %}>
+          <summary>
+            <span class="tl-date">{{ day.date }}</span>
+            {% for label, n in day.counts.items() %}
+            <span class="badge">{{ label }} {{ n }}</span>
+            {% endfor %}
+          </summary>
+          <ul>
+            {% for c in day.commits %}
+            <li>
+              <span class="tl-type tl-{{ c.type }}">{{ c.type }}</span>
+              {% if c.scope %}<code>{{ c.scope }}</code>{% endif %}
+              {{ c.subject }}
+              <span class="muted tl-sha">{{ c.sha }}</span>
+            </li>
+            {% endfor %}
+          </ul>
+        </details>
+        {% endfor %}
+      </div>
+      {% else %}
+      <p class="muted">Timeline not generated yet — run <code>make timeline</code>
+        (<code>docs/timeline.json</code> missing).</p>
+      {% endif %}
+    </section>
+
+    <!-- CONTRIBUTE ------------------------------------------------------- -->
+    <section id="contribute">
+      <h2>How to contribute</h2>
+      <div class="cards">
+        <div class="card">
+          <h3>Send example artworks</h3>
+          <p>The highest-leverage contribution. Bundle the work as <strong>one zip with a top-level
+            description</strong> (title · artist · year · believed runtime · host OS / display /
+            peripherals · intended behaviour). ZKM contributors use the ZKM cloud share; external
+            researchers open an issue. The original is always preserved untouched.</p>
+        </div>
+        <div class="card">
+          <h3>Add a runtime module</h3>
+          <p>A runtime is an expert module expressed as <strong>data</strong> in
+            <code>src/autopsy/runtime/runtime-catalog.yaml</code> — detection + analysis plan + env recipe + re-runner
+            + fidelity notes + dead endpoints, co-located. One catalog entry, no pipeline surgery;
+            modules compose automatically.</p>
+        </div>
+        <div class="card">
+          <h3>Dev setup</h3>
+          <p><code>poetry install</code> · <code>make check</code> · <code>make run</code>. The charter:
+            ports-and-adapters, a framework-free domain, the <code>pydantic_ai</code> import-ban, and
+            catalogs-as-data. Docker side-cars for the JVM/Ghidra-heavy tools.</p>
+        </div>
+        <div class="card">
+          <h3>Design corpus</h3>
+          <p>Start with <code>docs/ARCHITECTURE.md</code>, <code>docs/DESIGN.md</code>,
+            <code>docs/STRUCTURAL_LOOP.md</code>, <code>docs/ENGINEERING.md</code>, and
+            <code>docs/design/</code> (runtime modules, detection ladder, arsenal, classifier, ZKM
+            inventory).</p>
+        </div>
+      </div>
+      <p><a href="https://github.com/" onclick="return false" title="CONTRIBUTING.md">Full guide →
+        CONTRIBUTING.md</a></p>
+    </section>
+
+    <footer class="hub-foot">
+      <p class="muted">MIT-licensed · the intake/triage brain in front of a legacy-VM workbench, but it
+        stands alone. <a href="/">Analyze a work →</a></p>
+    </footer>
+
+  </main>
+</body>
+</html>

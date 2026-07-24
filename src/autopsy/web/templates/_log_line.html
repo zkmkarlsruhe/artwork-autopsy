@@ -1,0 +1,5 @@
+{# ONE transcript line, carrying its event id as the append cursor. Classed so reasoning (inner
+   voice), results and actions read distinctly. Included by _live.html (initial) + /log (append). #}
+{%- if e.message.startswith("thinking:") %}<li data-id="{{ e.id }}" class="log-think"><code>{{ e.message }}</code></li>
+{%- elif e.message.startswith("→") %}<li data-id="{{ e.id }}" class="log-result"><code>{{ e.message }}</code></li>
+{%- else %}<li data-id="{{ e.id }}" class="log-act"><code>{{ e.message }}</code></li>{%- endif %}

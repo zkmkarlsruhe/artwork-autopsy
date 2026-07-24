@@ -1,0 +1,6 @@
+{# ONE chat bubble, carrying its message id as the append cursor. Included by _live.html (initial),
+   /chatlog (append) and /say (the just-sent message, appended immediately). #}
+<li data-id="{{ m.id }}" class="msg msg-{{ m.sender }} kind-{{ m.kind }}">
+  <span class="who">{{ "analyst" if m.sender == "analyst" else "you" }}</span>
+  <span class="what">{{ m.body }}</span>
+</li>

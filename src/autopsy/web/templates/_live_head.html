@@ -1,0 +1,18 @@
+{# The ONLY polled-and-replaced region — small: the status line, progress, and the 'analyst is
+   blocked' prompt (which must appear/disappear). The transcript + chat are APPEND-ONLY siblings, so
+   they are never torn down — no clear-and-redraw. On a terminal/paused job this returns a one-shot
+   trigger that loads the report/preflight into #status, replacing the whole live view. #}
+{% if terminal %}
+<div hx-get="/ui/jobs/{{ job_id }}" hx-trigger="load" hx-target="#status" hx-swap="innerHTML"></div>
+{% else %}
+<p class="phase">
+  <span class="spinner" aria-hidden="true"></span>
+  {{ status | default("queued") }}{% if progress %}
+    — scanning member {{ progress.done }}/{{ progress.total }}{% else %} — analyzing…{% endif %}
+</p>
+{% if error %}<p class="error">last error: <code>{{ error }}</code></p>{% endif %}
+{% if open_question %}
+<p class="chat-waiting">The analyst is BLOCKED, waiting on you — your next message answers it and
+  resumes the run:<br><strong>{{ open_question.body }}</strong></p>
+{% endif %}
+{% endif %}

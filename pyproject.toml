@@ -1,0 +1,157 @@
+[project]
+name = "artwork-autopsy"
+version = "0.1.0"
+description = "Tear into a born-digital artwork, work out what it is, and figure out how to run it again."
+authors = [{ name = "Marc Schütze", email = "mschuetze@zkm.de" }]
+license = "MIT"
+readme = "README.md"
+requires-python = ">=3.13,<4.0"
+dynamic = ["dependencies"]  # deps stay in [tool.poetry.dependencies] (caret constraints)
+
+[project.scripts]
+autopsy = "autopsy.cli:main"
+
+[tool.poetry]
+packages = [{ include = "autopsy", from = "src" }]
+# Ship the runtime-module catalog DATA inside the wheel (the loader prefers docs/ in a checkout,
+# falls back to this packaged copy when installed).
+include = [{ path = "src/autopsy/runtime/runtime-catalog.yaml", format = ["sdist", "wheel"] }]
+
+[tool.poetry.dependencies]
+# --- core data + config ---
+pydantic = "^2.12"  # pydantic-ai v2 floor (>=2.12)
+pydantic-settings = "^2.7"
+# --- API + web UI (HTMX/Jinja, server-rendered) ---
+fastapi = "^0.139.0"
+"uvicorn" = { version = "^0.51.0", extras = ["standard"] }
+jinja2 = "^3.1"
+python-multipart = "^0.0.32"
+# --- queue (taskiq: async-native, tracks modern redis-py; seam is a thin function pair in queue.py) ---
+redis = "^8.0"  # taskiq-redis 1.2 requires redis>=8; matches the redis:8.x server in compose
+# --- LLM / agent loop (imported ONLY inside reason/) ---
+pydantic-ai = "^2.0"
+httpx = "^0.28"
+# --- deterministic analysis libs (pip-installable subset; heavy/JVM tools are side-cars) ---
+magika = "^1.0.0"
+python-magic = "^0.4.27"
+pefile = "^2024.8.26"
+boto3 = "^1.43.36"
+# --- runtime-module catalog loader (the catalog is DATA in src/autopsy/runtime/runtime-catalog.yaml) ---
+pyyaml = "^6.0"
+psycopg = {extras = ["binary"], version = "^3.3.4"}
+psycopg-pool = "^3.3.1"
+lief = "^1.0.0"
+# --- vmctl family: the shared artwork-drive schema. Needed ONLY for storage.backend='drive'
+#     (the analysis→workbench handoff); imported lazily so standalone local/s3 runs never require
+#     it. Sibling checkout in the vmctl superproject. ---
+vmctl-core = { path = "../vmctl-core", develop = true, optional = true }
+
+[tool.poetry.extras]
+drive = ["vmctl-core"]
+
+[tool.poetry.group.dev.dependencies]
+ruff = "^0.15.0"
+mypy = "^2.0.0"
+pytest = "^9.0.0"
+pytest-asyncio = "^1.0"
+pre-commit = "^4.0"
+types-pyyaml = "^6.0"
+
+[build-system]
+requires = ["poetry-core>=2.0"]
+build-backend = "poetry.core.masonry.api"
+
+# ---------------------------------------------------------------------------
+# ruff — lint + format
+# ---------------------------------------------------------------------------
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "F",    # pyflakes
+    "I",    # isort
+    "UP",   # pyupgrade
+    "B",    # bugbear
+    "SIM",  # simplify
+    "TID",  # tidy imports (banned-api lives here)
+    "RUF",
+]
+ignore = [
+    "E501",  # line length handled by formatter
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests exercise the adapters directly (TestClient, httpx doubles, botocore) — the seam rule is about
+# src/ isolation, so tests are exempt from the banned-api (TID251). The authoritative import-ban gate
+# (scripts/check_import_ban.py) never scans tests either.
+"tests/*" = ["B", "TID251"]
+# Seam owners: each adapter is the ONE place its concrete lib may be imported (TID251 = the
+# banned-api above; the per-library-precise gate is scripts/check_import_ban.py). reason/ uses
+# per-line `# noqa: TID251` instead, so it is NOT listed here.
+"src/autopsy/queue.py" = ["TID251"]
+"src/autopsy/storage/*" = ["TID251"]
+"src/autopsy/static/tools/_sidecar_http.py" = ["TID251"]
+"src/autopsy/api/*" = ["TID251"]
+"src/autopsy/web/*" = ["TID251"]
+
+# Framework-isolation rule #1, enforced by the linter:
+# pydantic_ai may be imported ONLY inside src/autopsy/reason/.
+# A flake8-tidy-imports banned-api makes any other import fail `ruff check`.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+# Each concrete "moving part" is import-banned everywhere except the ONE adapter that owns it, so a
+# version bump / vendor swap stays a one-file change. reason/ keeps its per-line `# noqa: TID251`
+# (the exemplar); the other owners are exempted via per-file-ignores below. The per-LIBRARY-precise
+# gate is scripts/check_import_ban.py (SEAMS table) — this ruff ban is the fast-feedback half.
+"pydantic_ai".msg = "pydantic_ai may be imported ONLY inside autopsy.reason/. Domain + adapters must stay framework-free (charter rule #1)."
+"taskiq".msg = "the queue engine is import-confined to autopsy.queue (the deployment seam)."
+"taskiq_redis".msg = "the queue engine is import-confined to autopsy.queue (the deployment seam)."
+"arq".msg = "arq is the retired queue engine — do not reintroduce it (queue lives in autopsy.queue)."
+"redis".msg = "the redis driver belongs to the queue engine (autopsy.queue), nowhere else."
+"boto3".msg = "boto3 may be imported ONLY inside autopsy.storage (behind the Storage port)."
+"botocore".msg = "botocore may be imported ONLY inside autopsy.storage (behind the Storage port)."
+"httpx".msg = "side-car HTTP lives in autopsy.static.tools._sidecar_http (one client, one place)."
+"fastapi".msg = "fastapi may be imported ONLY inside autopsy.api / autopsy.web (the web adapters)."
+
+[tool.ruff.format]
+docstring-code-format = true
+
+# ---------------------------------------------------------------------------
+# mypy — strict on the domain core
+# ---------------------------------------------------------------------------
+[tool.mypy]
+python_version = "3.13"
+plugins = ["pydantic.mypy"]
+warn_unused_configs = true
+ignore_missing_imports = true
+
+# Strict only where it matters most: the stable domain core.
+[[tool.mypy.overrides]]
+module = "autopsy.domain.*"
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+disallow_any_generics = true
+warn_return_any = true
+strict_equality = true
+no_implicit_optional = true
+warn_unused_ignores = true
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
+
+# ---------------------------------------------------------------------------
+# pytest
+# ---------------------------------------------------------------------------
+[tool.pytest.ini_options]
+minversion = "8.0"
+addopts = "-ra -q"
+testpaths = ["tests"]
+asyncio_mode = "auto"
+markers = [
+    "integration: tests that need side-car services (run behind this marker)",
+]

@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{{ title }}</title>
+  <!-- Vendored locally (no CDN — the box may be air-gapped): static/vendor/. -->
+  <script src="/static/vendor/htmx.min.js"></script>
+  <script src="/static/vendor/mermaid.min.js"></script>
+  <script>
+    // The report card is swapped in by htmx, so mermaid can't start-on-load; render
+    // every fresh .mermaid block (skip already-processed ones) after each swap.
+    mermaid.initialize({ startOnLoad: false, theme: "neutral", securityLevel: "loose" });
+    document.addEventListener("htmx:afterSwap", () => {
+      if (window.mermaid) mermaid.run({ querySelector: ".mermaid:not([data-processed])" });
+    });
+
+    // Keep the live log / chat pinned to the newest line as content appends — but only if the
+    // researcher is already at the bottom (don't yank them while they scroll up to read history).
+    // #live-log and #chat-log are fixed-height scroll boxes (app.css); appends go via hx-swap
+    // beforeend, so we record 'was at bottom' before the swap and restore it after.
+    (function () {
+      const SCROLLERS = ["live-log", "chat-log"];
+      const NEAR = 56;
+      const atBottom = (el) => el.scrollHeight - el.scrollTop - el.clientHeight < NEAR;
+      const wasPinned = new WeakMap();
+      document.addEventListener("htmx:beforeSwap", (e) => {
+        const el = e.detail.target;
+        if (el && SCROLLERS.includes(el.id)) wasPinned.set(el, atBottom(el));
+      });
+      document.addEventListener("htmx:afterSwap", (e) => {
+        const t = e.detail.target;
+        if (!t) return;
+        if (t.id === "status") {
+          // initial live-view load — start both scrollers at the newest line
+          SCROLLERS.forEach((id) => {
+            const el = document.getElementById(id);
+            if (el) el.scrollTop = el.scrollHeight;
+          });
+        } else if (SCROLLERS.includes(t.id) && wasPinned.get(t) !== false) {
+          t.scrollTop = t.scrollHeight;
+        }
+      });
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/app.css{% if css_v %}?v={{ css_v }}{% endif %}" />
+</head>
+<body>
+  <main class="wrap">
+    <h1>artwork-autopsy</h1>
+    <p class="tagline">Tear into a born-digital artwork, work out what it is, figure out how to run it again.</p>
+    <p class="tagline"><a href="/about">About this system — architecture, approach, roadmap, contribute →</a></p>
+
+    <!-- Drop zone -> POST /ui/jobs (multipart). htmx swaps the status panel with the live view. -->
+    <form id="drop"
+          hx-post="/ui/jobs"
+          hx-encoding="multipart/form-data"
+          hx-target="#status"
+          hx-swap="innerHTML">
+      <label class="dropzone">
+        <input type="file" name="file" required />
+        <span>Drop an archive (zip / disc image / bundle)</span>
+      </label>
+      <input type="hidden" name="mode" value="intake" />
+
+      <!-- Conservator intake context — HUMAN-authority priors (DESIGN §9.1). All optional. -->
+      <details class="context">
+        <summary>Add intake context (optional)</summary>
+        <label>Notes
+          <textarea name="context" rows="3"
+                    placeholder="What is this work? Intended hardware/display, behaviour, anything the bytes can't reveal…"></textarea>
+        </label>
+        <div class="context-grid">
+          <label>Host OS<input type="text" name="host_os" placeholder="windows-xp" /></label>
+          <label>Runtime<input type="text" name="runtime" placeholder="Director / OpenGL" /></label>
+          <label>Year<input type="text" name="year" placeholder="1999" /></label>
+          <label>Artist<input type="text" name="artist" /></label>
+          <label>Title<input type="text" name="title" /></label>
+          <label>Peripherals<input type="text" name="peripherals" placeholder="trackball, CRT" /></label>
+          <label>Network notes<input type="text" name="network_notes" placeholder="dead server 192.168.122.1" /></label>
+          <label>Intended behaviour<input type="text" name="intended_behaviour" placeholder="full-screen, runs forever" /></label>
+        </div>
+      </details>
+
+      <button type="submit">Analyze</button>
+    </form>
+
+    <!-- ?job=<id>: load that job's view once into #status (shareable full-page URL). The loader is a
+         SIBLING of #status, NOT an ancestor — deliberately. htmx fires htmx:load on every swapped-in
+         fragment (the live view's own 2s head/log/chat polls) and it BUBBLES up through #status'
+         ANCESTORS; a load-trigger ON #status (even 'load once') therefore re-fires every poll and
+         re-fetches the whole job view = a full redraw. A sibling loader is outside that bubble path,
+         so it fires exactly once. -->
+    {% if job_id %}
+    <div hidden hx-get="/ui/jobs/{{ job_id }}" hx-trigger="load" hx-target="#status" hx-swap="innerHTML"></div>
+    {% endif %}
+    <!-- Status panel: the live phase-log / report card is swapped in here. -->
+    <section id="status" class="status">
+      <p class="muted">{% if job_id %}Loading job {{ job_id }}…{% else %}No job yet.{% endif %}</p>
+    </section>
+  </main>
+</body>
+</html>

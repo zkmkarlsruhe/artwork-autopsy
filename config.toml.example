@@ -1,0 +1,44 @@
+# artwork-autopsy — config.toml overlay example (copy to config.toml).
+# Env vars (AUTOPSY_*) OVERRIDE these. Keep secrets in .env / env, not here.
+
+[llm]
+# OpenAI-compatible LiteLLM endpoint. Engine names ALIASES only; backing models live in LiteLLM.
+base_url = "http://localhost:4000/v1"
+alias_fast = "analysis/fast"          # quick-pass classify / orientation
+alias_agent = "analysis/agent"        # the analyst tool loop (tool-calling model)
+alias_finalize = "analysis/finalize"  # the one-shot verdict synthesis (reasoning model)
+alias_think = "analysis/think"        # reflect / narration
+alias_vision = "analysis/vision"      # rendered output / on-screen text
+alias_code = "analysis/code"          # decompiled-code reasoning
+
+[storage]
+backend = "local"   # "local" | "s3"
+root = "state"
+# endpoint = "http://minio:9000"
+# bucket = "artwork-autopsy"
+
+[jobstore]
+# The durable per-job orchestrator (Postgres). docker-compose wires this to the `db` service.
+database_url = "postgresql://autopsy:autopsy@localhost:5432/autopsy"
+
+[web_ui]
+enabled = true       # false in fleet mode -> the UI 404s, the API still serves
+
+[sidecars]
+tika_url = "http://localhost:9998"
+# jhove_url = "http://localhost:9997"
+# pyghidra_mcp_url = "http://localhost:8765"   # Ghidra (native PE/ELF/Mach-O); adapter appends /mcp/
+# radare2_mcp_url = "http://localhost:8766"
+# java_deep_read_container = "artwork-autopsy-java-deep-read"       # JADX + jdeps (Java/.jar)
+# director_deep_read_container = "artwork-autopsy-director-deep-read"  # ProjectorRays (Director/.dir)
+
+[budgets]
+max_rounds = 3
+max_probes_per_round = 15
+wall_clock_s = 600
+
+[investigate]
+# The analyst session (agentic investigator). NO token/cost budgets — the only bounds are a
+# per-session STEP CAP (model requests; loop-termination insurance) and a session count.
+max_steps = 40
+max_sessions = 3

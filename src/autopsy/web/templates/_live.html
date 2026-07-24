@@ -1,0 +1,64 @@
+{# Live view (DESIGN §1.3 step 2) — FLICKER-FREE. Nothing is torn down and rebuilt on the poll:
+   - #live-head is the ONLY replaced region (status line + progress + the 'blocked' prompt), small.
+   - #live-log (the transcript) and #chat-log are APPEND-ONLY: each tick fetches only rows AFTER the
+     last child's data-id and appends them, so existing lines (and their layout/scroll) never repaint.
+   - the .chat-say input is a stable sibling; sending appends the message immediately (no full swap).
+   This replaced the earlier whole-#live-body outerHTML swap, which cleared+redrew every 2s. #}
+<div class="live">
+  <p class="job-id">job <code>{{ job_id }}</code></p>
+
+  <div id="live-head"
+       hx-get="/ui/jobs/{{ job_id }}/head"
+       hx-trigger="every {{ poll_seconds }}s"
+       hx-target="#live-head"
+       hx-swap="innerHTML">
+    {% include "_live_head.html" %}
+  </div>
+
+  {# transcript — append-only. hx-vals reads the last line's id as the cursor (auto-advances). #}
+  <ul id="live-log" class="phase-log"
+      hx-get="/ui/jobs/{{ job_id }}/log"
+      hx-trigger="every {{ poll_seconds }}s"
+      hx-swap="beforeend"
+      hx-vals='js:{after: (document.querySelector("#live-log li:last-child")?.dataset.id) || 0}'>
+    {% include "_log_lines.html" %}
+  </ul>
+
+  <div class="chat">
+    <h3 class="chat-title">Researcher chat</h3>
+    {# chat log — append-only, same cursor pattern; /say appends the just-sent message directly. #}
+    <ul id="chat-log" class="chat-log"
+        hx-get="/ui/jobs/{{ job_id }}/chatlog"
+        hx-trigger="every {{ poll_seconds }}s"
+        hx-swap="beforeend"
+        hx-vals='js:{after: (document.querySelector("#chat-log li:last-child")?.dataset.id) || 0}'>
+      {% with messages = chat %}{% include "_chat_msgs.html" %}{% endwith %}
+    </ul>
+    {% if not chat %}
+    <p class="muted chat-empty">The analyst hasn’t asked anything yet — send guidance any time if
+      you know something it may be missing.</p>
+    {% endif %}
+  </div>
+
+  <form class="chat-say"
+        hx-post="/ui/jobs/{{ job_id }}/say"
+        hx-target="#chat-log"
+        hx-swap="beforeend"
+        hx-on::after-request="if(event.detail.successful){this.querySelector('input').value='';}">
+    <input type="text" name="body" id="chat-say-input" autocomplete="off"
+           placeholder="Inject a thought — steer the analyst, add a fact, or answer its question. It sees everything you send.">
+    <button type="submit">Send to analyst</button>
+  </form>
+
+  <div class="live-foot">
+    <span class="muted">Live log updates every {{ poll_seconds }}s.</span>
+    {# The analyst runs with NO caps (agentic-investigation-design.md) — the researcher's stop. It
+       is cooperative: the agent composes a PARTIAL report from what it found, never a lost run. #}
+    <button class="cancel-run"
+            hx-post="/ui/jobs/{{ job_id }}/cancel"
+            hx-target="#status" hx-swap="innerHTML"
+            hx-confirm="Abort the analysis? The analyst will save a partial report from what it found so far.">
+      Abort analysis
+    </button>
+  </div>
+</div>

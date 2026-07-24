@@ -1,0 +1,269 @@
+"""The runner — a deliberately DUMB claim loop that supervises one child process per job.
+
+Archivematica's "dumb MCPClient" rule (job-orchestration-design.md §2): all analysis code runs in
+the child (``autopsy run-job <id>``); the runner only claims, heartbeats, enforces the timeout,
+and reconciles the exit. A crashed/hung/OOM'd analysis kills its child, never the claim loop.
+Scaling = more runner replicas; the store's SKIP LOCKED claim keeps them from colliding.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
+from typing import Any
+
+from autopsy.config import Settings
+from autopsy.jobs.store import JobStore
+
+log = logging.getLogger("autopsy.runner")
+
+#: Grace between SIGTERM and SIGKILL on timeout — long enough for the child to flush a final
+#: progress event, short enough that a wedged child can't stall the lane.
+_KILL_GRACE_S = 15
+
+#: On timeout, ask the child to STOP COOPERATIVELY (store cancel flag) and give it this long to
+#: compose a graceful done-partial (the analyst checks the flag between turns; composing runs the
+#: understand narration + writes the artifacts). A wedged child that ignores it is hard-killed after.
+#: Default fallback — the effective value comes from ``settings.jobstore.graceful_stop_s``.
+_GRACEFUL_STOP_S = 120
+
+
+def _runner_id() -> str:
+    return f"{socket.gethostname()}:{os.getpid()}"
+
+
+def _drain_stderr(proc: subprocess.Popen[bytes], tail: deque[str]) -> threading.Thread:
+    """Mirror the child's stderr to ours (container logs) while keeping a tail for diagnostics."""
+
+    def drain() -> None:
+        assert proc.stderr is not None
+        for raw in proc.stderr:
+            line = raw.decode(errors="replace").rstrip()
+            tail.append(line)
+            print(line, file=sys.stderr)
+
+    t = threading.Thread(target=drain, daemon=True)
+    t.start()
+    return t
+
+
+def _child_argv(job_id: str) -> list[str]:
+    return [sys.executable, "-m", "autopsy.cli", "run-job", job_id]
+
+
+def _kill_child(proc: subprocess.Popen[bytes]) -> None:
+    """TERM the child's whole process group, escalate to KILL after the grace, reap it."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    try:
+        proc.wait(timeout=_KILL_GRACE_S)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+
+
+def supervise(
+    store: JobStore,
+    settings: Settings,
+    claimed: dict[str, Any],
+    *,
+    child_argv: Callable[[str], list[str]] = _child_argv,
+) -> None:
+    """Run one claimed job to a terminal state: spawn child, heartbeat, timeout, reconcile.
+
+    ``child_argv`` is injectable for supervision tests only; production always runs our CLI.
+    """
+    job_id = str(claimed["job_id"])
+    timeout_s = int(claimed["timeout_s"])
+    heartbeat_s = settings.jobstore.heartbeat_s
+    graceful_stop_s = getattr(settings.jobstore, "graceful_stop_s", _GRACEFUL_STOP_S)
+    log.info(
+        "job %s: attempt %s/%s, timeout %ss",
+        job_id,
+        claimed["attempt"],
+        claimed["max_attempts"],
+        timeout_s,
+    )
+
+    # Forward the runner's effective log level to the child so a debug run's analysis child logs at
+    # the same level (the child re-derives its level from AUTOPSY_LOG_LEVEL). setdefault keeps an
+    # explicit env override intact; the child otherwise inherits the full parent environment.
+    child_env = dict(os.environ)
+    child_env.setdefault(
+        "AUTOPSY_LOG_LEVEL",
+        logging.getLevelName(logging.getLogger().getEffectiveLevel()),
+    )
+    # Tell the child WHICH claim it inherits so its own atomic re-claim (the double-execution
+    # guard, store.claim_specific) is an idempotent refresh of the claim we just took — not a
+    # refusal of a foreign-owned job. Absent this env (a standalone ``run-job``), the child derives
+    # its own owner id and claims the queued/orphaned row itself.
+    owner = claimed.get("claimed_by")
+    if owner:
+        child_env["AUTOPSY_CLAIM_OWNER"] = str(owner)
+    proc = subprocess.Popen(  # our own CLI, no shell, fixed argv
+        child_argv(job_id),
+        stderr=subprocess.PIPE,
+        start_new_session=True,  # its own process group: timeout kill reaps tool subprocesses too
+        env=child_env,
+    )
+    tail: deque[str] = deque(maxlen=40)
+    drainer = _drain_stderr(proc, tail)
+    started = time.monotonic()
+    timed_out = False
+    stop_deadline: float | None = None  # set once we've asked the child to stop cooperatively
+
+    try:
+        while True:
+            try:
+                proc.wait(timeout=heartbeat_s)
+                break
+            except subprocess.TimeoutExpired:
+                # A transient store blip must not unwind supervision: the child would keep
+                # running ORPHANED, go heartbeat-stale, get requeued — and a second run would
+                # race the orphan on the same drive. Missed beats are tolerated up to
+                # stale_after_s by design; the store call itself must never kill the loop.
+                with contextlib.suppress(Exception):
+                    store.heartbeat(job_id)
+                now = time.monotonic()
+                # timeout_s <= 0 → NEVER auto-kill (marc's "never kill; stalling is free"): the job
+                # runs/stalls until it finishes or the researcher cancels (store cancel flag, handled
+                # inside the child). Only a positive ceiling arms the cooperative-stop→kill path.
+                if timeout_s > 0 and stop_deadline is None and now - started > timeout_s:
+                    # Timeout: ask the child to STOP COOPERATIVELY first — it composes a graceful
+                    # done-partial via the same store cancel flag the web uses (the analyst checks it
+                    # between turns), instead of a SIGKILL that loses the whole run. Only a child that
+                    # ignores the request (wedged in a syscall) is hard-killed + failed below.
+                    log.warning(
+                        "job %s: timeout after %ss — requesting cooperative stop (compose partial)",
+                        job_id,
+                        timeout_s,
+                    )
+                    with contextlib.suppress(Exception):
+                        store.request_cancel(job_id)
+                    stop_deadline = now + graceful_stop_s
+                elif stop_deadline is not None and now > stop_deadline:
+                    timed_out = True
+                    log.warning(
+                        "job %s: no partial within %ss of the stop request — terminating child",
+                        job_id,
+                        graceful_stop_s,
+                    )
+                    _kill_child(proc)
+                    break
+    finally:
+        if proc.poll() is None:  # supervision unwinding for ANY reason -> never leak the child
+            log.error("job %s: supervision aborted — killing child %s", job_id, proc.pid)
+            _kill_child(proc)
+    drainer.join(timeout=5)
+
+    # Reconcile. The child owns its terminal transition (done / done-partial / a Python failure
+    # reported as failed) — the runner only covers the ways a child can die WITHOUT reporting.
+    # Store calls are RETRIED (CX7 P2): a Postgres blip right after child exit must not crash the
+    # lane and strand a finished job until the stale sweep re-runs it. If the store stays down
+    # past the retries, the stale sweep IS the (at-least-once) recovery — log and move on.
+    def reconcile() -> None:
+        row = store.get_job(job_id)
+        status = row["status"] if row else "unknown"
+        if timed_out:
+            # Guarded: if the child finished legitimately inside the kill-grace window, its
+            # terminal state stands — a timeout verdict must never overwrite a just-written done.
+            if store.fail_if_active(
+                job_id, f"timeout: exceeded {timeout_s}s (attempt {claimed['attempt']})"
+            ):
+                log.warning("job %s: failed (timeout)", job_id)
+            else:
+                log.info("job %s: finished during kill grace — child result stands", job_id)
+        elif status in ("claimed", "running"):  # hard death: signal/OOM — child never reported
+            err = (
+                f"child died (exit {proc.returncode}) without reporting; stderr tail:\n"
+                + "\n".join(tail)
+            )
+            outcome = store.requeue_crashed(job_id, err)
+            log.warning("job %s: child died (exit %s) -> %s", job_id, proc.returncode, outcome)
+        else:
+            log.info("job %s: %s", job_id, status)
+
+    for delay in (0, 2, 5, 10, 20):
+        if delay:
+            time.sleep(delay)
+        try:
+            reconcile()
+            break
+        except Exception as exc:
+            log.warning("job %s: reconciliation blocked by store error (%s)", job_id, exc)
+    else:
+        log.error("job %s: reconciliation abandoned — stale sweep will recover it", job_id)
+
+
+def run_runner(settings: Settings, *, once: bool = False) -> int:
+    """The claim loop. ``once`` claims at most one job then returns (tests/manual drains)."""
+    store = JobStore(settings.jobstore.database_url)
+    # Postgres down at process start (cold deploy, DB restart) must not crash-flap the lane
+    # (CX7 P1) — wait for the store like the loop below waits through outages.
+    delay = 1.0
+    while True:
+        try:
+            store.ensure_schema()
+            break
+        except Exception as exc:
+            log.warning("store not ready (%s) — retrying in %.0fs", exc, delay)
+            if once:
+                return 1
+            time.sleep(delay)
+            delay = min(delay * 2, 30.0)
+    rid = _runner_id()
+    log.info(
+        "runner %s up (poll %.1fs, stale after %ss)",
+        rid,
+        settings.jobstore.poll_interval_s,
+        settings.jobstore.stale_after_s,
+    )
+    backoff = settings.jobstore.poll_interval_s
+    try:
+        while True:
+            # A store outage (Postgres restart, network blip) must not kill the lane — the
+            # container would flap and any supervised child with it. Back off and retry.
+            try:
+                for jid in store.requeue_stale(
+                    stale_after_s=settings.jobstore.stale_after_s,
+                    staging_stale_after_s=settings.jobstore.staging_stale_after_s,
+                ):
+                    log.warning("requeued stale job %s (dead runner)", jid)
+                claimed = store.claim(rid)
+            except Exception as exc:
+                log.warning("store unavailable (%s) — retrying in %.0fs", exc, backoff)
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 30.0)
+                if once:
+                    return 1
+                continue
+            backoff = settings.jobstore.poll_interval_s
+            if claimed is not None:
+                try:
+                    supervise(store, settings, claimed)
+                except Exception:  # a supervision bug must cost ONE job, never the lane
+                    log.exception(
+                        "job %s: supervision failed — stale sweep will recover it",
+                        claimed["job_id"],
+                    )
+            elif once:
+                return 0
+            else:
+                time.sleep(settings.jobstore.poll_interval_s)
+            if once and claimed is not None:
+                return 0
+    except KeyboardInterrupt:
+        log.info("runner %s stopping", rid)
+        return 0
+    finally:
+        store.close()

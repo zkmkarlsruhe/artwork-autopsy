@@ -1,0 +1,25 @@
+{
+  "title": "Artwork Autopsy: Automated Analysis of Unknown Born-Digital Artworks",
+  "description": "An automated analysis service for born-digital art conservation. It ingests an unknown, undocumented artwork bundle and reasons from it to a proposed runnable environment — its identity, era-correct machine, period runtimes, the network hosts it reaches, and a revival runbook. Deterministic extraction tools feed a file-level run graph; an LLM analyst reconstructs the work over that evidence, grounded in the bundle. Developed at ZKM | Center for Art and Media Karlsruhe.",
+  "upload_type": "software",
+  "creators": [
+    {
+      "name": "Schütze, Marc",
+      "affiliation": "ZKM | Center for Art and Media Karlsruhe",
+      "orcid": "0009-0007-0718-4251"
+    }
+  ],
+  "license": "MIT",
+  "keywords": [
+    "digital art conservation",
+    "born-digital art",
+    "software preservation",
+    "reverse engineering",
+    "large language models",
+    "net art",
+    "museum technology"
+  ],
+  "grants": [
+    { "id": "10.13039/501100000780::101045376" }
+  ]
+}

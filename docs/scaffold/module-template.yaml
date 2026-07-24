@@ -1,0 +1,91 @@
+# module-template.yaml — a copy-paste scaffold for a NEW runtime module.
+#
+# HOW TO USE
+#   1. Copy the `- name: ...` block below (everything under `modules:`).
+#   2. Paste it under `modules:` in ../../src/autopsy/runtime/runtime-catalog.yaml.
+#   3. Fill it in; DELETE the optional blocks you don't need.
+#   4. Validate: `make check` (ruff + mypy(domain) + import-ban + tests).
+#
+# This file is DOCUMENTATION DATA, not loaded by the engine — the live catalog is
+# ../../src/autopsy/runtime/runtime-catalog.yaml. The annotations here explain every field; the worked reference is the
+# `director` entry in the live catalog (see ../CONTRIBUTING-MODULES.md).
+#
+# FIELD REFERENCE (every entry)
+#   name              REQUIRED  human label of the runtime
+#   id                REQUIRED  stable dispatch key (lowercase). ALSO: the deep-reader routing key
+#                              and the declared-runtime alias target. Never rename it lightly.
+#   aliases           REQUIRED  strings a HUMAN/KB "declared runtime" may use → routes to this module
+#                              (case-insensitive substring match, both directions)
+#   layer             REQUIRED  primary conservation layer (DESIGN §1B): host | guest | network
+#   extensions        cheap first-pass signal (LOW confidence alone — never decisive by itself)
+#   magic_bytes       byte signatures (HIGH confidence). {offset, hex, ascii, note}. Parse, never run.
+#   container         OPTIONAL  structural signals (RIFF chunks / ZIP members / PE dirs / atom 4ccs)
+#   embedded_strings  OPTIONAL  ASCII/import signatures that pin a PACKAGED projector/runtime EXE
+#   pronom            OPTIONAL  PUID(s) where they exist (many legacy-art formats have none)
+#   confidence        confidence of a POSITIVE match on the STRONGEST signal present (high|medium|low)
+#   era_os_hint       era → base-OS class. era_os_hint.base_vm FEEDS suggestions.base_vm.
+#                       base_vm: a concrete class (windows-xp | windows-98 | windows-3.1 | mac-os-9 |
+#                       windows-7 | dosbox) when the runtime pins an OS; OR `any` / `any-browser` for
+#                       an OS-agnostic runtime (JVM / Flash / VRML) — the projection resolves those to
+#                       the period replay base (it will NOT collapse to None).
+#   analysis_plan     runtime-specific deep-read: {tool, action, extract:[...], url}. NOT generic.
+#   env_recipe        ORDERED conservation runbook: base-OS(era) → install engine → deps → config.
+#                       "Modify the environment, not the art" (DESIGN §1A).
+#   re_runner         {modern:[...], original:[...]} — the engines that actually RUN it
+#   fidelity_notes    identity-defining experiential risks for THIS runtime (variable-media)
+#   known_endpoints   the runtime's known (now-dead) servers → network layer / wayback proxy
+#   notes             caveats / disambiguation prose
+
+modules:
+
+  - name: <Human label of the runtime>
+    id: <stable_dispatch_key>
+    aliases: [<declared-name>, <alt-name>]
+    layer: guest
+
+    # --- DETECTION (layered: ext → magic → container → embedded-string) ---
+    extensions: [".ext1", ".ext2"]
+    magic_bytes:
+      - {offset: 0, hex: "AA BB CC DD", ascii: "MGK", note: "what this proves + disambiguation gotchas"}
+    # container:                  # OPTIONAL — delete if the runtime has no structural container
+    #   header: "<layout of the header / where the discriminating bytes live>"
+    # embedded_strings:           # OPTIONAL — for PACKAGED projector/runtime EXEs
+    #   dlls:    ["RUNTIME.DLL"]
+    #   strings: ["Vendor", "Player name"]
+    # pronom:                     # OPTIONAL — only where a PUID exists
+    #   - {puid: "fmt/xxx", desc: "<format>"}
+    confidence: high
+
+    # --- ERA → BASE VM (feeds suggestions.base_vm) ---
+    era_os_hint:
+      eras:
+        - {era: "<era label + years>", os: "<period OS>"}
+      base_vm: windows-xp         # concrete class, OR `any` / `any-browser` for OS-agnostic runtimes
+
+    # --- ANALYSIS PLAN (the decompiler/dumper to run on this runtime's containers) ---
+    analysis_plan:
+      - {tool: "<Decompiler/Dumper>", action: "decompile", extract: ["<what it recovers>"], url: "<repo>"}
+
+    # --- CONSERVATION RUNBOOK (ORDERED host → guest → network) ---
+    env_recipe:
+      - {layer: host,  step: "Provision a <era> VM."}
+      - {layer: guest, step: "Install the <runtime> engine IN THE VM."}
+      - {layer: guest, step: "Launch <entry point>. Original assets stay UNTOUCHED."}
+      # - {layer: network, step: "Proxy/rewrite any phone-home host (see known_endpoints)."}
+
+    # --- THE ENGINES THAT RUN IT ---
+    re_runner:
+      modern:   ["<modern re-implementation, e.g. Ruffle / DirPlayer / CheerpJ>"]
+      original: ["<period engine in a VM>"]
+
+    # --- IDENTITY-DEFINING FIDELITY RISKS ---
+    fidelity_notes:
+      - {layer: guest, risk: "<timing / behaviour risk that breaks the work's identity>"}
+      - {layer: host,  risk: "<display / scaling / CRT-vs-LCD risk>"}
+
+    # --- KNOWN (DEAD) NETWORK ENDPOINTS ---
+    known_endpoints:
+      - {host: "<host>", use: "<what it served>", status: "dead → wayback/pywb proxy"}
+
+    notes: >
+      <gotchas, disambiguation, and anything a future contributor needs to know>

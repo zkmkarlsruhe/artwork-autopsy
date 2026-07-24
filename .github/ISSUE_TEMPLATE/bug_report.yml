@@ -1,0 +1,77 @@
+name: Bug report
+about: Report a reproducible problem — forces a proper report (no more "it doesn't work")
+title: "[bug] "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. A vague report ("it doesn't work") cannot be acted on. Please fill in
+        EVERY field below — what you tried, what you expected, what actually happened, the exact
+        artwork + runtime, the analyzer version/commit, and a log or screenshot.
+  - type: textarea
+    id: what-tried
+    attributes:
+      label: What you tried
+      description: The exact command(s) / steps. Copy-paste them — don't paraphrase.
+      placeholder: |
+        poetry run autopsy analyze ~/works/sample-work.zip --no-llm
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected to happen
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What actually happened
+      description: The real output / error. Paste the full message, not a summary.
+    validations:
+      required: true
+  - type: input
+    id: artwork
+    attributes:
+      label: Which artwork
+      description: Title (and if shareable, how to obtain it). "A Director CD-ROM, 2001" beats nothing.
+      placeholder: "A Director projector work (Director, 2001)"
+    validations:
+      required: true
+  - type: input
+    id: runtime
+    attributes:
+      label: Which runtime / module
+      description: The runtime involved (director / java / flash / native_pe / …), if known.
+      placeholder: "director"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Analyzer version / commit
+      description: "Output of `git rev-parse --short HEAD` (or the release tag)."
+      placeholder: "b4e93ce"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log output and/or screenshot
+      description: |
+        Paste the relevant `phase_trace` / stderr, and/or attach a screenshot. The `phase_trace`
+        list in the manifest JSON is usually the most useful single thing to include.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, and whether side-cars (Ghidra/ProjectorRays/JADX) were running.
+      placeholder: |
+        Ubuntu 24.04 · Python 3.13 · no side-cars (--no-llm, deterministic only)
+    validations:
+      required: false

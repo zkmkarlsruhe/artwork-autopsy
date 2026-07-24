@@ -1,0 +1,61 @@
+/* Researcher-hub /about page — layers on top of app.css */
+
+.wrap.hub { max-width: 940px; }
+
+.hub-head { margin-top: 3rem; }
+.kicker { text-transform: uppercase; letter-spacing: 0.12em; font-size: 0.72rem;
+  color: var(--accent); margin: 0 0 0.2rem; font-weight: 600; }
+.hub-nav { margin-top: 1.2rem; display: flex; flex-wrap: wrap; gap: 0.4rem 1rem;
+  border-bottom: 1px solid #e6e1da; padding-bottom: 1rem; }
+.hub-nav a { color: var(--fg); text-decoration: none; font-size: 0.92rem; }
+.hub-nav a:hover { color: var(--accent); text-decoration: underline; }
+
+.hub section { margin-top: 3rem; }
+.hub h2 { font-size: 1.45rem; letter-spacing: -0.01em; margin: 0 0 0.8rem;
+  padding-bottom: 0.3rem; border-bottom: 2px solid #ece8e2; }
+.hub h3 { font-size: 1rem; margin: 0 0 0.4rem; }
+.hub p { margin: 0.6rem 0; }
+
+/* mermaid diagram */
+.mermaid { background: #fff; border: 1px solid #eee; border-radius: 10px;
+  padding: 1rem; overflow-x: auto; text-align: center; }
+
+/* approach + contribute card grids */
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; }
+.card { background: #fff; border: 1px solid #eee; border-radius: 10px; padding: 1rem 1.1rem;
+  border-top: 3px solid var(--accent); }
+.card p { font-size: 0.92rem; color: #333; }
+
+/* how-to-use steps */
+.steps { padding-left: 1.2rem; }
+.steps li { margin: 0.5rem 0; }
+
+/* roadmap columns */
+.road { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 1rem; }
+.road-col { background: #fff; border: 1px solid #eee; border-radius: 10px; padding: 0.9rem 1.1rem; }
+.road-col h3 { font-size: 0.95rem; }
+.road-col.shipped { border-left: 4px solid #1f7a3d; }
+.road-col.progress { border-left: 4px solid #b07000; }
+.road-col.backfill { border-left: 4px solid #2b5d8a; }
+.road-col ul, .road-col ol { margin: 0.3rem 0 0; padding-left: 1.2rem; font-size: 0.9rem; }
+.road-col li { margin: 0.25rem 0; }
+
+/* git-derived timeline */
+.timeline { display: flex; flex-direction: column; gap: 0.5rem; }
+.tl-day { background: #fff; border: 1px solid #eee; border-radius: 8px; padding: 0.6rem 0.9rem; }
+.tl-day > summary { cursor: pointer; display: flex; align-items: center; gap: 0.5rem;
+  flex-wrap: wrap; }
+.tl-date { font-weight: 600; }
+.tl-day ul { margin: 0.6rem 0 0.2rem; padding-left: 1.1rem; }
+.tl-day li { margin: 0.3rem 0; font-size: 0.9rem; }
+.tl-type { display: inline-block; font-size: 0.68rem; text-transform: uppercase;
+  letter-spacing: 0.03em; padding: 0.05rem 0.4rem; border-radius: 999px; background: #ece8e2;
+  color: #444; margin-right: 0.2rem; vertical-align: 1px; }
+.tl-feat { background: #6a3d8a; color: #fff; }
+.tl-fix { background: #b5121b; color: #fff; }
+.tl-docs { background: #2b5d8a; color: #fff; }
+.tl-test { background: #1f7a3d; color: #fff; }
+.tl-sha { font-family: ui-monospace, monospace; font-size: 0.78rem; }
+
+.hub-foot { margin-top: 3.5rem; padding-top: 1.2rem; border-top: 1px solid #e6e1da; }
+.hub-foot a { color: var(--accent); }

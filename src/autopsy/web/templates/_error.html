@@ -1,0 +1,9 @@
+{# Unknown / lost / rejected job fragment. #}
+<div class="live error">
+  {% if message %}
+  <p class="phase">Job <code>{{ job_id }}</code>: {{ message }}</p>
+  {% else %}
+  <p class="phase">Job <code>{{ job_id }}</code> is unknown — it may have expired.</p>
+  <p class="muted">Drop the archive again to re-run the analysis.</p>
+  {% endif %}
+</div>

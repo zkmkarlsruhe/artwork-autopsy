@@ -1,0 +1,39 @@
+{# STEP 1.5 preflight review (domain/preflight.py). Shown when a job PAUSES at
+   awaiting-confirmation: the upload looks like it bundles a runtime installer alongside the art.
+   NEVER a rejection — an installer CAN be the artwork; the researcher decides. Confirm requeues the
+   already-unpacked job; cancel ends it so the artwork's own files can be re-uploaded. #}
+<div class="preflight">
+  <p class="job-id">job <code>{{ job_id }}</code></p>
+  <h3>Preflight — is this only the artwork?</h3>
+  {% if preflight %}
+  <p class="preflight-msg">{{ preflight.message }}</p>
+  {% if preflight.installers %}
+  <ul class="preflight-installers">
+    {% for dest, kind in preflight.installers.items() %}
+    <li><code>{{ dest }}</code> <span class="badge">{{ kind }}</span></li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% if preflight.total_members %}
+  <p class="muted">{{ preflight.installer_members }} of {{ preflight.total_members }}
+     unpacked members live under an installer subtree.</p>
+  {% endif %}
+  {% endif %}
+
+  <div class="preflight-actions">
+    {# Proceed: an installer that IS the artwork (self-installing / packed work) — resume the run. #}
+    <button class="proceed"
+            hx-post="/ui/jobs/{{ job_id }}/confirm"
+            hx-target="#status" hx-swap="innerHTML">
+      Proceed — this is the artwork
+    </button>
+    {# Decline: the upload bundled the runtime; end the run and re-upload artwork-only files. #}
+    <button class="cancel"
+            hx-post="/ui/jobs/{{ job_id }}/cancel"
+            hx-target="#status" hx-swap="innerHTML">
+      Cancel &amp; re-upload artwork-only files
+    </button>
+  </div>
+  <p class="muted">Preflight never rejects — it only asks. A self-installing or Python-packed work
+     is a legitimate artwork; proceed and it will be analysed.</p>
+</div>

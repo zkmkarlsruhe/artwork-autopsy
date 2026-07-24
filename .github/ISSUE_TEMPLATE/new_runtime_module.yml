@@ -1,0 +1,76 @@
+name: New runtime module
+about: Propose support for a new legacy runtime (a runtime-catalog.yaml module)
+title: "[module] "
+labels:
+  - runtime-module
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Proposing a new runtime module. Read
+        [`docs/CONTRIBUTING-MODULES.md`](docs/CONTRIBUTING-MODULES.md) first — it has the
+        step-by-step flow, a worked example, and a copy-paste catalog template. If you already have
+        the entry written, open a PR directly with the module-contribution checklist instead.
+  - type: input
+    id: runtime-name
+    attributes:
+      label: Runtime name
+      placeholder: "Macromedia Authorware"
+    validations:
+      required: true
+  - type: input
+    id: module-id
+    attributes:
+      label: Proposed module id
+      description: Lowercase stable dispatch key (also the deep-reader routing key + alias target).
+      placeholder: "authorware"
+    validations:
+      required: true
+  - type: textarea
+    id: detection
+    attributes:
+      label: Detection signals
+      description: Extensions, magic bytes (offset + hex), container 4ccs, PUIDs — cite real bytes.
+      placeholder: |
+        ext: .a7r, .a7p · magic: "FF 4D 38" @0 · PUID: x-fmt/? (none?)
+    validations:
+      required: true
+  - type: input
+    id: base-vm
+    attributes:
+      label: Era → base VM
+      description: "Concrete class (windows-xp / windows-98 / mac-os-9 / …) or `any` / `any-browser`."
+      placeholder: "windows-98"
+    validations:
+      required: true
+  - type: textarea
+    id: re-runner
+    attributes:
+      label: Re-runner(s)
+      description: Modern re-implementation(s) and/or the original period engine that runs it.
+      placeholder: |
+        modern: none known · original: Authorware Player in a Win98 VM
+    validations:
+      required: true
+  - type: textarea
+    id: deep-reader
+    attributes:
+      label: Deep-reader / decompiler (optional)
+      description: Is there a real tool that recovers behaviour from this runtime's container? Name it.
+      placeholder: "No open decompiler — VM-only (would degrade to a flagged note)."
+    validations:
+      required: false
+  - type: textarea
+    id: fidelity
+    attributes:
+      label: Identity-defining fidelity risks
+      description: What experiential properties (timing, display, scaling) break the work if wrong?
+    validations:
+      required: false
+  - type: input
+    id: example-artwork
+    attributes:
+      label: Example artwork (if any)
+      description: A real work that uses this runtime — the highest-leverage thing you can attach.
+    validations:
+      required: false

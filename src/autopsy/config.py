@@ -1,0 +1,292 @@
+"""Typed application settings (charter "Config"): env-first, overlaid by an optional config.toml.
+
+ONE ``Settings`` object, validated at startup and INJECTED (never read ad-hoc deep in the code).
+Env wins; an optional ``config.toml`` provides defaults. Secrets only via env/file — never
+committed (ship ``.env.example`` + ``config.toml.example``).
+
+Nested settings use the ``AUTOPSY_`` prefix + ``__`` delimiter, e.g.::
+
+    AUTOPSY_LLM__BASE_URL=http://litellm:4000/v1
+    AUTOPSY_STORAGE__BACKEND=s3
+    AUTOPSY_WEB_UI__ENABLED=false
+"""
+
+from __future__ import annotations
+
+import logging
+import tomllib
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
+
+_log = logging.getLogger(__name__)
+
+
+class LLMSettings(BaseModel):
+    """The LiteLLM (OpenAI-compatible) seam. Engine uses ALIASES only — never model ids (charter)."""
+
+    base_url: str = "http://localhost:4000/v1"
+    api_key: str = "sk-nokey"
+    # Capability -> LiteLLM alias mapping. The domain asks for a capability; the adapter maps it.
+    alias_fast: str = "analysis/fast"
+    alias_think: str = "analysis/think"
+    alias_vision: str = "analysis/vision"
+    alias_code: str = "analysis/code"
+    #: The analyst-session tier (INVESTIGATE) — its OWN alias so the tool-loop model is chosen
+    #: independently of the cheap high-volume classify (FAST). Wants a tool-calling-native/agentic
+    #: model (devstral/qwen-coder), not a reasoning model.
+    alias_agent: str = "analysis/agent"
+    #: The FINALIZE tier — the end-goal verdict synthesis (one focused shot over the gathered evidence,
+    #: NO tools). Its OWN alias so a big/thinking model can be dialed in here independently of the
+    #: tool-loop AGENT model (the layered-model design: explore on a tool-reliable model, synthesize on
+    #: a reasoning model). Set AUTOPSY_LLM__ALIAS_FINALIZE to swap it per deployment / smoke test.
+    alias_finalize: str = "analysis/finalize"
+    #: The OpenAI client retries transient failures (HTTP 429 rate-limit / 5xx) with exponential
+    #: backoff, honoring ``Retry-After``. The gateway's per-minute TOKEN cap (TPM) resets each minute,
+    #: so enough retries RIDE OUT a throttle instead of the investigate session dying on the 429. The
+    #: SDK default (2) is too few under a saturated shared key — a long agentic run makes many requests
+    #: and a single unretried 429 kills the whole session mid-investigation.
+    max_retries: int = 8
+    request_timeout_s: float = 120.0  # per-attempt HTTP timeout (generous — long agentic generations)
+
+
+class StorageSettings(BaseModel):
+    """Pluggable storage (DESIGN §2.1): local disk default, S3/MinIO when configured."""
+
+    backend: Literal["local", "s3", "drive"] = "local"
+    # local: <root>/jobs/<id>/ · drive: <root> is a drives root holding one
+    # per-artwork drive per job (<root>/<artwork_id>/{artwork,unpacked,analysis})
+    root: str = "state"
+    # s3 / minio (used only when backend == 's3')
+    endpoint: str | None = None
+    bucket: str | None = None
+    access_key: str | None = None
+    secret_key: str | None = None
+    region: str | None = None
+
+
+class QueueSettings(BaseModel):
+    """The queue (taskiq/Redis) deployment seam (charter: a thin enqueue(), not a port)."""
+
+    redis_url: str = "redis://localhost:6379"
+
+
+class JobStoreSettings(BaseModel):
+    """The Postgres job store + runner knobs (job-orchestration-design.md §3-4).
+
+    Liveness is HEARTBEAT-based, never wall-clock-idleness-based: a healthy multi-hour job is
+    never stolen; a dead runner's job requeues once its heartbeat goes stale.
+    """
+
+    database_url: str = "postgresql://autopsy:autopsy@localhost:5432/autopsy"
+    heartbeat_s: int = 10  # runner stamps the claim this often while the child lives
+    stale_after_s: int = 90  # heartbeat older than this => the runner is dead => requeue
+    # Staging has NO heartbeat (one blocking copy) and a multi-GB cross-FS copy is legitimate —
+    # its dead-row horizon must dwarf any real copy, never the 90s heartbeat horizon (CX7 P1).
+    staging_stale_after_s: int = 1800
+    poll_interval_s: float = 1.0  # claim-loop sleep when the queue is empty
+    max_attempts: int = 3  # stale/crashed requeues before the job fails for good
+    #: On timeout, how long the runner waits for the child to compose a graceful done-partial
+    #: (cooperative-cancel flag) before hard-killing it. Big enough to cover the understand-narration
+    #: + artifact write; small in tests so timeout enforcement stays fast.
+    graceful_stop_s: int = 120
+
+
+class WebUISettings(BaseModel):
+    """Mountable + disable-able web UI (charter / DESIGN §2.1). Disabled -> 404 in fleet mode."""
+
+    enabled: bool = True
+
+
+class SidecarSettings(BaseModel):
+    """URLs of the JVM/Ghidra side-car services (charter Container): NOT baked into the worker."""
+
+    jhove_url: str | None = None  # JHOVE service
+    tika_url: str | None = "http://localhost:9998"  # Apache Tika /rmeta
+    pyghidra_mcp_url: str | None = None  # pyghidra-mcp (Ghidra + JVM)
+    radare2_mcp_url: str | None = None
+    #: wayback-mcp — the shared Internet Archive side-car (CDX / availability / raw-fetch). The
+    #: wayback SPECIALIST sub-agent drives it to resolve a dead artwork endpoint's original response.
+    #: Unset → the specialist reports 'no archive backend' and the analyst falls back to inference.
+    wayback_mcp_url: str | None = None  # e.g. "http://wayback-mcp:8000"
+    #: The Java deep-read side-car container (JADX + JDK jdeps/javap) the JavaDeepReader runs
+    #: ``docker exec`` into. When unset (or the container is absent) the reader still emits the pure-
+    #: Python MANIFEST/era facts and degrades the jdeps/JADX half to a flagged note (charter guard).
+    java_deep_read_container: str | None = None  # e.g. "artwork-autopsy-java-deep-read"
+    #: The Director deep-read side-car container (ProjectorRays) the DirectorDeepReader runs into.
+    director_deep_read_container: str | None = None  # e.g. "artwork-autopsy-director-deep-read"
+    #: The Flash deep-read side-car container (JPEXS FFDec) the FlashDeepReader runs into. When unset
+    #: the reader still emits the pure-Python SWF header/AVM/URL facts and degrades the ActionScript
+    #: decompile to a flagged note (charter guard).
+    flash_deep_read_container: str | None = None  # e.g. "artwork-autopsy-flash-deep-read"
+    #: The .NET deep-read side-car container (ilspycmd, IL → C#) the DotNetDeepReader runs into. When
+    #: unset the reader still emits the pure-Python CLR-version + AssemblyRef facts and degrades the
+    #: ilspycmd decompile to a flagged note (charter guard).
+    dotnet_deep_read_container: str | None = None  # e.g. "artwork-autopsy-dotnet-deep-read"
+    #: The Unity deep-read side-car container (AssetRipper / il2cpp dumper) the UnityDeepReader runs
+    #: into. When unset the reader still emits the pure-Python data-layout facts (Unity version,
+    #: Mono-vs-IL2CPP backend, platform) and degrades the AssetRipper asset/script export to a flagged
+    #: note (charter guard).
+    unity_deep_read_container: str | None = None  # e.g. "artwork-autopsy-unity-deep-read"
+
+
+class BudgetSettings(BaseModel):
+    """Loop guardrail defaults (DESIGN §3.3)."""
+
+    max_rounds: int = 3
+    max_probes_per_round: int = 15
+    #: The CIRCLE-CHECK interval (seconds). The analyst runs until the work is SOLVED (complete) or
+    #: CONVERGED (a session adds no new knowledge) — there is NO time/cost cap (the goal is to figure
+    #: the work out; academic GWDG compute is free). Every ``ask_interval_s`` of runtime we ASK the
+    #: researcher whether to keep going (loops happen) — never a silent kill. Headless: no ask, so
+    #: convergence alone terminates. 0 / None = never ask (rely on convergence).
+    ask_interval_s: int = 1200
+    #: Runaway ceiling (seconds) for the runner's HARD kill. 0 = NEVER auto-kill — a job runs (or
+    #: stalls on a researcher circle-check) until it finishes or the researcher cancels; stalling is
+    #: idle and costs nothing, and a kill loses work. A positive value is a last-resort backstop only.
+    max_job_runtime_s: int = 0
+    #: Worker threads for the deterministic static-1 member scan (siegfried/magika/Tika/parse per
+    #: file — the dominant cost on big bundles: ~18 min for 1780 members, sequential). The scan is
+    #: embarrassingly parallel across members; this pools it. 0 = auto (min(32, cpu*2)); IO-bound
+    #: tools (subprocess/HTTP side-cars) benefit from > cpu threads. Give the VM more cores → faster.
+    max_static_workers: int = 0
+    token_budget: int | None = None
+    #: Cap on members the static-1 all-files pass covers (cost discipline, DESIGN §3.3 / §10).
+    #: A pathological huge tree is SAMPLED to this many members and the skip is LOGGED (never
+    #: silent truncation). 0 / negative = uncapped.
+    max_static1_members: int = 2000
+    #: Backstop cap on member nodes the run graph seeds. Vendored-runtime subtrees are collapsed to
+    #: one opaque node BEFORE this (autopsy.domain.scoping); this bounds what a missed/ambiguous
+    #: large tree (e.g. an un-confirmed web-archive) can still explode to. 0 / negative = uncapped.
+    max_graph_nodes: int = 1200
+    #: Cap on mined NETWORK endpoint nodes in the run graph. The graph is a HUMAN navigation aid, not
+    #: an endpoint dump — 200 nodes is unreadable. Keep the most-referenced few; extraction still keeps
+    #: every endpoint in the network LAYER/findings. Separate from ``max_graph_nodes`` (that bounds
+    #: MEMBER nodes; network nodes are mined AFTER the member-budget filter). 0 / negative = uncapped.
+    max_network_nodes: int = 15
+    #: Above this many DISTINCT network endpoints, the automated system STOPS trying to evaluate them —
+    #: deciding which of hundreds of mined URLs are artwork-essential is the RESEARCHER's call, not an
+    #: automated one. The run asks for scoping guidance (blocking ``ask`` in the web UI); headless it
+    #: records them all in the network layer, flags "researcher scoping required", and does NOT
+    #: auto-resolve (no wall-clock burned). Extraction stays complete either way.
+    max_auto_network_endpoints: int = 10
+    #: Backstop cap on total findings folded into one KB. A huge decompiled DEPENDENCY tree can emit
+    #: tens of thousands (bundled-java-app: 21,674 from 109 members — mostly vendored-jar decompilation);
+    #: beyond this, new findings are dropped and the count LOGGED. Vendored subtrees are scoped out
+    #: BEFORE this (scoping + entry-point); this is the last-resort backstop. 0 / negative = uncapped.
+    max_findings: int = 8000
+
+
+class InvestigateSettings(BaseModel):
+    """The analyst-session loop (agentic-investigation-design.md).
+
+    Deliberately NO token/cost budgets — the analyst runs until the work is SOLVED or CONVERGED. The
+    only bounds are a per-session STEP CAP (flaky-model insurance) and a high session CEILING (same);
+    the researcher circle-check rides on ``budgets.ask_interval_s``.
+    """
+
+    #: NO STEP CAP by default (``None`` → unlimited requests). A work with 300 URLs needs to review
+    #: 300 sites, and ANY fixed cap would starve it (a missed endpoint = an unrestorable work). The
+    #: agent works until the picture is coherent; note-as-you-go keeps a stop graceful. Set a positive
+    #: int ONLY as a runaway backstop for a pathological infinite loop.
+    max_steps: int | None = None
+    #: Session CEILING — the sole runaway backstop on the loop (a flaky model that never converges).
+    #: Normal runs stop FAR below this on convergence (a session adds no new knowledge) or the
+    #: analyst's own ``complete``; the ceiling only catches a pathological churn. NOT a cost bound.
+    max_sessions: int = 100
+    #: Which system-prompt template drives the analyst (``reason/prompts/<name>.md``). Default is
+    #: ``investigate-verify`` — the clean serial prompt matrix (a Director-projector run) showed it wins on
+    #: every axis vs the baseline: it CONVERGES (complete), classifies LITERAL/FIELD-DEFAULT/
+    #: CONSTRUCTED correctly by reading the code (its one hard rule: no endpoint origin without a
+    #: read_slice citation), AND is more efficient (9 reads vs 29 — it doesn't loop). A/B other
+    #: variants here without a code change.
+    prompt: str = "investigate-verify"
+
+
+class _TomlSource(PydanticBaseSettingsSource):
+    """Settings source that overlays values from an optional ``config.toml``."""
+
+    def __init__(self, settings_cls: type[BaseSettings], path: Path) -> None:
+        super().__init__(settings_cls)
+        self._path = path
+
+    def get_field_value(self, field: Any, field_name: str) -> tuple[Any, str, bool]:
+        return None, field_name, False
+
+    def __call__(self) -> dict[str, Any]:
+        if not self._path.is_file():
+            return {}
+        with self._path.open("rb") as fh:
+            return tomllib.load(fh)
+
+
+class Settings(BaseSettings):
+    """The single, injected application configuration object."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="AUTOPSY_",
+        env_nested_delimiter="__",
+        extra="ignore",
+    )
+
+    llm: LLMSettings = Field(default_factory=LLMSettings)
+    storage: StorageSettings = Field(default_factory=StorageSettings)
+    queue: QueueSettings = Field(default_factory=QueueSettings)
+    jobstore: JobStoreSettings = Field(default_factory=JobStoreSettings)
+    web_ui: WebUISettings = Field(default_factory=WebUISettings)
+    sidecars: SidecarSettings = Field(default_factory=SidecarSettings)
+    budgets: BudgetSettings = Field(default_factory=BudgetSettings)
+    investigate: InvestigateSettings = Field(default_factory=InvestigateSettings)
+
+    config_toml: str = Field(default="config.toml", description="Optional TOML overlay path.")
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """Precedence: init > env > .env > config.toml > file secrets (env wins over the TOML)."""
+        toml_path = Path(__import__("os").getenv("AUTOPSY_CONFIG_TOML", "config.toml"))
+        return (
+            init_settings,
+            env_settings,
+            dotenv_settings,
+            _TomlSource(settings_cls, toml_path),
+            file_secret_settings,
+        )
+
+
+def get_settings() -> Settings:
+    """Build the validated ``Settings`` (call once at startup, then inject)."""
+    settings = Settings()
+    sc = settings.sidecars
+    configured = sorted(
+        name
+        for name, val in (
+            ("java", sc.java_deep_read_container),
+            ("director", sc.director_deep_read_container),
+            ("flash", sc.flash_deep_read_container),
+            ("dotnet", sc.dotnet_deep_read_container),
+            ("unity", sc.unity_deep_read_container),
+            ("ghidra", sc.pyghidra_mcp_url),
+        )
+        if val
+    )
+    # NEVER log the key value — only whether a real (non-sentinel) key is present.
+    _log.info(
+        "settings loaded: gateway=%s, api_key_present=%s, side-cars=%s",
+        settings.llm.base_url,
+        bool(settings.llm.api_key) and settings.llm.api_key != "sk-nokey",
+        configured or "none",
+    )
+    return settings

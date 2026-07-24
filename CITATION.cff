@@ -1,0 +1,31 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "Artwork Autopsy: Automated Analysis of Unknown Born-Digital Artworks"
+abstract: "An automated analysis service for born-digital art conservation. It ingests an unknown, undocumented artwork bundle and reasons from it to a proposed runnable environment — its identity, era-correct machine, period runtimes, the network hosts it reaches, and a revival runbook. Deterministic extraction tools feed a file-level run graph; an LLM analyst reconstructs the work over that evidence, grounded in the bundle. Developed by ZKM | Center for Art and Media Karlsruhe, building upon research conducted at Karlsruhe Institute of Technology (KIT)."
+authors:
+  - family-names: "Schütze"
+    given-names: "Marc"
+    email: "mschuetze@zkm.de"
+    affiliation: "ZKM | Center for Art and Media Karlsruhe"
+    orcid: "https://orcid.org/0009-0007-0718-4251"
+repository-code: "https://github.com/zkmkarlsruhe/artwork-autopsy"
+url: "https://github.com/zkmkarlsruhe/artwork-autopsy"
+keywords:
+  - "digital art conservation"
+  - "born-digital art"
+  - "software preservation"
+  - "reverse engineering"
+  - "run-graph analysis"
+  - "large language models"
+  - "emulation"
+  - "net art"
+  - "museum technology"
+license: MIT
+references:
+  - type: grant
+    title: "Underlying research funded by German Research Foundation (DFG)"
+  - type: grant
+    title: "Underlying research funded by European Research Council (ERC) under Horizon 2020 (grant agreement COSE, No. 101045376)"
+version: "1.0.0"
+date-released: "2026-07-24"

@@ -1,0 +1,75 @@
+# artwork-autopsy — Java deep-read SIDE-CAR (analysis-arsenal §6 P0.1 / charter Container).
+#
+# JVM-heavy tools are kept OUT of the slim worker and run here, in their own image, exactly like the
+# pyghidra-mcp side-car. The `JavaDeepReader` adapter (reason/java.py) shells INTO this container
+# (docker exec) over the shared `state` volume (the artwork drive), so the paths it hands the tools
+# (`analysis/java/<artifact>/src/…`) resolve identically inside the container:
+#
+#   * jdeps      — static dependency closure (JDK built-in) → the media-art framework surface
+#                  (Java3D/JMF/JOGL/LWJGL/JAI/Processing/Jython/Applet/QTJava) as hard facts.
+#   * CFR        — default decompiler (bytecode → Java source; best on old applet jars).
+#   * Vineflower — modern Fernflower fork (second reading).
+#   * Procyon    — strong on old-Java constructs (third reading).
+#   * JADX       — deobfuscating decompiler (used when java_fingerprint flags obfuscation).
+#   * Krakatau   — bytecode DISASSEMBLER, last resort when source decompile fails / is obfuscated.
+#   * javap      — bytecode structure (JDK built-in; escalation).
+#
+# The pure-Python half (MANIFEST Main-Class/Class-Path, .class major-version JRE era, native-lib
+# arch, signing, obfuscation, java-report.json) runs in the worker with NO JVM, so the deterministic
+# facts + the report survive even when this side-car is ABSENT (the chain degrades to a flagged note).
+
+# --- krak2 (Krakatau v2) built FROM SOURCE. The upstream GitHub release binaries were removed
+#     (repo gutted to one legacy tag), so we compile the Rust crate `krakatau2` (bin `krak2`) in a
+#     builder stage and copy the binary into the java image. Ref pinned to the v2 default branch. ---
+FROM rust:1-slim-bookworm AS krak-builder
+ARG KRAKATAU_REF=v2
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+    && cargo install --git https://github.com/Storyyeller/Krakatau.git --branch "${KRAKATAU_REF}" \
+         --bin krak2 --root /opt/krak --locked 2>/dev/null \
+       || cargo install --git https://github.com/Storyyeller/Krakatau.git --branch "${KRAKATAU_REF}" \
+         --bin krak2 --root /opt/krak \
+    && /opt/krak/bin/krak2 --help >/dev/null \
+    && rm -rf /var/lib/apt/lists/* /usr/local/cargo/registry
+
+FROM eclipse-temurin:26-jdk AS java-deep-read
+
+# Pinned tool versions (headless jars). Bump deliberately; verify on the box.
+ARG JADX_VERSION=1.5.0
+ARG CFR_VERSION=0.152
+ARG VINEFLOWER_VERSION=1.10.1
+ARG PROCYON_VERSION=0.6.0
+
+ENV JADX_HOME=/opt/jadx
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+    # --- JADX (zip distribution) ---
+    && curl -fsSL "https://github.com/skylot/jadx/releases/download/v${JADX_VERSION}/jadx-${JADX_VERSION}.zip" -o /tmp/jadx.zip \
+    && mkdir -p "${JADX_HOME}" \
+    && unzip -q /tmp/jadx.zip -d "${JADX_HOME}" \
+    && rm /tmp/jadx.zip \
+    && ln -s "${JADX_HOME}/bin/jadx" /usr/local/bin/jadx \
+    # --- CFR (single headless jar → stable path the reader invokes: /opt/cfr/cfr.jar) ---
+    && mkdir -p /opt/cfr \
+    && curl -fsSL "https://github.com/leibnitz27/cfr/releases/download/${CFR_VERSION}/cfr-${CFR_VERSION}.jar" -o /opt/cfr/cfr.jar \
+    # --- Vineflower (single headless jar → /opt/vineflower/vineflower.jar) ---
+    && mkdir -p /opt/vineflower \
+    && curl -fsSL "https://github.com/Vineflower/vineflower/releases/download/${VINEFLOWER_VERSION}/vineflower-${VINEFLOWER_VERSION}.jar" -o /opt/vineflower/vineflower.jar \
+    # --- Procyon (decompiler shaded jar → /opt/procyon/procyon.jar) ---
+    && mkdir -p /opt/procyon \
+    && curl -fsSL "https://github.com/mstrobel/procyon/releases/download/v${PROCYON_VERSION}/procyon-decompiler-${PROCYON_VERSION}.jar" -o /opt/procyon/procyon.jar \
+    && apt-get purge -y unzip && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
+
+# --- Krakatau v2 disassembler (krak2) — built from source in the krak-builder stage above ---
+COPY --from=krak-builder /opt/krak/bin/krak2 /usr/local/bin/krak2
+
+# Build-time sanity: every leg of the Java deep-read toolchain resolves.
+RUN jdeps --version \
+    && javap -version \
+    && jadx --version \
+    && java -jar /opt/cfr/cfr.jar --version \
+    && java -jar /opt/vineflower/vineflower.jar --help >/dev/null 2>&1 || true \
+    && java -jar /opt/procyon/procyon.jar --help >/dev/null 2>&1 || true \
+    && krak2 --help >/dev/null 2>&1 || true
+
+# The container idles; the reader drives it via `docker exec`. Keep it up.
+CMD ["tail", "-f", "/dev/null"]

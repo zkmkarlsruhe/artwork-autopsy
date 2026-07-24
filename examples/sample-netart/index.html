@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Sample Net-Art Work</title>
+<!-- A minimal born-digital work for the autopsy quickstart: an HTML entry point that
+     phones home to a (deliberately dead) backend, so the analysis has an entry point,
+     a runtime (web), and a dead network endpoint to flag. Not a real artwork. -->
+<body style="background:#000;color:#0f0;font-family:monospace">
+  <h1>can you still hear me?</h1>
+  <script>
+    // the work fetched its state from a server that no longer exists
+    fetch("http://sample-dead-server.example/api/state?work=hello-netart")
+      .then(r => r.json())
+      .then(s => document.body.dataset.state = s.mood)
+      .catch(() => document.title = "offline");
+  </script>
+  <img src="assets/spacer.gif" alt="">
+</body>

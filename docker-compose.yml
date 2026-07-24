@@ -1,0 +1,172 @@
+# artwork-autopsy — standalone compose stack (charter "Container" / DESIGN §2).
+#
+# CURRENT architecture: the Postgres JOB STORE + `autopsy runner` orchestrator (one subprocess per
+# claimed job) — NOT the retired arq→taskiq/redis queue. `db` is the store; `api` serves the web UI
+# + REST; `runner` is the deploy/scaling unit (claim loop → `autopsy run-job <id>` child per job).
+# The JVM/Ghidra/C++ deep-read side-cars stay OUT of the slim image (charter) and are profile-gated.
+#
+# .env (gitignored) holds the LiteLLM key + base_url + the analysis/* aliases; api + runner load it
+# via `env_file:`. The AUTOPSY_* under `environment:` are the in-cluster WIRING (service DNS) and
+# OVERRIDE .env (environment beats env_file, and both beat pydantic defaults).
+#
+# Profiles:
+#   (default)   db + api + runner                 — the pg orchestrator, no deep-read side-cars
+#   re          + director + java + pyghidra-mcp   — reverse-engineering deep-read side-cars
+#   sidecars    + tika + jhove                     — JVM characterization side-cars
+#   s3          + minio                            — S3-compatible object storage
+# e.g.  docker compose --profile re up --build     (Director/Lingo, Java, Ghidra deep-read)
+
+name: artwork-autopsy
+
+services:
+  db:
+    # The job store: jobs / job_events / job_messages. The whole orchestrator is Postgres-backed
+    # (atomic FOR UPDATE SKIP LOCKED claims, heartbeat requeue, the chat channel).
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: autopsy
+      POSTGRES_PASSWORD: autopsy
+      POSTGRES_DB: autopsy
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U autopsy -d autopsy"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: artwork-autopsy:dev
+    command: uvicorn autopsy.api:create_app --factory --host 0.0.0.0 --port 8000
+    env_file: .env
+    ports:
+      - "8099:8000"
+    environment:
+      AUTOPSY_JOBSTORE__DATABASE_URL: postgresql://autopsy:autopsy@db:5432/autopsy
+      AUTOPSY_STORAGE__ROOT: /state
+      AUTOPSY_WEB_UI__ENABLED: "true"
+      AUTOPSY_SIDECARS__TIKA_URL: http://tika:9998
+      AUTOPSY_SIDECARS__JHOVE_URL: http://jhove:8080
+      AUTOPSY_SIDECARS__PYGHIDRA_MCP_URL: http://pyghidra-mcp:8000
+    volumes:
+      - state:/state
+    depends_on:
+      db:
+        condition: service_healthy
+
+  runner:
+    image: artwork-autopsy:dev
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    command: autopsy runner
+    env_file: .env
+    environment:
+      AUTOPSY_JOBSTORE__DATABASE_URL: postgresql://autopsy:autopsy@db:5432/autopsy
+      AUTOPSY_STORAGE__ROOT: /state
+      AUTOPSY_SIDECARS__TIKA_URL: http://tika:9998
+      AUTOPSY_SIDECARS__JHOVE_URL: http://jhove:8080
+      AUTOPSY_SIDECARS__PYGHIDRA_MCP_URL: http://pyghidra-mcp:8000
+      # wayback-mcp — the shared Internet Archive side-car the wayback specialist drives to resolve
+      # a dead artwork endpoint's original response (ground truth for revival).
+      AUTOPSY_SIDECARS__WAYBACK_MCP_URL: http://wayback-mcp:8000
+      # Java/Director deep-read side-cars are driven via `docker exec` (no MCP) from the run-job
+      # child, so the runner needs the container NAMES + the docker socket mounted below.
+      AUTOPSY_SIDECARS__JAVA_DEEP_READ_CONTAINER: artwork-autopsy-java-deep-read
+      AUTOPSY_SIDECARS__DIRECTOR_DEEP_READ_CONTAINER: artwork-autopsy-director-deep-read
+    volumes:
+      - state:/state
+      # The run-job child shells into the Java/Director side-cars via `docker exec` — mount the host
+      # docker socket so it can reach them by container_name on the same daemon.
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # --- reverse-engineering deep-read side-cars (profile `re`) -------------------------------------
+
+  director-deep-read:
+    # ProjectorRays (C++/Boost) — decompiles Director/Shockwave casts, incl. AFTERBURNED (compressed)
+    # .dcr where a raw-byte scan can't reach the Lingo (a classic-Mac Director projector's seed URL lives here).
+    # The child shells in via `docker exec`; ProjectorRays WRITES its decompiled Lingo to
+    # analysis_root under /state — so /state is mounted RW here (a :ro mount silently blocks the
+    # decompile output the analyst then greps for the URL). Output is chowned to the runner uid.
+    build:
+      context: .
+      dockerfile: docker/director-deep-read.Dockerfile
+    image: artwork-autopsy-director-deep-read:0.1.0
+    container_name: artwork-autopsy-director-deep-read
+    profiles: ["re"]
+    volumes:
+      - state:/state
+    # Idles (CMD tail -f /dev/null); the reader drives it on demand.
+
+  java-deep-read:
+    # JADX + JDK jdeps/javap. Same docker-exec-over-/state pattern; writes decompiled sources → RW.
+    build:
+      context: .
+      dockerfile: docker/java-deep-read.Dockerfile
+    image: artwork-autopsy-java-deep-read:0.1.0
+    container_name: artwork-autopsy-java-deep-read
+    profiles: ["re"]
+    volumes:
+      - state:/state
+
+  pyghidra-mcp:
+    # Headless Ghidra + JVM over MCP (streamable-http on :8000, path /mcp/). Reached via HTTP (no
+    # docker exec); import_binary only READS binary_path, so /state is read-only here. ~5 GB image.
+    image: clearbluejar/pyghidra-mcp:0.2.3
+    profiles: ["re"]
+    command: ["-t", "streamable-http", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8765:8000"
+    volumes:
+      - state:/state:ro
+
+  wayback-mcp:
+    # The shared Internet Archive MCP (built from the sibling ../wayback-mcp repo). Streamable-HTTP
+    # on :8000, /mcp/. The wayback SPECIALIST sub-agent drives it (snapshots → available → fetch) to
+    # resolve a dead artwork endpoint's original response. Needs egress to archive.org. No /state
+    # mount (it only talks to the public archive). Under `re` (the reverse-engineering/revival tier).
+    build:
+      context: ../wayback-mcp
+      dockerfile: Dockerfile
+    image: wayback-mcp:0.1.0
+    profiles: ["re"]
+    ports:
+      - "8801:8000"
+
+  # --- JVM characterization side-cars (profile `sidecars`) ---------------------------------------
+
+  tika:
+    image: apache/tika:3.3.1.0-full
+    profiles: ["sidecars"]
+    ports:
+      - "9998:9998"
+
+  jhove:
+    image: openpreserve/jhove-rest:latest
+    profiles: ["sidecars"]
+    ports:
+      - "8080:8080"
+
+  minio:
+    image: minio/minio:RELEASE.2025-01-20T14-49-07Z
+    profiles: ["s3"]
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio:/data
+
+volumes:
+  pgdata:
+  state:
+  minio:
