@@ -4,7 +4,7 @@ runs). Lossless — the payload is still on disk; the analyst re-calls the tool 
 
 from __future__ import annotations
 
-from autopsy.reason.investigate import _STUB_PREFIX, _trim_tool_history
+from autopsy.ai.investigate import _STUB_PREFIX, _trim_tool_history
 
 
 class _Part:
@@ -40,7 +40,10 @@ def test_old_tool_returns_stubbed_recent_kept_verbatim() -> None:
     returns = [p.content for m in msgs for p in m.parts if p.part_kind == "tool-return"]
     # R1..R3 fell out of the window -> stubbed; R4,R5 are recent -> untouched
     assert returns[0].startswith(_STUB_PREFIX) and "read_slice" in returns[0]
-    assert [returns[1].startswith(_STUB_PREFIX), returns[2].startswith(_STUB_PREFIX)] == [True, True]
+    assert [returns[1].startswith(_STUB_PREFIX), returns[2].startswith(_STUB_PREFIX)] == [
+        True,
+        True,
+    ]
     assert returns[3:] == ["R4", "R5"]
     # the initial KB user-prompt is not a tool-return -> never touched (stable front)
     assert msgs[0].parts[0].content == "KB DIGEST"
@@ -50,7 +53,11 @@ def test_short_run_is_untouched() -> None:
     """turns <= keep_last -> nothing has fallen out of the recent window yet."""
     msgs = _transcript(3)
     _trim_tool_history(keep_last=8)(msgs)
-    assert [p.content for m in msgs for p in m.parts if p.part_kind == "tool-return"] == ["R1", "R2", "R3"]
+    assert [p.content for m in msgs for p in m.parts if p.part_kind == "tool-return"] == [
+        "R1",
+        "R2",
+        "R3",
+    ]
 
 
 def test_idempotent_across_turns() -> None:

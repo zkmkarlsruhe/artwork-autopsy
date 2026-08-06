@@ -1,0 +1,1493 @@
+{
+  "generated": "2026-07-19T14:48:34+00:00",
+  "total_commits": 216,
+  "days": [
+    {
+      "date": "2026-07-19",
+      "counts": {
+        "CI": 2,
+        "Features": 36,
+        "Fixes": 21,
+        "other": 11,
+        "Build": 1,
+        "Refactor": 1,
+        "Tests": 2,
+        "Docs": 12,
+        "Chore": 1
+      },
+      "commits": [
+        {
+          "sha": "a975fd4",
+          "type": "ci",
+          "scope": "",
+          "subject": "build + push the autopsy image to the git.vmctl.org registry"
+        },
+        {
+          "sha": "a681f32",
+          "type": "ci",
+          "scope": "deploy",
+          "subject": "clone the private autopsy repo with the run token"
+        },
+        {
+          "sha": "e696ae7",
+          "type": "feat",
+          "scope": "analysis",
+          "subject": "5 new runtime analysis modules for the CYF roster"
+        },
+        {
+          "sha": "762f0b2",
+          "type": "fix",
+          "scope": "autopsy",
+          "subject": "classic-Mac pipeline correctness (found by a classic-Mac Director projector end-to-end test) + bake unar"
+        },
+        {
+          "sha": "6c56cbc",
+          "type": "feat",
+          "scope": "autopsy",
+          "subject": "generic content-scan deep reader \u2014 always inspect unknowns"
+        },
+        {
+          "sha": "cbde4da",
+          "type": "fix",
+          "scope": "pipeline",
+          "subject": "run phase1_static off the event loop (worker self-kill on big bundles)"
+        },
+        {
+          "sha": "81cb04b",
+          "type": "feat",
+          "scope": "progress",
+          "subject": "domain Progress port + zero-diff pipeline wiring"
+        },
+        {
+          "sha": "c911265",
+          "type": "feat",
+          "scope": "jobs",
+          "subject": "Postgres job store \u2014 SKIP LOCKED claiming, heartbeat liveness, progress events"
+        },
+        {
+          "sha": "93ef2d3",
+          "type": "feat",
+          "scope": "jobs",
+          "subject": "runner \u2014 dumb claim loop, subprocess-per-job, timeout + hard-death reconciliation"
+        },
+        {
+          "sha": "7afce1f",
+          "type": "feat",
+          "scope": "api,web",
+          "subject": "cut over to the job store \u2014 live progress, durable registry, taskiq engine removed"
+        },
+        {
+          "sha": "bada634",
+          "type": "fix",
+          "scope": "jobs,api,storage",
+          "subject": "CX5 review round \u2014 drive-rerun lifecycle correctness"
+        },
+        {
+          "sha": "f494378",
+          "type": "fix",
+          "scope": "jobs,api,web",
+          "subject": "CX6 round \u2014 staging state, orphan-child guards, event tails, outage degradation"
+        },
+        {
+          "sha": "3a2c5bf",
+          "type": "fix",
+          "scope": "jobs,api",
+          "subject": "CX7 round \u2014 failure-mode hardening (startup wait, staging horizon, reconciliation retry)"
+        },
+        {
+          "sha": "614dae4",
+          "type": "feat",
+          "scope": "understand",
+          "subject": "render behavior-map + run-graph as pictures (report card + offline export), all-local"
+        },
+        {
+          "sha": "68ba2f6",
+          "type": "other",
+          "scope": "",
+          "subject": "merge(pg-job-orchestrator): Postgres job store + runner (taskiq/redis removed)"
+        },
+        {
+          "sha": "9ac6f0d",
+          "type": "feat",
+          "scope": "content-scan",
+          "subject": "capability corroboration (>=2 signals) + QTJava/applet fingerprints"
+        },
+        {
+          "sha": "13c8445",
+          "type": "feat",
+          "scope": "entry_point",
+          "subject": "broaden resolvers \u2014 Director/Flash movie, browser-extension, web-index"
+        },
+        {
+          "sha": "3d329c0",
+          "type": "feat",
+          "scope": "pipeline",
+          "subject": "recursive nested-archive unpack in static-1 (run-graph Stage 1)"
+        },
+        {
+          "sha": "078ca56",
+          "type": "feat",
+          "scope": "graph",
+          "subject": "Aider-style weighted PageRank + confidence/provenance fields (run-graph Stage 2)"
+        },
+        {
+          "sha": "cfaefed",
+          "type": "feat",
+          "scope": "reason",
+          "subject": "agentic graph-nav identifier (run-graph-spec Stage 3)"
+        },
+        {
+          "sha": "0427d8e",
+          "type": "build",
+          "scope": "deps",
+          "subject": "add lief \u2014 ELF/Mach-O imports for the run graph"
+        },
+        {
+          "sha": "1a510f6",
+          "type": "fix",
+          "scope": "understand",
+          "subject": "lift capability findings into the behavior map"
+        },
+        {
+          "sha": "7bf27a5",
+          "type": "feat",
+          "scope": "static",
+          "subject": "carve embedded Director movie from classic-Mac projectors"
+        },
+        {
+          "sha": "097bd3b",
+          "type": "feat",
+          "scope": "autopsy",
+          "subject": ".NET/CLR deep reader (ilspycmd side-car + always-on CLI/metadata facts)"
+        },
+        {
+          "sha": "6609aa4",
+          "type": "other",
+          "scope": "",
+          "subject": "reason: add pure-Python HyperCard stack deep reader"
+        },
+        {
+          "sha": "01dfe41",
+          "type": "feat",
+          "scope": "director",
+          "subject": "recover artwork endpoints from afterburned casts (pure-Python)"
+        },
+        {
+          "sha": "33baa4b",
+          "type": "other",
+          "scope": "",
+          "subject": "reason: add Unity deep reader (data-layout facts + AssetRipper side-car)"
+        },
+        {
+          "sha": "22661da",
+          "type": "feat",
+          "scope": "reason",
+          "subject": "shared net_probe \u2014 hunt network operations, hand code blocks to the LLM"
+        },
+        {
+          "sha": "b507b86",
+          "type": "feat",
+          "scope": "unpack",
+          "subject": "installer-exe + disk-image extraction bridges"
+        },
+        {
+          "sha": "e5701c9",
+          "type": "fix",
+          "scope": "net_probe",
+          "subject": "honour Mac \\r line endings + printable-run fallback"
+        },
+        {
+          "sha": "7e4f053",
+          "type": "feat",
+          "scope": "reason",
+          "subject": "standalone llm_judge module + network-opinion pipeline seam"
+        },
+        {
+          "sha": "f0f3319",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge branch 'worktree-agent-a0874c07d654aee6d'"
+        },
+        {
+          "sha": "41bd177",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge branch 'worktree-agent-a7c3230dba4a30a91'"
+        },
+        {
+          "sha": "ad64e9c",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge branch 'worktree-agent-a37056211fc005191'"
+        },
+        {
+          "sha": "8b85383",
+          "type": "feat",
+          "scope": "reason",
+          "subject": "expand net_probe to all runtime families + wire the block-lift into 4 readers"
+        },
+        {
+          "sha": "7afb2c6",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge branch 'worktree-agent-a8e679aca723822ab'"
+        },
+        {
+          "sha": "4755030",
+          "type": "feat",
+          "scope": "reason",
+          "subject": "route dotnet/unity/hypercard readers through net_probe + llm_judge"
+        },
+        {
+          "sha": "dea8167",
+          "type": "fix",
+          "scope": "net_probe",
+          "subject": "printable-run fallback on binary blocks + content dedup"
+        },
+        {
+          "sha": "766731d",
+          "type": "fix",
+          "scope": "llm_judge",
+          "subject": "retry transient gateway failures (up to 3x) before degrading"
+        },
+        {
+          "sha": "fcc6d44",
+          "type": "refactor",
+          "scope": "behavior",
+          "subject": "dedup + merge the node graph"
+        },
+        {
+          "sha": "c457b90",
+          "type": "fix",
+          "scope": "opine_network",
+          "subject": "dedup judged endpoints by URL across casts"
+        },
+        {
+          "sha": "766ac72",
+          "type": "feat",
+          "scope": "director",
+          "subject": "real Lingo decompile harvest \u2014 inventory, era, MCsL casts, director-report"
+        },
+        {
+          "sha": "7c23b7f",
+          "type": "fix",
+          "scope": "graph",
+          "subject": "collapse the depends-on graph via one shared runtime canonicaliser"
+        },
+        {
+          "sha": "8850e30",
+          "type": "fix",
+          "scope": "graph",
+          "subject": "filter cruft + own outputs from the member scan"
+        },
+        {
+          "sha": "a110b0b",
+          "type": "feat",
+          "scope": "director",
+          "subject": "Afterburner ABMP map parser + Xtra plugin inventory"
+        },
+        {
+          "sha": "8b48a12",
+          "type": "fix",
+          "scope": "opine_network",
+          "subject": "bound blocks + raise reply budget so the JSON always closes"
+        },
+        {
+          "sha": "13caec4",
+          "type": "test",
+          "scope": "director",
+          "subject": "harden lingo module \u2014 corpus cache correctness + edge coverage"
+        },
+        {
+          "sha": "b114924",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge feat/lingo-deep-read: Director/Lingo deep-read \u2014 decompile harvest, ABMP parser, Xtra inventory"
+        },
+        {
+          "sha": "2eebd77",
+          "type": "fix",
+          "scope": "director/pipeline",
+          "subject": "post-merge e2e hardening \u2014 output placement, ownership, entry-point contamination"
+        },
+        {
+          "sha": "642e8fd",
+          "type": "fix",
+          "scope": "artifacts",
+          "subject": "survive surrogate-carrying member names (classic-Mac `.sit` case)"
+        },
+        {
+          "sha": "590ac9f",
+          "type": "fix",
+          "scope": "director",
+          "subject": "era hint for unparenthesised version lines (Director 8.5#321)"
+        },
+        {
+          "sha": "2f030d6",
+          "type": "docs",
+          "scope": "design",
+          "subject": "agentic investigation \u2014 accepted design + long-term build addendum"
+        },
+        {
+          "sha": "c7f7a50",
+          "type": "feat",
+          "scope": "domain",
+          "subject": "InvestigationReport + evidence Workspace; Reasoner port = classify + investigate"
+        },
+        {
+          "sha": "81b5e9d",
+          "type": "feat",
+          "scope": "reason",
+          "subject": "investigation agent \u2014 tool-loop over the evidence workspace"
+        },
+        {
+          "sha": "69bbec9",
+          "type": "feat",
+          "scope": "catalog",
+          "subject": "optional per-runtime investigation_hints (director/dotnet/web_html)"
+        },
+        {
+          "sha": "2072503",
+          "type": "feat",
+          "scope": "pipeline",
+          "subject": "analyst session loop supersedes opine_network/identify/plan/reflect"
+        },
+        {
+          "sha": "ad41e7e",
+          "type": "test",
+          "scope": "investigate",
+          "subject": "scripted-loop, jail, grounding, partials + pipeline cutover"
+        },
+        {
+          "sha": "f70e0d7",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge branch 'worktree-agent-abbc38c190ff5ddcf'"
+        },
+        {
+          "sha": "4d54b83",
+          "type": "docs",
+          "scope": "design",
+          "subject": "agentic investigation \u2014 Phase 0 built, status + plan checkboxes"
+        },
+        {
+          "sha": "3ead0d8",
+          "type": "fix",
+          "scope": "investigate",
+          "subject": "scrub lone surrogates from all model-bound text (classic-Mac `.sit` session-death) + truncated-graph-JSON hand-back"
+        },
+        {
+          "sha": "a230604",
+          "type": "feat",
+          "scope": "reason",
+          "subject": "shared side-car seam helpers \u2014 worker_user, availability, tree harvest"
+        },
+        {
+          "sha": "ff03691",
+          "type": "feat",
+          "scope": "dotnet",
+          "subject": "persist ilspycmd C# tree under analysis/dotnet/<artifact>/src"
+        },
+        {
+          "sha": "242a4c4",
+          "type": "feat",
+          "scope": "flash",
+          "subject": "persist FFDec ActionScript export under analysis/flash/<artifact>/export"
+        },
+        {
+          "sha": "514d543",
+          "type": "feat",
+          "scope": "unity",
+          "subject": "persist AssetRipper export under analysis/unity/<artifact>/export"
+        },
+        {
+          "sha": "3395a76",
+          "type": "feat",
+          "scope": "hypercard",
+          "subject": "dump full HyperTalk scripts to analysis/hypercard/<artifact>/scripts"
+        },
+        {
+          "sha": "ed28646",
+          "type": "fix",
+          "scope": "java",
+          "subject": "run every side-car exec as the worker user"
+        },
+        {
+          "sha": "de742cc",
+          "type": "feat",
+          "scope": "routing",
+          "subject": "per-runtime availability map + route key on the deep-read router"
+        },
+        {
+          "sha": "7d8be01",
+          "type": "feat",
+          "scope": "investigate",
+          "subject": "manifest surfacing, repeat guard, availability verdicts, async-safe tools"
+        },
+        {
+          "sha": "2a682bb",
+          "type": "docs",
+          "scope": "design",
+          "subject": "plan checkboxes \u2014 Phases 1+2 landed"
+        },
+        {
+          "sha": "ee30f3d",
+          "type": "docs",
+          "scope": "plan",
+          "subject": "classic-Mac projector live-run findings (surrogate fix, truncated-json, verify-doubling, mac base-vm)"
+        },
+        {
+          "sha": "416d0d3",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge branch 'worktree-agent-a48b2fd1311354da8'"
+        },
+        {
+          "sha": "1eb02be",
+          "type": "fix",
+          "scope": "graph",
+          "subject": "project judged endpoint findings into layers.network (investigator dead-links reached no artifact)"
+        },
+        {
+          "sha": "fc57794",
+          "type": "feat",
+          "scope": "report",
+          "subject": "full offline report \u2014 investigation section, judged endpoints, revival plan, source links, provenance; run graph open by default (<=80 nodes)"
+        },
+        {
+          "sha": "61d3687",
+          "type": "feat",
+          "scope": "catalog",
+          "subject": "one source of truth \u2014 packaged runtime-catalog.yaml only"
+        },
+        {
+          "sha": "c7984df",
+          "type": "feat",
+          "scope": "catalog",
+          "subject": "hypercard module + investigation_hints for 8 runtime families"
+        },
+        {
+          "sha": "d2d15d8",
+          "type": "fix",
+          "scope": "runbook",
+          "subject": "verify items no longer double as 'X: X'"
+        },
+        {
+          "sha": "457c2ae",
+          "type": "fix",
+          "scope": "graph",
+          "subject": "classic-Mac evidence overrides a module's Windows era default"
+        },
+        {
+          "sha": "be529dd",
+          "type": "docs",
+          "scope": "plan",
+          "subject": "tick Phase 3 (3.1-3.4) + classic-Mac projector verify-doubling and mac base-VM fixes"
+        },
+        {
+          "sha": "349641a",
+          "type": "docs",
+          "scope": "plan",
+          "subject": "report-extension + manifest round-trip findings"
+        },
+        {
+          "sha": "f79a7e3",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge branch 'worktree-agent-a298ebfa594b51fdf'"
+        },
+        {
+          "sha": "d8166ae",
+          "type": "docs",
+          "scope": "design",
+          "subject": "DESIGN.md status banner \u2014 what shipped, what was superseded (pg job store, analyst loop)"
+        },
+        {
+          "sha": "ddeecda",
+          "type": "docs",
+          "scope": "engineering",
+          "subject": "queue seam facts \u2014 Postgres job store + runners, autopsy-db in compose (redis gone)"
+        },
+        {
+          "sha": "75d4d29",
+          "type": "docs",
+          "scope": "roadmap",
+          "subject": "pg job store chassis + shipped analyst-era milestones; forward section tracks the agentic plan"
+        },
+        {
+          "sha": "dfbbde6",
+          "type": "docs",
+          "scope": "architecture",
+          "subject": "analyst session loop replaces the plan\u2192lenses\u2192judge round loop in the canonical diagram"
+        },
+        {
+          "sha": "117e98f",
+          "type": "docs",
+          "scope": "models",
+          "subject": "\u00a73 loop = the analyst (single agent + tools + UsageLimits step cap); capability\u2192tier list current"
+        },
+        {
+          "sha": "e21df97",
+          "type": "docs",
+          "scope": "structural-loop",
+          "subject": "status note \u2014 graph-as-memory lives on in the analyst's graph tools; reflect rounds superseded"
+        },
+        {
+          "sha": "f5da2d4",
+          "type": "chore",
+          "scope": "",
+          "subject": "pyproject comment points at the packaged runtime-catalog.yaml (docs copy deleted)"
+        }
+      ]
+    },
+    {
+      "date": "2026-07-18",
+      "counts": {
+        "Chore": 1,
+        "other": 2,
+        "Features": 4,
+        "Fixes": 3
+      },
+      "commits": [
+        {
+          "sha": "93c2d8b",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update non-major deps"
+        },
+        {
+          "sha": "255e275",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update non-major deps' (#33) from renovate/non-major-deps into main"
+        },
+        {
+          "sha": "707de41",
+          "type": "feat",
+          "scope": "java",
+          "subject": "complete java-autopsy module"
+        },
+        {
+          "sha": "46dbd27",
+          "type": "feat",
+          "scope": "understand",
+          "subject": "behavior-map + docs module (MVP)"
+        },
+        {
+          "sha": "745e5c7",
+          "type": "feat",
+          "scope": "modules",
+          "subject": "P1 analysis modules modern_web + pulse3d"
+        },
+        {
+          "sha": "fbdb965",
+          "type": "fix",
+          "scope": "types",
+          "subject": "clear pre-existing mypy errors (sidecar_http/registry/entry_point)"
+        },
+        {
+          "sha": "8e38ba4",
+          "type": "fix",
+          "scope": "autopsy",
+          "subject": "Codex P2 \u2014 java injection+zipbomb, behavior-map over-assert, understand hallucination guard, modern_web detection, dispatch/pipeline"
+        },
+        {
+          "sha": "39603d6",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge branch 'fix/pep621-and-reason-mypy'"
+        },
+        {
+          "sha": "c99dcb0",
+          "type": "fix",
+          "scope": "autopsy",
+          "subject": "correctness fixes from deep review (crash, injection, timeouts)"
+        },
+        {
+          "sha": "20a9f21",
+          "type": "feat",
+          "scope": "runtime/java",
+          "subject": "OS-pinning rules + JRE<->OS support matrix"
+        }
+      ]
+    },
+    {
+      "date": "2026-07-17",
+      "counts": {
+        "Chore": 2,
+        "other": 2
+      },
+      "commits": [
+        {
+          "sha": "03ef7a2",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update dependency ruff to v0.15.22"
+        },
+        {
+          "sha": "9afcbc2",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update non-major deps"
+        },
+        {
+          "sha": "4df79ed",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update dependency ruff to v0.15.22' (#31) from renovate/python-dev-tools into main"
+        },
+        {
+          "sha": "a314b72",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update non-major deps' (#32) from renovate/non-major-deps into main"
+        }
+      ]
+    },
+    {
+      "date": "2026-07-16",
+      "counts": {
+        "Chore": 1,
+        "other": 1
+      },
+      "commits": [
+        {
+          "sha": "1a9e984",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update non-major deps"
+        },
+        {
+          "sha": "8e75c78",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update non-major deps' (#30) from renovate/non-major-deps into main"
+        }
+      ]
+    },
+    {
+      "date": "2026-07-15",
+      "counts": {
+        "Chore": 1,
+        "other": 1
+      },
+      "commits": [
+        {
+          "sha": "cc644a6",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update non-major deps"
+        },
+        {
+          "sha": "e4a956b",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update non-major deps' (#29) from renovate/non-major-deps into main"
+        }
+      ]
+    },
+    {
+      "date": "2026-07-14",
+      "counts": {
+        "Chore": 2,
+        "other": 2
+      },
+      "commits": [
+        {
+          "sha": "fb5cd7f",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update non-major deps"
+        },
+        {
+          "sha": "cdbbf72",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update dependency mypy to v2.3.0"
+        },
+        {
+          "sha": "7c875ca",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update non-major deps' (#27) from renovate/non-major-deps into main"
+        },
+        {
+          "sha": "d18cc09",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update dependency mypy to v2.3.0' (#28) from renovate/python-dev-tools into main"
+        }
+      ]
+    },
+    {
+      "date": "2026-07-12",
+      "counts": {
+        "Chore": 1,
+        "other": 1
+      },
+      "commits": [
+        {
+          "sha": "b04e6c9",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update dependency pydantic-ai to v2.9.0"
+        },
+        {
+          "sha": "b04d941",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update dependency pydantic-ai to v2.9.0' (#26) from renovate/non-major-deps into main"
+        }
+      ]
+    },
+    {
+      "date": "2026-07-11",
+      "counts": {
+        "Chore": 1,
+        "other": 1
+      },
+      "commits": [
+        {
+          "sha": "abdedea",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update dependency boto3 to v1.43.46"
+        },
+        {
+          "sha": "9aecb63",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update dependency boto3 to v1.43.46' (#25) from renovate/non-major-deps into main"
+        }
+      ]
+    },
+    {
+      "date": "2026-07-10",
+      "counts": {
+        "Chore": 2,
+        "other": 2
+      },
+      "commits": [
+        {
+          "sha": "b054522",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update dependency ruff to v0.15.21"
+        },
+        {
+          "sha": "c4b1b8b",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update non-major deps"
+        },
+        {
+          "sha": "e3cd13d",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update non-major deps' (#23) from renovate/non-major-deps into main"
+        },
+        {
+          "sha": "00de300",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update dependency ruff to v0.15.21' (#24) from renovate/python-dev-tools into main"
+        }
+      ]
+    },
+    {
+      "date": "2026-07-08",
+      "counts": {
+        "Chore": 2,
+        "other": 2
+      },
+      "commits": [
+        {
+          "sha": "5383998",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update non-major deps"
+        },
+        {
+          "sha": "925732a",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update dependency mypy to v2.2.0"
+        },
+        {
+          "sha": "4fe54b5",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update non-major deps' (#21) from renovate/non-major-deps into main"
+        },
+        {
+          "sha": "83c5f7b",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update dependency mypy to v2.2.0' (#22) from renovate/python-dev-tools into main"
+        }
+      ]
+    },
+    {
+      "date": "2026-07-07",
+      "counts": {
+        "Chore": 1,
+        "other": 1
+      },
+      "commits": [
+        {
+          "sha": "3d837bd",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update non-major deps"
+        },
+        {
+          "sha": "d9f766d",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update non-major deps' (#20) from renovate/non-major-deps into main"
+        }
+      ]
+    },
+    {
+      "date": "2026-07-05",
+      "counts": {
+        "Chore": 6,
+        "Fixes": 7,
+        "other": 11,
+        "Build": 1,
+        "CI": 1
+      },
+      "commits": [
+        {
+          "sha": "4f9a8d9",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update non-major deps"
+        },
+        {
+          "sha": "154932a",
+          "type": "fix",
+          "scope": "reason",
+          "subject": "THINK MCP toolset appends /mcp/ + degrades when side-car unreachable"
+        },
+        {
+          "sha": "517841b",
+          "type": "fix",
+          "scope": "pipeline",
+          "subject": "guard think-phase plan()/reflect() so an LLM failure never aborts"
+        },
+        {
+          "sha": "7cae359",
+          "type": "fix",
+          "scope": "docker",
+          "subject": "ship docker CLI in runtime stage + pin python 3.13 (was 3.14)"
+        },
+        {
+          "sha": "c0ca29a",
+          "type": "fix",
+          "scope": "queue,api",
+          "subject": "raise arq job_timeout/keep_result + serve artifacts from disk"
+        },
+        {
+          "sha": "18eac9c",
+          "type": "fix",
+          "scope": "storage",
+          "subject": "atomic writes + is_relative_to traversal guard"
+        },
+        {
+          "sha": "d41e898",
+          "type": "fix",
+          "scope": "graph",
+          "subject": "dependency 'closed' only when needed libs actually resolve"
+        },
+        {
+          "sha": "d1af9b8",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update non-major deps' (#13) from renovate/non-major-deps into main"
+        },
+        {
+          "sha": "d8e1fcb",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "relock after uvicorn ^0.50 bump (renovate #13 updated pyproject but not the lock \u2192 docker build broke on stale lock)"
+        },
+        {
+          "sha": "3154dda",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update dependency redis to v8' (#7) from renovate/redis-8.x into main"
+        },
+        {
+          "sha": "7278a9f",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update non-major deps"
+        },
+        {
+          "sha": "8e0ce52",
+          "type": "other",
+          "scope": "",
+          "subject": "api: stage /jobs uploads into the workspace so DriveStorage jobs unpack"
+        },
+        {
+          "sha": "4f4cf97",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update non-major deps' (#14) from renovate/non-major-deps into main"
+        },
+        {
+          "sha": "b506b0a",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update eclipse-temurin docker tag to v26' (#8) from renovate/eclipse-temurin-26.x into main"
+        },
+        {
+          "sha": "6fe1c2f",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update debian docker tag to v13' (#2) from renovate/debian-13.x into main"
+        },
+        {
+          "sha": "abc039c",
+          "type": "fix",
+          "scope": "deps",
+          "subject": "re-revert redis ^8->^5.2 + block it in renovate"
+        },
+        {
+          "sha": "1f91f30",
+          "type": "build",
+          "scope": "deps",
+          "subject": "pydantic-ai v2 + arq\u2192taskiq (redis 8); futureproof swap-seams"
+        },
+        {
+          "sha": "6b3df5d",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'build(deps): pydantic-ai v2 + arq\u2192taskiq (redis 8); futureproof swap-seams' (#15) from chore/pydantic-ai-v2-arq-to-taskiq into main"
+        },
+        {
+          "sha": "203425f",
+          "type": "ci",
+          "scope": "",
+          "subject": "validate the dependency solve (Forgejo-native, git.vmctl.org)"
+        },
+        {
+          "sha": "2875e79",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'ci: validate the dependency solve on every PR' (#16) from ci/validate-dependency-solve into main"
+        },
+        {
+          "sha": "baf123a",
+          "type": "chore",
+          "scope": "",
+          "subject": "PEP 621 migration + mypy on reason/ (fix all 7 adapter type errors)"
+        },
+        {
+          "sha": "83952cf",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore: PEP 621 migration + mypy on reason/' (#17) from fix/pep621-and-reason-mypy into main"
+        },
+        {
+          "sha": "d420dce",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update dependency boto3 to v1.43.40"
+        },
+        {
+          "sha": "ab52dfe",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update harbor.zkm.de/dockerhub-cache/library/python docker tag to v3.14"
+        },
+        {
+          "sha": "850d5e5",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update dependency boto3 to v1.43.40' (#18) from renovate/non-major-deps into main"
+        },
+        {
+          "sha": "f998bf6",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update harbor.zkm.de/dockerhub-cache/library/python docker tag to v3.14' (#19) from renovate/ci-actions into main"
+        }
+      ]
+    },
+    {
+      "date": "2026-07-03",
+      "counts": {
+        "Chore": 2,
+        "Features": 2,
+        "other": 2,
+        "Fixes": 1
+      },
+      "commits": [
+        {
+          "sha": "e8a3a0a",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update non-major deps"
+        },
+        {
+          "sha": "33ca5b6",
+          "type": "feat",
+          "scope": "storage",
+          "subject": "drive backend + build_storage factory + reports_path on the port"
+        },
+        {
+          "sha": "0d941eb",
+          "type": "feat",
+          "scope": "artifacts",
+          "subject": "persist deliverables to disk + POST /jobs/drive"
+        },
+        {
+          "sha": "322e437",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update python-dev-tools' (#10) from renovate/python-dev-tools into main"
+        },
+        {
+          "sha": "283b75f",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update non-major deps' (#12) from renovate/non-major-deps into main"
+        },
+        {
+          "sha": "bb579f8",
+          "type": "chore",
+          "scope": "",
+          "subject": "regenerate poetry.lock after the renovate pyproject bumps (docker build failed on the stale lock)"
+        },
+        {
+          "sha": "1c28f5c",
+          "type": "fix",
+          "scope": "deps",
+          "subject": "pytest-asyncio ^1.0 alongside the pytest 9 bump \u2014 0.26 caps pytest <9, the renovate bump left the lock unsolvable (docker build broke)"
+        }
+      ]
+    },
+    {
+      "date": "2026-07-01",
+      "counts": {
+        "Chore": 1
+      },
+      "commits": [
+        {
+          "sha": "5c7096f",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update python-dev-tools"
+        }
+      ]
+    },
+    {
+      "date": "2026-06-30",
+      "counts": {
+        "Chore": 2,
+        "other": 1
+      },
+      "commits": [
+        {
+          "sha": "f8f617f",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update eclipse-temurin docker tag to v26"
+        },
+        {
+          "sha": "d39a96e",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update python-dev-tools"
+        },
+        {
+          "sha": "ccd808c",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update python-dev-tools (major)' (#9) from renovate/major-python-dev-tools into main"
+        }
+      ]
+    },
+    {
+      "date": "2026-06-29",
+      "counts": {
+        "Chore": 3,
+        "other": 2
+      },
+      "commits": [
+        {
+          "sha": "112b3c3",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update dependency magika to v1"
+        },
+        {
+          "sha": "c15469a",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update dependency magika to v1' (#4) from renovate/magika-1.x into main"
+        },
+        {
+          "sha": "67f7057",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge pull request 'chore(deps): update non-major deps' (#1) from renovate/non-major-deps into main"
+        },
+        {
+          "sha": "c551969",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update debian docker tag to v13"
+        },
+        {
+          "sha": "f97280a",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update dependency redis to v8"
+        }
+      ]
+    },
+    {
+      "date": "2026-06-28",
+      "counts": {
+        "Chore": 1
+      },
+      "commits": [
+        {
+          "sha": "a6313fe",
+          "type": "chore",
+          "scope": "deps",
+          "subject": "update non-major deps"
+        }
+      ]
+    },
+    {
+      "date": "2026-06-24",
+      "counts": {
+        "Features": 16,
+        "Fixes": 6,
+        "Docs": 8,
+        "Tests": 1,
+        "other": 1,
+        "Chore": 2
+      },
+      "commits": [
+        {
+          "sha": "f5eb6f6",
+          "type": "feat",
+          "scope": "P1/P2",
+          "subject": "API + HTMX web + enrichment + Docker run + real-reasoner wiring (Wave 2)"
+        },
+        {
+          "sha": "5db0225",
+          "type": "fix",
+          "scope": "reason",
+          "subject": "tool-calling works against a live model"
+        },
+        {
+          "sha": "e63fc28",
+          "type": "docs",
+          "scope": "",
+          "subject": "spec the structural loop (run-graph-driven targeted deep-read)"
+        },
+        {
+          "sha": "1a83802",
+          "type": "feat",
+          "scope": "domain",
+          "subject": "RunGraph model + attach to IntakeReport"
+        },
+        {
+          "sha": "de46055",
+          "type": "feat",
+          "scope": "domain",
+          "subject": "deterministic run-graph builder + graph->manifest synthesis"
+        },
+        {
+          "sha": "7f66e23",
+          "type": "feat",
+          "scope": "static",
+          "subject": "deep_text deep-read tool (phase 2)"
+        },
+        {
+          "sha": "ab00786",
+          "type": "feat",
+          "scope": "pipeline",
+          "subject": "structural loop \u2014 build-graph + targeted deep-read phases"
+        },
+        {
+          "sha": "4b76180",
+          "type": "feat",
+          "scope": "kb",
+          "subject": "emit RunGraph as structured JSON + Mermaid diagram"
+        },
+        {
+          "sha": "6921856",
+          "type": "test",
+          "scope": "",
+          "subject": "run-graph builder, synthesis projection, deep_text, finding-dedup"
+        },
+        {
+          "sha": "cde4ba5",
+          "type": "feat",
+          "scope": "domain",
+          "subject": "intake context + HUMAN authority tier (spec item 2)"
+        },
+        {
+          "sha": "aa704ad",
+          "type": "feat",
+          "scope": "reason",
+          "subject": "pyghidra-mcp DeepReader for OWN-binary deep-read (spec item 5)"
+        },
+        {
+          "sha": "aae994f",
+          "type": "feat",
+          "scope": "domain",
+          "subject": "project suggestions.base_vm + deterministic fidelity_risks"
+        },
+        {
+          "sha": "4891158",
+          "type": "feat",
+          "scope": "pipeline",
+          "subject": "static-1 over all members (cap+log) + type-routed quick pass + binary deep-read (spec items 3-5)"
+        },
+        {
+          "sha": "9f2ae07",
+          "type": "feat",
+          "scope": "adapters",
+          "subject": "wire intake context + deep-reader through CLI/API/web/queue"
+        },
+        {
+          "sha": "75ecf8e",
+          "type": "docs",
+          "scope": "",
+          "subject": "record tiered-analysis refinements (items 2-5) as built"
+        },
+        {
+          "sha": "c17154a",
+          "type": "fix",
+          "scope": "detection",
+          "subject": "legacy runtimes, dep-graph codec leak, URL hygiene"
+        },
+        {
+          "sha": "14f94a8",
+          "type": "docs",
+          "scope": "",
+          "subject": "persist the design corpus \u2014 runtime modules + 12-runtime catalog, classifier+fingerprint, beyond-Ghidra arsenal, ZKM runtime inventory"
+        },
+        {
+          "sha": "1fba970",
+          "type": "docs",
+          "scope": "",
+          "subject": "architecture diagram (Mermaid) + README researcher-hub front door"
+        },
+        {
+          "sha": "25dd725",
+          "type": "docs",
+          "scope": "",
+          "subject": "ROADMAP + CONTRIBUTING for the researcher hub"
+        },
+        {
+          "sha": "bd875e9",
+          "type": "feat",
+          "scope": "docs",
+          "subject": "git-derived TIMELINE generator + make target"
+        },
+        {
+          "sha": "29365af",
+          "type": "feat",
+          "scope": "web",
+          "subject": "researcher-hub /about page (server-rendered, behind web_ui.enabled)"
+        },
+        {
+          "sha": "5da4003",
+          "type": "feat",
+          "scope": "runtime",
+          "subject": "RuntimeModule framework + RoutingDeepReader + Web/net.art module (P0)"
+        },
+        {
+          "sha": "f9dbad3",
+          "type": "other",
+          "scope": "",
+          "subject": "Merge branch 'feat/runtime-modules'"
+        },
+        {
+          "sha": "608663b",
+          "type": "fix",
+          "scope": "synthesis",
+          "subject": "P1d \u2014 base_vm projects JRE-era base for OS-agnostic runtimes"
+        },
+        {
+          "sha": "a9bd16e",
+          "type": "fix",
+          "scope": "ghidra",
+          "subject": "P1a \u2014 real pyghidra-mcp 0.2.2 adapter + compose fix"
+        },
+        {
+          "sha": "09dd778",
+          "type": "feat",
+          "scope": "deep-read",
+          "subject": "P1b JavaDeepReader + P1c DirectorDeepReader + router wiring"
+        },
+        {
+          "sha": "f300ebd",
+          "type": "feat",
+          "scope": "deep-read",
+          "subject": "route runtime containers + projectors to their decompiler"
+        },
+        {
+          "sha": "628aba1",
+          "type": "fix",
+          "scope": "ghidra",
+          "subject": "per-call short MCP sessions \u2014 robust cold-start deep-read"
+        },
+        {
+          "sha": "00295e4",
+          "type": "chore",
+          "scope": "compose,config",
+          "subject": "wire Java/Director deep-read side-cars + docker-socket"
+        },
+        {
+          "sha": "2e3bd9b",
+          "type": "docs",
+          "scope": "arsenal",
+          "subject": "mark P0 deep-readers (Java/Director/router) SHIPPED in P1"
+        },
+        {
+          "sha": "b4e93ce",
+          "type": "fix",
+          "scope": "synthesis",
+          "subject": "base_vm lands end-to-end + add run_pipeline regression guard (JOB A)"
+        },
+        {
+          "sha": "2180f02",
+          "type": "docs",
+          "scope": "modules",
+          "subject": "add runtime-module author guide + copy-paste scaffolds (JOB B)"
+        },
+        {
+          "sha": "7022a1c",
+          "type": "chore",
+          "scope": "templates",
+          "subject": "Forgejo + GitHub issue/PR templates (JOB B)"
+        },
+        {
+          "sha": "765a677",
+          "type": "docs",
+          "scope": "frontmatter",
+          "subject": "CoC + CONTRIBUTING/README module-contribution surface (JOB B)"
+        }
+      ]
+    },
+    {
+      "date": "2026-06-23",
+      "counts": {
+        "other": 1,
+        "Docs": 5,
+        "Chore": 1,
+        "Features": 7,
+        "Build": 1,
+        "Tests": 1
+      },
+      "commits": [
+        {
+          "sha": "2482130",
+          "type": "other",
+          "scope": "",
+          "subject": "artwork-autopsy: initial spec + README"
+        },
+        {
+          "sha": "f598ad7",
+          "type": "docs",
+          "scope": "",
+          "subject": "add model/MCP/agent-framework catalog (PydanticAI + open-weight tiers + pyghidra-mcp)"
+        },
+        {
+          "sha": "1736124",
+          "type": "docs",
+          "scope": "",
+          "subject": "analysis-only boundary (3 artifacts) + host/guest/network model + research-sweep improvements"
+        },
+        {
+          "sha": "067e429",
+          "type": "docs",
+          "scope": "",
+          "subject": "engineering charter (poetry, ports-and-adapters, module layout, pluggability)"
+        },
+        {
+          "sha": "6ff8c75",
+          "type": "docs",
+          "scope": "",
+          "subject": "fold in charter-validation refinements"
+        },
+        {
+          "sha": "627b174",
+          "type": "docs",
+          "scope": "",
+          "subject": "relax MCP rule to PydanticAI-native (domain-framework-free is the real moat)"
+        },
+        {
+          "sha": "352eebe",
+          "type": "chore",
+          "scope": "",
+          "subject": "poetry project scaffold (py3.13, ruff+mypy+pytest config, banned-api import rule)"
+        },
+        {
+          "sha": "49862d8",
+          "type": "feat",
+          "scope": "domain",
+          "subject": "typed data model + ports (Layer/Finding/EntryPoint/IntakeReport; Reasoner/LLM/Tool/Storage/KBSink)"
+        },
+        {
+          "sha": "00066cf",
+          "type": "feat",
+          "scope": "static",
+          "subject": "collision-free plugin registry + auto-import + reference unpack tool"
+        },
+        {
+          "sha": "1bb12fb",
+          "type": "feat",
+          "scope": "domain",
+          "subject": "pipeline orchestration + KB/Runbook/Suggestions composers"
+        },
+        {
+          "sha": "d5c0d31",
+          "type": "feat",
+          "scope": "reason",
+          "subject": "PydanticAI adapter skeleton + StubReasoner + tier routing + MCP config"
+        },
+        {
+          "sha": "0137348",
+          "type": "feat",
+          "scope": "",
+          "subject": "pydantic-settings config + local storage + s3 stub + arq queue seam"
+        },
+        {
+          "sha": "9804282",
+          "type": "feat",
+          "scope": "api/web/cli",
+          "subject": "FastAPI chassis + HTMX/Jinja UI (disable-able) + standalone CLI"
+        },
+        {
+          "sha": "7eaab82",
+          "type": "build",
+          "scope": "",
+          "subject": "slim Dockerfile (siegfried+magika, no JVM) + compose side-cars + CI import-ban"
+        },
+        {
+          "sha": "1da2b4d",
+          "type": "test",
+          "scope": "",
+          "subject": "reference unpack tool (fixtures) + pipeline rules + import-ban guard"
+        },
+        {
+          "sha": "45225ae",
+          "type": "feat",
+          "scope": "P1",
+          "subject": "static-analysis tools + reasoner adapter (fan-out wave 1)"
+        }
+      ]
+    }
+  ]
+}

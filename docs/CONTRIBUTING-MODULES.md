@@ -7,7 +7,7 @@ the common case.
 
 A runtime module is, at minimum, **one YAML entry** in [`src/autopsy/runtime/runtime-catalog.yaml`](../src/autopsy/runtime/runtime-catalog.yaml).
 That entry is DATA (charter rule #5: *catalogs are data, not code*). Optionally — when a runtime
-needs a real decompiler — you add a **deep-reader** (`src/autopsy/reason/<runtime>.py`) and a
+needs a real decompiler — you add a **deep-reader** (`src/autopsy/readers/<runtime>.py`) and a
 **side-car Dockerfile** (`docker/<runtime>-deep-read.Dockerfile`).
 
 > Read first, for the *why*: [`runtime-modules-design.md`](design/runtime-modules-design.md) (the
@@ -21,8 +21,8 @@ needs a real decompiler — you add a **deep-reader** (`src/autopsy/reason/<runt
 | Surface | Where it lives | Required? | What it does |
 |---|---|---|---|
 | **Catalog entry** | `src/autopsy/runtime/runtime-catalog.yaml` | **Yes** | Detection + `era_os_hint`→`base_vm` + `env_recipe` + `re_runner` + `fidelity_notes` + `known_endpoints`. Pure data; the dispatcher reads it. |
-| **Deep-reader** | `src/autopsy/reason/<runtime>.py` | Optional | The runtime-specific *decompile* (ProjectorRays/JADX/JPEXS/…). Implements the `DeepReader` contract; **must degrade to a flagged note** when its side-car is absent. |
-| **Side-car Dockerfile** | `docker/<runtime>-deep-read.Dockerfile` | Optional | Packages a heavy/native decompiler (C++/JVM) the deep-reader shells into via `docker exec`. |
+| **Deep-reader** | `src/autopsy/readers/<runtime>.py` | Optional | The runtime-specific *decompile* (ProjectorRays/JADX/JPEXS/…). Implements the `DeepReader` contract; **must degrade to a flagged note** when its side-car is absent. |
+| **Side-car Dockerfile** | `docker/<runtime>-deep-read.Dockerfile` | Optional | Packages a heavy/native decompiler (C++/JVM) as an OpenAPI HTTP service the deep-reader calls (`readers/_sidecar_client.py`). |
 
 **Most modules are catalog-only.** Add a deep-reader *only* when there is a real tool that recovers
 behaviour from the runtime's container (Lingo from a `.dir`, bytecode→source from a `.jar`). If there
@@ -34,10 +34,10 @@ Where each piece is consumed (no plumbing for you to write):
 - The dispatcher ([`src/autopsy/runtime/dispatch.py`](../src/autopsy/runtime/dispatch.py)) runs every
   module's detection over every member, **composes** all that fire (union plans, merge env recipes
   host→guest→network), and emits `Finding` objects.
-- The graph projection ([`src/autopsy/domain/graph.py`](../src/autopsy/domain/graph.py)) folds those
-  into `layers.guest.runtime`, `suggestions.base_vm` (from your `era_os_hint`), the runbook, the
-  network layer, and the fidelity risks.
-- The routing deep-reader ([`src/autopsy/reason/routing.py`](../src/autopsy/reason/routing.py)) sends a
+- The graph projection ([`src/autopsy/domain/graph/projection.py`](../src/autopsy/domain/graph/projection.py))
+  folds those into `layers.guest.runtime`, `suggestions.base_vm` (from your `era_os_hint`), the
+  runbook, the network layer, and the fidelity risks.
+- The routing deep-reader ([`src/autopsy/readers/routing.py`](../src/autopsy/readers/routing.py)) sends a
   node to your deep-reader by `module_id`; without one it emits a flagged note naming the tool to wire.
 
 ---
@@ -111,7 +111,7 @@ That single entry already gives a Director artwork: a `runtime` finding, a merge
 (host→guest→network), `suggestions.base_vm = windows-xp`, fidelity risks, and the dead Macromedia
 endpoint flagged for proxying — **with zero engine code**.
 
-### 2. The deep-reader (`src/autopsy/reason/director.py`)
+### 2. The deep-reader (`src/autopsy/readers/director.py`)
 
 Director needs a *real* decompiler — Ghidra produces nothing on a RIFX/XFIR container, so the
 `DirectorDeepReader` shells into a **ProjectorRays** side-car to recover Lingo (and runs a pure-Python
@@ -122,13 +122,13 @@ copy-paste skeleton of exactly this shape.
 
 ### 3. The side-car (`docker/director-deep-read.Dockerfile`)
 
-Packages ProjectorRays (C++/CMake) into a container the deep-reader reaches over a shared workspace
-volume via `docker exec`. Wired in `docker-compose.yml`; the container name lands in
-`SidecarSettings.director_deep_read_container`.
+Packages ProjectorRays (C++/CMake) into a container exposing a small OpenAPI HTTP service the
+deep-reader calls (`readers/_sidecar_client.py`). Wired in `docker-compose.yml`; the service URL
+lands in `SidecarSettings.director_deep_read_url`.
 
 ### 4. Wiring (already generic — usually nothing to do)
 
-The router in [`src/autopsy/reason/routing.py`](../src/autopsy/reason/routing.py) maps `module_id →
+The router in [`src/autopsy/readers/routing.py`](../src/autopsy/readers/routing.py) maps `module_id →
 deep-reader`. For Director it is already wired in `build_routing_deep_reader_from_settings`. If you add
 a brand-new deep-reader, add one line there binding your `id` to your reader; until then the router
 emits a flagged note naming your tool, so the pipeline stays green.
@@ -138,7 +138,6 @@ emits a flagged note naming your tool, so the pipeline stays green.
 Mirror [`tests/test_director_deep_reader.py`](../tests/test_director_deep_reader.py): assert the
 degrade-to-flagged-note path (no side-car) and the parse path on a tiny synthetic container. A
 catalog-only module needs no deep-reader test, but **do** add a dispatch/detection assertion (see
-[`tests/test_detect_runtime.py`](../tests/test_detect_runtime.py) /
 [`tests/test_runtime_modules.py`](../tests/test_runtime_modules.py)).
 
 ---
@@ -208,8 +207,8 @@ async def deep_read_binary(self, target: str, kb: IntakeReport) -> list[Finding]
 1. **Degrade, never crash.** If the side-car is unset/unreachable, return **one flagged `re-deep-read`
    note** (`detail.status == "flagged"`) — do not raise into the deterministic pipeline.
 2. **Parse, never execute** the artwork; the side-car runs the *decompiler*, not the work.
-3. **No `pydantic_ai`** — deep-readers live in `reason/` but must not import the agent framework
-   (`scripts/check_import_ban.py` enforces this).
+3. **No `pydantic_ai`** — deep-readers live in `readers/` and are LLM-free; the import ban allows
+   `pydantic_ai` only inside `ai/` (`scripts/check_import_ban.py` enforces this).
 
 Start from [`scaffold/deep_reader_stub.py`](scaffold/deep_reader_stub.py) — it shows `available`,
 `deep_read_binary`, the optional always-on pure-Python pass, and the `_flag(...)` degrade path. Then

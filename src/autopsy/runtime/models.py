@@ -222,6 +222,13 @@ class CatalogModule(BaseModel):
     content_markers: tuple[str, ...] = ()
     #: web_html only: the plugin-embed table (tag → module id) for composition.
     plugin_embeds: list[PluginEmbed] = Field(default_factory=list)
+    #: A MAGIC-DEFINED runtime whose extensions collide with common non-runtime files (a console ROM's
+    #: ``.md`` = Sega Mega Drive AND Markdown; ``.bin`` = raw ROM AND any blob). For these, an
+    #: extension hit ALONE is not a decision — the identity is only real with a magic/container/string
+    #: signal to corroborate it (iNES ``NES\x1a`` @0, ``SEGA`` @0x100). Mirrors the MZ family's
+    #: "extension-only is meaningless, confirm via the header" rule (``matches`` LAYER 1). Default off:
+    #: most runtimes (Director ``.dcr``, Flash ``.swf``) are legitimately extension-detectable.
+    require_magic: bool = False
 
     # -- the modern engine for the runbook (re_runner.modern[0] or original[0]) --
 
@@ -246,9 +253,19 @@ class CatalogModule(BaseModel):
         suffix = PurePosixPath(member).suffix.lower()
         ext_hit = suffix in self.extensions
 
-        # LAYER 2/3 — the MZ family (native_pe / dotnet / dos) is disambiguated by a PE container
-        # parse so a bare MZ never fires all three (read e_lfanew → PE/NE/LE; data-dir-14 → .NET).
-        if self.id in _MZ_MODULES and head[:2] == b"MZ":
+        # LAYER 2/3 — the MZ family (native_pe / dotnet / dos) is DEFINED by an MZ + e_lfanew header,
+        # so a member that does not start with ``MZ`` can never be one of them. Gate the whole family
+        # on the MZ magic BEFORE the generic magic layer runs: their catalog NE/LE/PE signatures carry
+        # an ``at: e_lfanew`` qualifier that ``MagicSig`` does not model, so ``_magic_layer`` would
+        # otherwise evaluate them at offset 0 and false-fire — e.g. an iNES ROM (``NES\x1a`` =
+        # ``4E 45 53 1A``) begins with ``4E 45`` (``"NE"``) and would spuriously match the 16-bit-NE
+        # native_pe signature. When MZ IS present, disambiguate via the PE container parse so a bare
+        # MZ never fires all three (read e_lfanew → PE/NE/LE; data-dir-14 → .NET).
+        if self.id in _MZ_MODULES:
+            if head[:2] != b"MZ":
+                return (
+                    None  # not an MZ image → cannot be native_pe/dotnet/dos (no offset-0 fallback)
+                )
             mz = self._mz_layer(member, head)
             if mz is not None:
                 return mz
@@ -300,8 +317,11 @@ class CatalogModule(BaseModel):
         # LAYER 1 EXTENSION — weak alone, a candidate to be confirmed (MEDIUM). The MZ family
         # (native_pe/dotnet/dos) share ``.exe``, so an extension-only hit there is meaningless —
         # they MUST confirm via the container parse above (so a Windows ``.bat`` launcher / a shared
-        # ``.exe`` never spuriously loads the DOS module).
-        if ext_hit and self.id not in _MZ_MODULES:
+        # ``.exe`` never spuriously loads the DOS module). ``require_magic`` modules opt into the SAME
+        # rule: a magic-defined runtime with collision-prone extensions (console ROM ``.md``/``.bin``)
+        # never fires on the extension alone — the magic/container/string layers above are its only
+        # decision. So a Markdown ``RESEARCHER-NOTES.md`` is not a Sega Mega Drive ROM.
+        if ext_hit and self.id not in _MZ_MODULES and not self.require_magic:
             return Match(
                 module_id=self.id,
                 layer_fired="extension",
@@ -322,7 +342,10 @@ class CatalogModule(BaseModel):
         """
         cls = _pe_class(head)
         is_mine = (
-            (self.id == "native_pe" and cls == "pe")
+            # 16-bit NE (Win 3.x) is a native Windows binary Ghidra can load — the honest general
+            # catch. NOT dos: an NE app needs Win3.x, not DOSBox, so the dos module is the wrong
+            # runtime. Without this an NE .exe matches nothing and falls to _fallback.
+            (self.id == "native_pe" and cls in ("pe", "ne"))
             or (self.id == "dotnet" and cls == "pe.net")
             or (self.id == "dos" and cls in ("dos", "dos-ext"))
         )

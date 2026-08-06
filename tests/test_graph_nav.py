@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from autopsy.ai import graph_nav
 from autopsy.config import Settings
 from autopsy.domain.model import IntakeReport
 from autopsy.domain.runtime_graph import (
@@ -17,7 +18,6 @@ from autopsy.domain.runtime_graph import (
     NodeRole,
     RunGraph,
 )
-from autopsy.reason import graph_nav
 
 
 def _graph() -> RunGraph:

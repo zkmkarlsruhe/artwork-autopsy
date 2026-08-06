@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Breaking the News</title>
+</head>
+<body>
+  <h1>Breaking the News</h1>
+  <form id="composer">
+    <input id="headline" name="headline" placeholder="write a headline">
+    <button type="submit">send</button>
+  </form>
+  <div id="wire"></div>
+  <script>
+    // Front-end hop: POST the operator's headline to the PHP handler and render what comes back.
+    document.getElementById('composer').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var headline = document.getElementById('headline').value;
+      fetch("submit.php", { method: "POST", body: "headline=" + encodeURIComponent(headline) })
+        .then(function (r) { return r.text(); })
+        .then(function (t) { document.getElementById('wire').innerHTML = t; })
+        .catch(function () { document.title = "offline"; });
+    });
+  </script>
+</body>
+</html>

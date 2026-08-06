@@ -8,7 +8,6 @@ graceful-degradation contract). The jdeps/JADX OUTPUT parsers are tested against
 
 from __future__ import annotations
 
-import shlex
 import struct
 import zipfile
 from pathlib import Path
@@ -16,10 +15,13 @@ from pathlib import Path
 import pytest
 
 from autopsy.domain.model import IntakeReport, SourceInfo
-from autopsy.reason.java import (
+from autopsy.readers import java as java_mod
+from autopsy.readers._sidecar_client import SidecarResult
+from autopsy.readers.java import (
     JavaDeepReader,
     _analysis_src_root,
     _class_strings_net_findings,
+    _harvest_java_chain,
     _jadx_source_to_findings,
     _jdeps_to_findings,
     _manifest_and_era_findings,
@@ -29,6 +31,15 @@ from autopsy.reason.java import (
 
 def _kb() -> IntakeReport:
     return IntakeReport(job_id="j", source=SourceInfo(key="local", filename="a.zip"))
+
+
+def _clear(p) -> None:
+    """Emulate the side-car client's clear-outdir contract in a monkeypatched ``decompile``."""
+    import shutil
+    from pathlib import Path as _P
+
+    shutil.rmtree(p, ignore_errors=True)
+    _P(p).mkdir(parents=True, exist_ok=True)
 
 
 def _class_bytes(major: int) -> bytes:
@@ -84,7 +95,7 @@ async def test_degrades_when_no_sidecar(tmp_path: Path) -> None:
     """No side-car container → MANIFEST/era still run; jdeps/JADX degrade to a flagged note."""
     jar = tmp_path / "app.jar"
     _make_jar(jar, main_class="com.example.App", major=52)
-    reader = JavaDeepReader(container=None)
+    reader = JavaDeepReader(url=None)
     assert reader.available is False
     out = await reader.deep_read_binary(str(jar), _kb())
     kinds = [f.kind for f in out]
@@ -97,7 +108,7 @@ async def test_degrades_when_no_sidecar(tmp_path: Path) -> None:
 async def test_corrupt_jar_does_not_crash(tmp_path: Path) -> None:
     bad = tmp_path / "broken.jar"
     bad.write_bytes(b"not a zip")
-    reader = JavaDeepReader(container=None)
+    reader = JavaDeepReader(url=None)
     out = await reader.deep_read_binary(str(bad), _kb())
     assert out  # at least the flagged note(s); never raises
 
@@ -124,7 +135,7 @@ def test_jdeps_parser_surfaces_quicktime_for_java() -> None:
 
 def test_framework_table_maps_media_art_packages() -> None:
     """The media-art framework table resolves the specific-before-generic javax.media.* prefixes."""
-    from autopsy.reason.java import _match_framework
+    from autopsy.readers.java import _match_framework
 
     assert _match_framework("javax.media.j3d.Canvas3D")["framework"] == "Java 3D"
     assert "JOGL" in _match_framework("javax.media.opengl.GL")["framework"]
@@ -143,7 +154,7 @@ def test_framework_table_maps_media_art_packages() -> None:
 
 def test_jai_jni_native_codec_is_reachable() -> None:
     """``javax.media.jai.jni.*`` must resolve to the native codec (prefix order), not bare JAI."""
-    from autopsy.reason.java import _match_framework
+    from autopsy.readers.java import _match_framework
 
     jni = _match_framework("javax.media.jai.jni.OperationRegistrySpi")
     assert jni is not None and jni["framework"] == "JAI (native codec)"
@@ -152,62 +163,66 @@ def test_jai_jni_native_codec_is_reachable() -> None:
     assert plain is not None and plain["framework"] == "JAI (Java Advanced Imaging)"
 
 
-class _RecordingReader(JavaDeepReader):
-    """A JavaDeepReader whose ``_exec`` records argv instead of shelling into a side-car."""
-
-    def __init__(self) -> None:
-        super().__init__(container="java-sidecar")
-        self.calls: list[list[str]] = []
-
-    async def _exec(self, argv: list[str], *, check: bool = True) -> str:
-        self.calls.append(list(argv))
-        return ""
-
-
 @pytest.mark.asyncio
-async def test_decompile_mkdir_is_argv_never_shell(tmp_path: Path) -> None:
-    """SECURITY: the side-car ``mkdir`` uses argv (no ``sh -c``) so a crafted member name with shell
-    metacharacters can never inject a command (charter: parse-never-execute, quote-safe side-car)."""
-    evil = tmp_path / "unpacked" / "a b; touch pwned && echo .jar"
-    evil.parent.mkdir(parents=True)
-    reader = _RecordingReader()
-    await reader._decompile_chain(str(evil), _kb())
+async def test_sidecar_findings_posts_once_and_harvests_host_side(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The client POSTs the jar ONCE; the chain runs server-side and returns the trees as a tar. The
+    client parses the jdeps stdout from ``res.meta`` and harvests the extracted trees host-side (no
+    docker exec). Proven with a monkeypatched ``decompile`` that writes the trees + returns meta."""
+    target = tmp_path / "unpacked" / "app.jar"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"PK\x03\x04")
+    seen: dict = {}
 
-    mkdirs = [c for c in reader.calls if c and c[0] == "mkdir"]
-    assert len(mkdirs) == 1
-    assert mkdirs[0][1] == "-p"
-    # mkdir -p + the 5 tool dirs, each passed as its OWN argv element (metachars inert).
-    assert len(mkdirs[0]) == 7
-    # No _exec ever runs a shell that embeds the raw injection substring.
-    assert not any(c[:2] == ["sh", "-c"] and "touch pwned" in c[2] for c in reader.calls)
-    # And no shell actually executed the injection.
-    assert not (tmp_path / "pwned").exists()
+    async def fake_decompile(url, target, runtime, *, outdir, timeout, options=None):
+        seen["runtime"] = runtime
+        seen["options"] = options
+        _clear(outdir)
+        (Path(outdir) / "src").mkdir(parents=True, exist_ok=True)
+        (Path(outdir) / "src" / "Main.java").write_text(
+            'class Main { String u = "http://dead.example.net/api"; }\n'
+        )
+        (Path(outdir) / "src-vineflower").mkdir(parents=True, exist_ok=True)
+        (Path(outdir) / "src-vineflower" / "Main.java").write_text("class Main {}\n")
+        return SidecarResult(
+            outdir=Path(outdir),
+            status="ok",
+            meta={"jdeps": "   com.foo.Bar -> java.net.Socket   java.net"},
+        )
+
+    monkeypatch.setattr(java_mod, "decompile", fake_decompile)
+    monkeypatch.setattr(JavaDeepReader, "available", property(lambda self: True))
+    reader = JavaDeepReader(url="http://java-sidecar:8000")
+    out = await reader._sidecar_findings(str(target), _kb())
+
+    assert seen["runtime"] == "java" and "obfuscated" in seen["options"]
+    # CFR primary tree harvested + its URL scan fired
+    cfr = next(f for f in out if f.kind == "decompile" and f.detail.get("tool") == "CFR")
+    assert cfr.detail["java_files"] == 1
+    assert any(
+        f.kind == "dead-link" and f.detail.get("url") == "http://dead.example.net/api" for f in out
+    )
+    # the second tool tree the server produced is reported too
+    assert any(f.kind == "decompile" and f.detail.get("tool") == "Vineflower" for f in out)
+    # jdeps stdout (in meta) was parsed into findings host-side
+    assert any("jdeps" in str(f.detail.get("via", "")) or f.kind == "dependency" for f in out)
 
 
-@pytest.mark.asyncio
-async def test_decompile_shell_reads_are_quoted(tmp_path: Path) -> None:
-    """SECURITY: the ``find | wc`` / ``find | cat`` helpers shlex-quote the artwork-derived path."""
-    reader = _RecordingReader()
-    outdir = "/work/a b; rm -rf x"
-    await reader._count(outdir, "*.java")
-    call = reader.calls[-1]
-    assert call[0] == "sh" and call[1] == "-c"
-    assert shlex.quote(outdir) in call[2]
-
-
-@pytest.mark.asyncio
-async def test_decompile_clears_stale_output_dirs(tmp_path: Path) -> None:
-    """A rerun must not inherit a prior run's ``.java`` (that would count as false success)."""
+def test_harvest_chain_reports_only_trees_that_exist(tmp_path: Path) -> None:
+    """``_harvest_java_chain`` reports CFR always (the primary) + only the optional tool trees the
+    server actually produced — a tool the server skipped leaves no subdir → no finding."""
     target = tmp_path / "unpacked" / "app.jar"
     target.parent.mkdir(parents=True)
     root = _analysis_src_root(str(target))
-    stale = root / "src" / "Stale.java"
-    stale.parent.mkdir(parents=True)
-    stale.write_text("// left over from a prior run")
-    reader = _RecordingReader()  # _exec is a no-op → CFR produces nothing this run
-    await reader._decompile_chain(str(target), _kb())
-    # the stale source was cleared before the (no-op) decompile
-    assert not stale.exists()
+    (root / "src").mkdir(parents=True)  # CFR ran but produced nothing (empty tree)
+    (root / "disasm").mkdir(parents=True)
+    (root / "disasm" / "Main.j").write_text(".class Main\n")
+    out = _harvest_java_chain(str(target), root, obfuscated=True)
+    tools = {f.detail.get("tool") for f in out if f.kind == "decompile"}
+    assert "CFR" in tools  # always reported, even at zero
+    assert "Vineflower" not in tools and "Procyon" not in tools  # no subdir → not reported
+    assert any(f.kind == "disasm" for f in out)  # the disasm tree WAS produced
 
 
 def test_persistence_path_disambiguates_same_basename(tmp_path: Path) -> None:
@@ -262,26 +277,3 @@ def test_class_strings_net_scan_quiet_when_no_net(tmp_path: Path) -> None:
     with zipfile.ZipFile(jar, "w") as zf:
         zf.writestr("Quiet.class", _class_bytes(52) + b"renderScene\x00computeSum")
     assert _class_strings_net_findings(str(jar)) == []
-
-
-# ---------------------------------------------------------------------------
-# Side-car ownership — every exec runs as the worker's uid (root-owned-output fix)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_exec_runs_as_worker_user(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``_exec`` passes ``user=uid:gid`` (like director.py) so the decompiler chain's persisted
-    ``analysis/java/`` trees stay worker-owned — root-owned trees EACCES agent-driven re-runs."""
-    import os
-
-    users: list[str | None] = []
-
-    async def fake_container_exec(container, argv, *, timeout, check=True, user=None):
-        users.append(user)
-        return ""
-
-    monkeypatch.setattr("autopsy.reason.java.container_exec", fake_container_exec)
-    reader = JavaDeepReader(container="c")
-    await reader._exec(["true"], check=False)
-    assert users == [f"{os.getuid()}:{os.getgid()}"]

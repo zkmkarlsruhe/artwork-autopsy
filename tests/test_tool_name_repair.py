@@ -3,7 +3,7 @@ killed investigate sessions): strip/snap a bad tool name to a real one so the se
 
 from __future__ import annotations
 
-from autopsy.reason.investigate import _repair_tool_names
+from autopsy.ai.investigate import _repair_tool_names
 
 
 class _Part:

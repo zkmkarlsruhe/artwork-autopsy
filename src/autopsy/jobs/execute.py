@@ -11,23 +11,20 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from autopsy.artifacts import write_artifacts
+from autopsy.ai.understand import LLMUnderstander, StubUnderstander, render_understand_md
+from autopsy.composition import compose_pipeline, reasoner_reason, translate_artist_notes_if
 from autopsy.config import Settings
 from autopsy.domain.kb import build_kb
-from autopsy.domain.model import Finding, IntakeReport, Job, JobStatus, KBDoc
+from autopsy.domain.model import Job, JobStatus, KBDoc
 from autopsy.domain.pipeline import run_pipeline
-from autopsy.domain.ports import Progress
+from autopsy.domain.ports import SessionHost
 from autopsy.domain.preflight import PreflightReport
 from autopsy.domain.runbook import build_runbook, build_suggestions
-from autopsy.reason.pydanticai import PydanticAIReasoner, StubReasoner
-from autopsy.reason.routing import build_routing_deep_reader_from_settings
-from autopsy.reason.understand import LLMUnderstander, StubUnderstander, render_understand_md
-from autopsy.runtime.dispatch import dispatch as _catalog_dispatch
+from autopsy.report.artifacts import write_artifacts
 from autopsy.storage import build_storage
 
 _log = logging.getLogger(__name__)
@@ -70,22 +67,11 @@ def confirm_marker_path(reports_path: str) -> Path:
     return Path(reports_path) / _CONFIRM_MARKER
 
 
-def _dispatch_runtimes(
-    members: list[tuple[str, str]], kb: IntakeReport, *, declared: str | None
-) -> list[Finding]:
-    """The yaml-catalog dispatcher as the pipeline's ``RuntimeDispatcher`` (yaml stays out of domain/)."""
-    return _catalog_dispatch(members, kb, declared=declared).findings
-
-
 async def execute_job(
     job: Job,
     settings: Settings,
     *,
-    progress: Progress | None = None,
-    cancel: Callable[[], bool] | None = None,
-    ask: Callable[[str], str | None] | None = None,
-    guidance: Callable[[], list[str]] | None = None,
-    on_terminal: Callable[[dict[str, Any]], None] | None = None,
+    host: SessionHost,
 ) -> dict[str, Any]:
     """Run the full analysis for ``job``; persist artifacts; return the result summary.
 
@@ -106,40 +92,24 @@ async def execute_job(
     storage = build_storage(settings)
     reports_path = storage.reports_path(job.job_id)
     confirmed = confirm_marker_path(reports_path).exists()
-    key = settings.llm.api_key
-    use_llm = bool(key) and key != "sk-nokey"
-    # Report the reasoner choice + WHY without ever logging the key value (present / absent / sentinel).
-    why_reasoner = (
-        "api key present" if use_llm else ("no api key" if not key else "key == sk-nokey")
-    )
+    comp = compose_pipeline(settings)
+    use_llm = comp.use_llm
+    # Report the reasoner choice + WHY without ever logging the key value (present/absent/sentinel).
     _log.info(
         "job %s: reasoner=%s (%s), storage=%s",
         job.job_id,
         "PydanticAIReasoner" if use_llm else "StubReasoner",
-        why_reasoner,
+        reasoner_reason(settings, use_llm=use_llm),
         type(storage).__name__,
     )
-    reasoner = PydanticAIReasoner(settings) if use_llm else StubReasoner()
-    deep_reader = build_routing_deep_reader_from_settings(settings)
-
     kb = await run_pipeline(
         job,
-        reasoner=reasoner,
+        reasoner=comp.reasoner,
         storage=storage,
-        deep_reader=deep_reader,
-        dispatcher=_dispatch_runtimes,
-        member_cap=settings.budgets.max_static1_members,
-        static_workers=settings.budgets.max_static_workers,
-        node_budget=settings.budgets.max_graph_nodes,
-        network_budget=settings.budgets.max_network_nodes,
-        auto_network_cap=settings.budgets.max_auto_network_endpoints,
-        progress=progress,
-        max_sessions=settings.investigate.max_sessions,
-        ask_interval_s=settings.budgets.ask_interval_s,
-        cancel=cancel,
-        ask=ask,
-        guidance=guidance,
-        on_preflight=lambda pf: write_preflight(reports_path, pf),
+        deep_reader=comp.deep_reader,
+        dispatcher=comp.dispatcher,
+        limits=comp.limits,
+        host=host,
         confirmed=confirmed,
     )
 
@@ -168,21 +138,21 @@ async def execute_job(
     # huge-KB partial that outruns the window) then KEEPS this done-partial: fail_if_active won't
     # overwrite an already-terminal row. The final store.finish refines the result with the written
     # artifacts. Guarded — an early-commit failure must never sink the run.
-    if on_terminal is not None:
-        with contextlib.suppress(Exception):
-            on_terminal(
-                {
-                    "status": kb.status.value,
-                    "verdict": kb.verdict,
-                    "work_kind": kb.work_kind,
-                    "confidence": kb.confidence.value,
-                    "entry_point": kb.entry_point.path if kb.entry_point else None,
-                    "phase_trace": list(kb.phase_trace),
-                    "reports_path": reports_path,
-                    "partial_committed_early": True,
-                }
-            )
+    with contextlib.suppress(Exception):
+        host.on_terminal(
+            {
+                "status": kb.status.value,
+                "verdict": kb.verdict,
+                "work_kind": kb.work_kind,
+                "confidence": kb.confidence.value,
+                "entry_point": kb.entry_point.path if kb.entry_point else None,
+                "phase_trace": list(kb.phase_trace),
+                "reports_path": reports_path,
+                "partial_committed_early": True,
+            }
+        )
 
+    translate_artist_notes_if(kb, settings, use_llm=use_llm)
     kb_bundle = build_kb(kb)
     runbook = build_runbook(kb)
     suggestions = build_suggestions(kb)

@@ -2,7 +2,7 @@
 
 Covers the precedence chain (DESIGN §3 / Part B #2: deterministic OWNS the entry point) and the
 authority stamping (``DETERMINISTIC`` for a manifest/header, ``LLM_FALLBACK`` for the heuristic
-guess). Tests skip gracefully when an optional binary parser (``pefile``) is absent.
+guess). Tests skip gracefully when the binary parser (``LIEF``) is absent.
 """
 
 from __future__ import annotations
@@ -66,8 +66,12 @@ def test_installer_source_exe_excluded_with_its_unpacked_tree(
     instead of electing the raw ``Shockwave_Installer_Full….exe`` or the ``SWDNLD.EXE`` stub inside."""
     dl = tmp_path / "Downloads"
     (dl / "Shockwave_Installer_Full.exe.unpacked" / "$PLUGINSDIR").mkdir(parents=True)
-    (dl / "Shockwave_Installer_Full.exe.unpacked" / "$PLUGINSDIR" / "System.dll").write_bytes(b"MZ x")
-    (dl / "Shockwave_Installer_Full.exe.unpacked" / "SWDNLD.EXE").write_bytes(b"MZ\x90\x00 downloader")
+    (dl / "Shockwave_Installer_Full.exe.unpacked" / "$PLUGINSDIR" / "System.dll").write_bytes(
+        b"MZ x"
+    )
+    (dl / "Shockwave_Installer_Full.exe.unpacked" / "SWDNLD.EXE").write_bytes(
+        b"MZ\x90\x00 downloader"
+    )
     (dl / "Shockwave_Installer_Full.exe").write_bytes(b"MZ\x90\x00 installer stub")
     (tmp_path / "wrapped_slower01.dir").write_bytes(b"RIFX\x00\x00\x00\x00 director cast")
     ep = _only(entry_point(str(tmp_path), kb), kb)
@@ -114,6 +118,108 @@ def test_vendored_lib_jar_never_elected(tmp_path: Path, kb: IntakeReport) -> Non
     ep = _only(entry_point(str(tmp_path), kb), kb)
     assert ep["path"] == "BundledJavaApp.jar"
     assert "BundledJavaApp" in ep["evidence"]
+
+
+def test_content_signal_excludes_library_jar_with_innocuous_name(
+    tmp_path: Path, kb: IntakeReport
+) -> None:
+    """The SIGNAL system, not a filename/position guess: a library whose FILENAME gives nothing away
+    (``helper.jar`` — ``is_library_artifact_name`` is False) but that SELF-DECLARES a Maven coordinate
+    is still struck from entry candidacy, so the artist's own jar wins. This is the case the ``lib/``
+    position rule and the version-name rule both miss — only the content signal catches it."""
+    # third-party lib with an innocuous name but an embedded Maven descriptor; sorts BEFORE the app jar,
+    # so without the content signal its Main-Class would win.
+    libj = tmp_path / "helper.jar"
+    with zipfile.ZipFile(libj, "w") as zf:
+        zf.writestr(
+            "META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\nMain-Class: com.vendor.Helper\r\n"
+        )
+        zf.writestr("META-INF/maven/com.vendor/helper/pom.properties", "groupId=com.vendor\n")
+        zf.writestr("com/vendor/Helper.class", b"\xca\xfe\xba\xbe")
+    # the artist's own jar — no coordinate, no vendor manifest.
+    app = tmp_path / "MyWork.jar"
+    with zipfile.ZipFile(app, "w") as zf:
+        zf.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\nMain-Class: art.MyWork\r\n")
+        zf.writestr("art/MyWork.class", b"\xca\xfe\xba\xbe")
+    ep = _only(entry_point(str(tmp_path), kb), kb)
+    assert ep["path"] == "MyWork.jar"
+    assert "MyWork" in ep["evidence"]
+
+
+def test_content_library_never_elected_last_resort_jpackage(
+    tmp_path: Path, kb: IntakeReport
+) -> None:
+    """jpackage regression (surface-browser): the artist's app jar has NO ``Main-Class`` (jpackage records
+    the main class in ``bin/<Name>.cfg``, not the jar manifest), so the ONLY runnable jar is a bundled
+    library (byte-buddy, foreign Maven coordinate + its own Main-Class). A content-identified library must
+    NOT be elected even as a last resort — resolution falls through to the ``bin/`` launcher instead."""
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    bb = lib / "byte-buddy-1.15.11.jar"
+    with zipfile.ZipFile(bb, "w") as zf:
+        zf.writestr(
+            "META-INF/MANIFEST.MF",
+            "Manifest-Version: 1.0\r\nMain-Class: net.bytebuddy.agent.Installer\r\n",
+        )
+        zf.writestr(
+            "META-INF/maven/net.bytebuddy/byte-buddy/pom.properties", "groupId=net.bytebuddy\n"
+        )
+    app = lib / "MyWork-1.0.jar"  # artist's jpackage main jar: no Main-Class, no coordinate
+    with zipfile.ZipFile(app, "w") as zf:
+        zf.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\n")
+        zf.writestr("art/MyWork.class", b"\xca\xfe\xba\xbe")
+    binp = tmp_path / "bin"
+    binp.mkdir()
+    launcher = binp / "MyWork"
+    launcher.write_text("#!/bin/sh\nexec java -jar ../lib/MyWork-1.0.jar\n")
+    launcher.chmod(0o755)
+    ep = _only(entry_point(str(tmp_path), kb), kb)
+    assert "byte-buddy" not in ep["path"]  # the library is NEVER the entry, even last-resort
+
+
+def test_entry_point_skips_unpacked_member_targets(tmp_path: Path, kb: IntakeReport) -> None:
+    """Whole-bundle resolver: the phase-1 dispatcher calls this per-member too, but a target INSIDE a
+    ``*.unpacked`` tree (a member) must be SKIPPED — else a lib jar self-nominates from its ``lib/``
+    context (byte-buddy became the entry that way). Only the bundle/archive target resolves."""
+    member = tmp_path / "bundle.zip.unpacked" / "lib" / "byte-buddy-1.15.11.jar"
+    member.parent.mkdir(parents=True)
+    with zipfile.ZipFile(member, "w") as zf:
+        zf.writestr(
+            "META-INF/MANIFEST.MF",
+            "Manifest-Version: 1.0\r\nMain-Class: net.bytebuddy.agent.Installer\r\n",
+        )
+    assert entry_point(str(member), kb) == []
+
+
+def test_root_level_library_jar_deferred_to_authored(tmp_path: Path, kb: IntakeReport) -> None:
+    """Location-INDEPENDENT guard: a version-named library jar sitting LOOSE at the bundle root (no
+    ``lib/`` dir, so ``is_vendored_artifact`` does not fire) that carries a runnable Main-Class must
+    STILL lose the entry to the artist's own ``Work.jar``. The byte-buddy-entry fix, generalised."""
+    vend = tmp_path / "byte-buddy-1.15.11.jar"  # loose at the root, no lib/ dir
+    with zipfile.ZipFile(vend, "w") as zf:
+        zf.writestr(
+            "META-INF/MANIFEST.MF",
+            "Manifest-Version: 1.0\r\nMain-Class: net.bytebuddy.agent.Installer\r\n",
+        )
+        zf.writestr("net/bytebuddy/agent/Installer.class", b"\xca\xfe\xba\xbe")
+    app = tmp_path / "Work.jar"  # authored: no version token
+    with zipfile.ZipFile(app, "w") as zf:
+        zf.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\nMain-Class: com.art.Main\r\n")
+        zf.writestr("com/art/Main.class", b"\xca\xfe\xba\xbe")
+    ep = _only(entry_point(str(tmp_path), kb), kb)
+    assert ep["path"] == "Work.jar"
+
+
+def test_lone_library_jar_still_kept_as_last_resort(tmp_path: Path, kb: IntakeReport) -> None:
+    """A work delivered AS a single runnable versioned jar (the only launchable jar) is not dropped —
+    the deferral keeps a library-looking jar when nothing authored outranks it (no regression)."""
+    jar = tmp_path / "runner-2.3.4.jar"
+    with zipfile.ZipFile(jar, "w") as zf:
+        zf.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\nMain-Class: com.x.Run\r\n")
+        zf.writestr("com/x/Run.class", b"\xca\xfe\xba\xbe")
+    ep = _only(entry_point(str(tmp_path), kb), kb)
+    assert ep["path"] == "runner-2.3.4.jar"
+    assert ep["kind"] == "jar"
 
 
 def test_vendored_detector_conservative() -> None:
@@ -169,12 +275,13 @@ def test_elf_e_entry(tmp_path: Path, kb: IntakeReport) -> None:
 
 
 def test_pe_address_of_entry_point(tmp_path: Path, kb: IntakeReport) -> None:
-    """PE AddressOfEntryPoint via pefile — skip gracefully if pefile or a fixture is unavailable."""
-    pefile = pytest.importorskip("pefile")
-    # Build a minimal valid PE with pefile's own structures is involved; instead craft bytes.
+    """PE AddressOfEntryPoint via LIEF — skip gracefully if LIEF or a fixture is unavailable."""
+    lief = pytest.importorskip("lief")
+    # Craft raw PE bytes and confirm LIEF can parse them.
     pe_bytes = _minimal_pe()
     try:
-        pefile.PE(data=pe_bytes)  # sanity: parseable
+        if lief.PE.parse(list(pe_bytes)) is None:  # sanity: parseable
+            raise ValueError("unparseable")
     except Exception:  # pragma: no cover - environment-dependent
         pytest.skip("could not construct a parseable minimal PE in this environment")
     (tmp_path / "PLAY.exe").write_bytes(pe_bytes)
@@ -209,14 +316,18 @@ def test_precedence_autorun_over_jar(tmp_path: Path, kb: IntakeReport) -> None:
 
 def test_web_fronted_flash_defers_to_html_index(tmp_path: Path, kb: IntakeReport) -> None:
     """A web-fronted work (index.html + frameset) with bundled .swf ASSETS resolves to the HTML index,
-    NOT a .swf. Regression for eden.garden: auriea.swf (one of 16 Flash AUDIO files) wrongly won over
+    NOT a .swf. Regression for a Flash net-art work: a bundled .swf audio asset (one of several) wrongly won over
     index.html, rooting reachability at an asset that references nothing → the whole frameset→JS→plugin
     graph was orphaned. The movie is an embedded asset; the HTML page is the entry."""
-    (tmp_path / "index.html").write_text("<html><body><a href='eat_me.html'>Begin</a></body></html>")
-    (tmp_path / "eat_me.html").write_text("<frameset rows='60,*'><frame src='parser.html'></frameset>")
+    (tmp_path / "index.html").write_text(
+        "<html><body><a href='eat_me.html'>Begin</a></body></html>"
+    )
+    (tmp_path / "eat_me.html").write_text(
+        "<frameset rows='60,*'><frame src='parser.html'></frameset>"
+    )
     (tmp_path / "parser.html").write_text("<html><script src='parser.js'></script></html>")
-    (tmp_path / "auriea.swf").write_bytes(b"CWS\x06 flash audio asset")
-    (tmp_path / "michael.swf").write_bytes(b"FWS\x06 flash audio asset")
+    (tmp_path / "audio1.swf").write_bytes(b"CWS\x06 flash audio asset")
+    (tmp_path / "audio2.swf").write_bytes(b"FWS\x06 flash audio asset")
     ep = _only(entry_point(str(tmp_path), kb), kb)
     assert ep["path"] == "index.html"
     assert ep["kind"] in ("web-page", "web-applet-host")
@@ -335,7 +446,9 @@ def test_from_browser_extension_manifest(kb: IntakeReport, tmp_path: Path) -> No
 def test_from_web_index_applet_host(kb: IntakeReport, tmp_path: Path) -> None:
     unpacked = tmp_path / "art.zip.unpacked"
     unpacked.mkdir()
-    (unpacked / "index.html").write_text('<html><body><applet code="Art" archive="a.jar"></applet></body></html>')
+    (unpacked / "index.html").write_text(
+        '<html><body><applet code="Art" archive="a.jar"></applet></body></html>'
+    )
     (unpacked / "readme.htm").write_text("<html>notes</html>")
     ep = entry_point(str(tmp_path / "art.zip"), kb)[0].detail["entry_point"]
     assert ep["path"] == "index.html" and ep["kind"] == "web-applet-host"
@@ -367,10 +480,29 @@ def test_entry_skips_candidate_inside_bundled_runtime(tmp_path: Path, kb: Intake
     root = tmp_path / "art.zip.unpacked"
     mrj = root / "_w_" / "MRJ Install" / "Parts" / "Mac OS Runtime For Java" / "Applets" / "Sun"
     mrj.mkdir(parents=True)
-    with zipfile.ZipFile(mrj / "SunSphereMRJ.jar", "w") as z:  # a runnable applet INSIDE the runtime
+    with zipfile.ZipFile(
+        mrj / "SunSphereMRJ.jar", "w"
+    ) as z:  # a runnable applet INSIDE the runtime
         z.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nMain-Class: SunSphere\n")
     (root / "_w_" / "readme.txt").write_text("about the work")
     findings = entry_point(str(tmp_path / "art.zip"), kb)
     eps = [f for f in findings if f.kind == "entry-point"]
     # the demo applet in the runtime is excluded → no deterministic entry (honest), never the demo
     assert not eps or "SunSphereMRJ" not in eps[0].detail["entry_point"]["path"]
+
+
+def test_interpreted_script_is_entry(tmp_path: Path, kb: IntakeReport) -> None:
+    """A bare Perl/shell/etc. script IS the work (runme.org net.art) — resolved as the entry."""
+    (tmp_path / "forkbomb.pl").write_text("#!/usr/bin/perl\nfork while fork;\n")
+    ep = _only(entry_point(str(tmp_path), kb), kb)
+    assert ep["path"] == "forkbomb.pl"
+    assert ep["kind"] == "interpreted-script"
+
+
+def test_web_host_beats_backend_script(tmp_path: Path, kb: IntakeReport) -> None:
+    """A .php/.cgi backend beside an index.html is NOT the entry — the HTML page is."""
+    (tmp_path / "index.html").write_text("<html><body>hi</body></html>")
+    (tmp_path / "submit.php").write_text("<?php shell_exec('x'); ?>")
+    ep = _only(entry_point(str(tmp_path), kb), kb)
+    assert ep["path"] == "index.html"
+    assert ep["kind"] != "interpreted-script"

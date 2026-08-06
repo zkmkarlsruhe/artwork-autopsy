@@ -27,10 +27,11 @@ from pathlib import Path
 
 import pytest
 
+from autopsy.ai.pydanticai import StubReasoner
 from autopsy.domain.model import Finding, IntakeReport, Job, JobContext, SourceInfo
 from autopsy.domain.pipeline import run_pipeline
+from autopsy.domain.ports import Limits
 from autopsy.domain.runbook import build_suggestions
-from autopsy.reason.pydanticai import StubReasoner
 from autopsy.runtime.dispatch import dispatch as _catalog_dispatch
 from autopsy.storage.local import LocalStorage
 
@@ -101,7 +102,7 @@ async def _run(archive: Path, storage_root: Path) -> IntakeReport:
         storage=storage,
         deep_reader=None,  # no side-car; the deterministic path must still land base_vm
         dispatcher=_dispatch_runtimes,  # the REAL catalog dispatcher
-        member_cap=2000,
+        limits=Limits(member_cap=2000),
     )
 
 
@@ -160,3 +161,28 @@ async def test_mrj_shape_base_vm_windows_xp(tmp_path: Path) -> None:
     rt = [f for f in kb.findings if f.kind == "runtime" and f.detail.get("module_id") == "java"]
     assert rt, "the java runtime module must have fired end-to-end"
     assert any(f.detail.get("base_vm") == "any" for f in rt)
+
+
+@pytest.mark.asyncio
+async def test_macosx_cruft_does_not_force_mac_os_9(tmp_path: Path) -> None:
+    """A modern-macOS ``__MACOSX/._`` sidecar must NOT force a mac-os-9 base VM (finding 3).
+
+    A web work zipped on a Mac carries ``__MACOSX/`` AppleDouble cruft regardless of platform; the
+    classic-Mac heuristic used to read that as resource-fork evidence and override the correct
+    detection with mac-os-9 (the runme.org 'universe party' Dashboard-widget case).
+    """
+    archive = _make_zip(
+        tmp_path,
+        "widget-work.zip",
+        {
+            "widget/index.html": b"<!DOCTYPE html><html><body><script>1</script></body></html>",
+            "__MACOSX/widget/._index.html": b"\x00\x05\x16\x07"
+            + b"\x00" * 32,  # empty-rsrc sidecar
+        },
+    )
+    kb = await _run(archive, tmp_path / "state")
+    assert kb.layers.host.base_os != "mac-os-9"
+    assert build_suggestions(kb).suggested_base_vm.pick != "mac-os-9"
+    # the cruft is still RECORDED (never silently flattened), just flagged non-evidence
+    cruft = [f for f in kb.findings if f.kind == "fork-carrier" and f.detail.get("macosx_cruft")]
+    assert cruft, "the __MACOSX/ sidecar must still be recorded as a flagged fork-carrier"

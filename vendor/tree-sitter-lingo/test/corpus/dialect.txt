@@ -1,0 +1,46 @@
+================================================================================
+spaced call, end-name-me, bare otherwise
+================================================================================
+
+on display me
+  openFile (gFileIO, bookPath, 1)
+  case (the rollover) of
+    119: cursor [17, 18]
+    otherwise
+      updateStage
+  end case
+end display me
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (handler
+    name: (identifier)
+    parameters: (parameters
+      (identifier))
+    body: (call_statement
+      (call
+        function: (identifier)
+        arguments: (argument_list
+          (identifier)
+          (identifier)
+          (integer))))
+    body: (case_statement
+      value: (parenthesized_expression
+        (the_expression
+          property: (the_property
+            (identifier))))
+      (case_label
+        label: (case_label_list
+          (integer))
+        body: (command
+          name: (identifier)
+          arguments: (command_arguments
+            (list
+              (integer)
+              (integer)))))
+      (otherwise_label)
+      (command
+        name: (identifier)))
+    end_name: (identifier)
+    end_name: (identifier)))

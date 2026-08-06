@@ -485,3 +485,76 @@ def test_chat_answer_is_question_scoped(store: JobStore) -> None:
     store.post_message(jid, "researcher", "answer", "answer-to-2", ref_id=q2)
     assert store.answer_for(jid, q1) is None  # q1 still open
     assert store.answer_for(jid, q2) == "answer-to-2"
+
+
+def test_child_transition_gated_on_claim_identity(store: JobStore) -> None:
+    """Double-execution guard (child side): an ORPHANED child whose job was requeued and re-claimed
+    by another worker must not overwrite the live claim's row. ``mark_running``/``finish`` gate on
+    the caller's claim identity (``claimed_by`` + ``attempt``), so the stale owner's writes no-op."""
+    job = _job()
+    store.submit(job, timeout_s=60)
+
+    # owner-A takes the queued job (attempt 1), then goes silent → its heartbeat goes stale.
+    assert store.claim_specific(job.job_id, "owner-A", stale_after_s=90) is True
+    row = store.get_job(job.job_id)
+    assert row["claimed_by"] == "owner-A" and row["attempt"] == 1
+    with store._pool.connection() as conn:
+        conn.execute(
+            "UPDATE jobs SET heartbeat_at = now() - interval '1 hour' WHERE job_id = %s",
+            (job.job_id,),
+        )
+    # owner-B reclaims the orphan (attempt 2) — it now owns the row.
+    assert store.claim_specific(job.job_id, "owner-B", stale_after_s=90) is True
+    assert store.get_job(job.job_id)["attempt"] == 2
+
+    # The orphaned owner-A (attempt 1) tries to drive the row: every write must no-op.
+    store.mark_running(job.job_id, owner="owner-A", attempt=1)
+    row = store.get_job(job.job_id)
+    assert row["status"] == "claimed" and row["claimed_by"] == "owner-B", (
+        "stale owner resurrected a row a live worker owns"
+    )
+    store.finish(job.job_id, "done", result={"who": "A"}, owner="owner-A", attempt=1)
+    row = store.get_job(job.job_id)
+    assert row["status"] == "claimed" and row["result"] is None, (
+        "stale owner overwrote the live claim's terminal verdict"
+    )
+    store.mark_awaiting(job.job_id, result={"who": "A"}, owner="owner-A", attempt=1)
+    assert store.get_job(job.job_id)["status"] == "claimed"
+
+    # The rightful owner-B (attempt 2) drives the row normally.
+    store.mark_running(job.job_id, owner="owner-B", attempt=2)
+    assert store.get_job(job.job_id)["status"] == "running"
+    store.finish(job.job_id, "done", result={"who": "B"}, owner="owner-B", attempt=2)
+    row = store.get_job(job.job_id)
+    assert row["status"] == "done" and row["result"] == {"who": "B"}
+
+
+def test_resubmit_and_resume_clear_cancel_flag(store: JobStore) -> None:
+    """A canceled job must not self-cancel on rerun: ``submit`` (terminal reset) and ``resume``
+    (confirm) both clear the sticky ``cancel_requested`` flag."""
+    job = _job()
+    store.submit(job, timeout_s=60)
+    assert store.request_cancel(job.job_id) is True
+    assert store.is_cancel_requested(job.job_id) is True
+
+    # Walk the (canceled) job to terminal, then resubmit — the flag must be cleared.
+    while (c := store.claim("cancel-runner")) is not None:
+        store.finish(c["job_id"], "failed", error="drained by test")
+    assert store.get_job(job.job_id)["status"] == "failed"
+    store.submit(job, timeout_s=60)
+    assert store.is_cancel_requested(job.job_id) is False, "resubmit must clear the stale cancel flag"
+
+    # resume (confirm after a preflight pause) also clears a cancel set while paused.
+    claimed = store.claim("cancel-runner")
+    while claimed is not None and claimed["job_id"] != job.job_id:
+        store.finish(claimed["job_id"], "failed", error="drained by test")
+        claimed = store.claim("cancel-runner")
+    assert claimed is not None and claimed["job_id"] == job.job_id
+    store.mark_running(job.job_id)
+    store.mark_awaiting(job.job_id)
+    assert store.request_cancel(job.job_id) is True
+    assert store.resume(job.job_id) is True
+    assert store.is_cancel_requested(job.job_id) is False, "resume must clear the cancel flag"
+
+    while (c := store.claim("cancel-runner")) is not None:
+        store.finish(c["job_id"], "failed", error="drained by test")

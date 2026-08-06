@@ -3,8 +3,8 @@ risk text (``property``/``note`` frequently carry the same or nested string)."""
 
 from __future__ import annotations
 
+from autopsy.ai.understand import template_understand_doc
 from autopsy.domain.model import FidelityRisk, IntakeReport, Layer, SourceInfo
-from autopsy.reason.understand import template_understand_doc
 
 
 def _kb() -> IntakeReport:

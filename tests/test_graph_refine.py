@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from autopsy.ai.graph_refine import run_graph_refinement
 from autopsy.config import Settings
 from autopsy.domain.model import (
     Authority,
@@ -18,7 +19,6 @@ from autopsy.domain.model import (
     WorkspaceRoot,
 )
 from autopsy.domain.runtime_graph import EdgeRelation, NodeRole, RunGraph
-from autopsy.reason.graph_refine import run_graph_refinement
 
 pytest.importorskip("pydantic_ai")
 
@@ -48,8 +48,11 @@ def ws(tmp_path: Path) -> Workspace:
 def _kb() -> IntakeReport:
     kb = IntakeReport(job_id="j", source=SourceInfo(key="local", filename="work.sit"))
     kb.entry_point = EntryPoint(
-        path="PLAY.exe", kind="director-projector", authority=Authority.DETERMINISTIC,
-        evidence="PE", confidence=Confidence.HIGH,
+        path="PLAY.exe",
+        kind="director-projector",
+        authority=Authority.DETERMINISTIC,
+        evidence="PE",
+        confidence=Confidence.HIGH,
     )
     # a deterministic skeleton with the synthetic __work__ node + containment-only edges
     g = RunGraph()
@@ -72,18 +75,37 @@ async def test_cartographer_grounds_flow_and_drops_work_and_invented(ws: Workspa
             # map a real component (grounded)
             ToolCallPart(tool_name="map_node", args={"id": "unpacked:movie.dcr", "role": "asset"}),
             # map a decompiled-output node (grounded, analysis tree)
-            ToolCallPart(tool_name="map_node", args={"id": "analysis:director/script.ls", "role": "data"}),
+            ToolCallPart(
+                tool_name="map_node", args={"id": "analysis:director/script.ls", "role": "data"}
+            ),
             # an INVENTED node (must be dropped)
             ToolCallPart(tool_name="map_node", args={"id": "unpacked:ghost.xyz", "role": "data"}),
             # the flow: entry loads the cast, cast's script runs
-            ToolCallPart(tool_name="map_flow", args={"src": "unpacked:PLAY.exe", "dst": "unpacked:movie.dcr", "relation": "reads"}),
-            ToolCallPart(tool_name="map_flow", args={"src": "unpacked:movie.dcr", "dst": "analysis:director/script.ls", "relation": "reads"}),
+            ToolCallPart(
+                tool_name="map_flow",
+                args={"src": "unpacked:PLAY.exe", "dst": "unpacked:movie.dcr", "relation": "reads"},
+            ),
+            ToolCallPart(
+                tool_name="map_flow",
+                args={
+                    "src": "unpacked:movie.dcr",
+                    "dst": "analysis:director/script.ls",
+                    "relation": "reads",
+                },
+            ),
             # the endpoint the script fetches, reached from the script
-            ToolCallPart(tool_name="map_endpoint", args={"value": "http://art.example/api", "reached_from": "analysis:director/script.ls"}),
+            ToolCallPart(
+                tool_name="map_endpoint",
+                args={
+                    "value": "http://art.example/api",
+                    "reached_from": "analysis:director/script.ls",
+                },
+            ),
         ]
         if step[0] <= len(seq):
             return ModelResponse(parts=[seq[step[0] - 1]])
         from pydantic_ai.messages import TextPart
+
         return ModelResponse(parts=[TextPart(content="mapped the flow")])
 
     graph = await run_graph_refinement(kb, ws, Settings(), model=FunctionModel(script))
@@ -126,6 +148,7 @@ async def test_map_endpoint_drops_junk(ws: Workspace) -> None:
         if step[0] <= len(seq):
             return ModelResponse(parts=[seq[step[0] - 1]])
         from pydantic_ai.messages import TextPart
+
         return ModelResponse(parts=[TextPart(content="done")])
 
     graph = await run_graph_refinement(kb, ws, Settings(), model=FunctionModel(script))
@@ -140,9 +163,100 @@ async def test_cartographer_keeps_skeleton_on_empty_run(ws: Workspace) -> None:
 
     def script(messages, info):
         from pydantic_ai.messages import TextPart
+
         return ModelResponse(parts=[TextPart(content="nothing to add")])
 
     graph = await run_graph_refinement(kb, ws, Settings(), model=FunctionModel(script))
     ids = {n.id for n in graph.nodes}
     assert "PLAY.exe" in ids and "movie.dcr" in ids  # skeleton preserved
     assert "__work__" not in ids  # synthetic node still dropped
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_convergent_divergent_absent(tmp_path: Path) -> None:
+    """A2 reflexion diff: the analyst re-maps one deterministic edge (convergent), adds one the
+    skeleton never had (divergent), and leaves one deterministic edge unexplained (absent)."""
+    unpacked = tmp_path / "unpacked"
+    unpacked.mkdir(parents=True)
+    (unpacked / "PLAY.exe").write_bytes(b"MZ projector")
+    (unpacked / "movie.dcr").write_bytes(b"\x00afterburned cast")
+    (unpacked / "config.txt").write_text("res=1024x768\n")
+    analysis = tmp_path / "analysis"
+    (analysis / "director").mkdir(parents=True)
+    (analysis / "director" / "script.ls").write_text('getNetText("http://art.example/api")\n')
+    ws = Workspace(
+        roots=[
+            WorkspaceRoot(label="unpacked", path=str(unpacked)),
+            WorkspaceRoot(label="analysis", path=str(analysis)),
+        ]
+    )
+
+    kb = IntakeReport(job_id="j", source=SourceInfo(key="local", filename="work.sit"))
+    g = RunGraph()
+    g.upsert("PLAY.exe", NodeRole.ENTRY, label="PLAY.exe")
+    g.upsert("movie.dcr", NodeRole.ASSET, label="movie.dcr")
+    g.upsert("config.txt", NodeRole.DATA, label="config.txt")
+    g.link("PLAY.exe", "movie.dcr", EdgeRelation.READS)  # analyst WILL re-map → convergent
+    g.link("PLAY.exe", "config.txt", EdgeRelation.CONTAINS)  # analyst leaves alone → absent
+    kb.run_graph = g
+
+    step = [0]
+
+    def script(messages, info):
+        step[0] += 1
+        seq = [
+            # re-trace the deterministic read (convergent)
+            ToolCallPart(
+                tool_name="map_flow",
+                args={"src": "unpacked:PLAY.exe", "dst": "unpacked:movie.dcr", "relation": "reads"},
+            ),
+            # a flow the skeleton never had (divergent — deep inference to audit)
+            ToolCallPart(
+                tool_name="map_flow",
+                args={
+                    "src": "unpacked:movie.dcr",
+                    "dst": "analysis:director/script.ls",
+                    "relation": "reads",
+                },
+            ),
+        ]
+        if step[0] <= len(seq):
+            return ModelResponse(parts=[seq[step[0] - 1]])
+        from pydantic_ai.messages import TextPart
+
+        return ModelResponse(parts=[TextPart(content="mapped")])
+
+    graph = await run_graph_refinement(kb, ws, Settings(), model=FunctionModel(script))
+
+    rec = graph.reconciliation
+    assert rec is not None
+    assert rec.convergent == ["PLAY.exe -reads-> movie.dcr"]
+    assert rec.divergent == ["movie.dcr -reads-> analysis:director/script.ls"]
+    assert rec.absent == ["PLAY.exe -contains-> config.txt"]
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_empty_when_analyst_maps_nothing(tmp_path: Path) -> None:
+    """No overlay edges → every deterministic edge is absent, nothing convergent/divergent."""
+    unpacked = tmp_path / "unpacked"
+    unpacked.mkdir(parents=True)
+    (unpacked / "PLAY.exe").write_bytes(b"MZ")
+    (unpacked / "movie.dcr").write_bytes(b"\x00")
+    ws = Workspace(roots=[WorkspaceRoot(label="unpacked", path=str(unpacked))])
+    kb = IntakeReport(job_id="j", source=SourceInfo(key="local", filename="w.sit"))
+    g = RunGraph()
+    g.upsert("PLAY.exe", NodeRole.ENTRY)
+    g.upsert("movie.dcr", NodeRole.ASSET)
+    g.link("PLAY.exe", "movie.dcr", EdgeRelation.READS)
+    kb.run_graph = g
+
+    def script(messages, info):
+        from pydantic_ai.messages import TextPart
+
+        return ModelResponse(parts=[TextPart(content="nothing")])
+
+    graph = await run_graph_refinement(kb, ws, Settings(), model=FunctionModel(script))
+    rec = graph.reconciliation
+    assert rec is not None
+    assert rec.convergent == [] and rec.divergent == []
+    assert rec.absent == ["PLAY.exe -reads-> movie.dcr"]

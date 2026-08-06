@@ -10,7 +10,31 @@ import pytest
 
 from autopsy.domain.model import IntakeReport, Layer
 from autopsy.static.registry import REGISTRY
-from autopsy.static.tools.unpack import unpack
+from autopsy.static.tools.unpack import _is_macosx_cruft, unpack
+
+
+def _appledouble(rsrc_len: int) -> bytes:
+    """A minimal AppleDouble header declaring a resource-fork entry of ``rsrc_len`` bytes."""
+    import struct
+
+    hdr = b"\x00\x05\x16\x07" + b"\x00\x05\x00\x00" + b"\x00" * 16 + struct.pack(">H", 1)
+    entry = struct.pack(">III", 2, 62, rsrc_len)  # entry id 2 = resource fork
+    return hdr + entry + b"\x00" * rsrc_len
+
+
+def test_is_macosx_cruft(tmp_path: Path) -> None:
+    """The classic-Mac-evidence discriminator: __MACOSX/ + empty-rsrc ._ = cruft; real rsrc / image = not."""
+    empty = tmp_path / "._empty"
+    empty.write_bytes(_appledouble(0))
+    real = tmp_path / "._real"
+    real.write_bytes(_appledouble(128))
+    img = tmp_path / "disk.dmg"
+    img.write_bytes(b"\x00" * 16)
+
+    assert _is_macosx_cruft(empty, "__MACOSX/widget/._empty") is True  # __MACOSX path → cruft
+    assert _is_macosx_cruft(empty, "._empty") is True  # empty resource fork → cruft
+    assert _is_macosx_cruft(real, "._real") is False  # real resource fork → genuine carrier
+    assert _is_macosx_cruft(img, "disk.dmg") is False  # disk image → never cruft
 
 
 def test_unpack_self_registered() -> None:
@@ -304,6 +328,40 @@ def test_recursively_unpack_reaches_iso_inside_zip(tmp_path: Path, empty_kb: Int
     assert any(m.endswith("install_mrj-work.jar") for m in members), members
 
 
+def test_recursively_unpack_flags_budget_exhaustion(
+    tmp_path: Path, empty_kb: IntakeReport
+) -> None:
+    """REGRESSION (bug 8): when the round budget is hit with real containers still unexpanded,
+    the tree is INCOMPLETE — deeper nesting was never examined. That must be flagged in the phase
+    trace, not returned silently as if the unpack reached fixpoint."""
+    import zipfile as _zip
+
+    from autopsy.domain.model import IntakeReport, SourceInfo
+    from autopsy.domain.pipeline import _recursively_unpack
+
+    ws = tmp_path
+    top = ws / "bundle.zip.unpacked"
+    top.mkdir()
+    deep = ws / "deep.zip"
+    with _zip.ZipFile(deep, "w") as z:
+        z.writestr("buried.txt", "payload beyond the round budget")
+    with _zip.ZipFile(top / "inner.zip", "w") as z:
+        z.write(deep, "deep.zip")
+    deep.unlink()
+
+    # One round only: inner.zip expands and exposes deep.zip, which the budget can no longer reach.
+    n = _recursively_unpack(empty_kb, ws, max_rounds=1)
+    assert n >= 1
+    assert any("EXHAUSTED" in t and "INCOMPLETE" in t for t in empty_kb.phase_trace), (
+        empty_kb.phase_trace
+    )
+
+    # With enough rounds the same tree reaches fixpoint — NO budget flag on a fresh KB.
+    kb2 = IntakeReport(job_id="job-test-2", source=SourceInfo(key="local", filename="artwork.zip"))
+    _recursively_unpack(kb2, ws, max_rounds=4)
+    assert not any("EXHAUSTED" in t for t in kb2.phase_trace), kb2.phase_trace
+
+
 def test_recursively_unpack_reaches_doubly_nested(tmp_path: Path, empty_kb: IntakeReport) -> None:
     """A .zip inside a .zip inside the bundle is expanded to fixpoint, so buried content (a Chrome
     extension manifest, a Director projector) becomes a reachable member (run-graph-spec Stage 1)."""
@@ -325,3 +383,126 @@ def test_recursively_unpack_reaches_doubly_nested(tmp_path: Path, empty_kb: Inta
     members = _unpacked_members(ws)
     assert n >= 2, f"expected inner.zip + deep.zip unpacked, got {n}"
     assert any(m.endswith("manifest.json") for m in members), members
+
+
+# ---------------------------------------------------------------------------
+# Decompression-bomb backstop (bug 2): every extraction path refuses a bomb with
+# a flagged note (never a crash) and leaves NO partial .unpacked tree behind.
+# ---------------------------------------------------------------------------
+
+
+def _bomb_note(out: list) -> object | None:
+    return next((f for f in out if f.detail.get("bomb_guard")), None)
+
+
+def test_zip_total_size_bomb_is_refused(
+    tmp_path: Path, empty_kb: IntakeReport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A zip whose declared uncompressed size blows the total cap is refused BEFORE extractall."""
+    import zipfile as _zip
+
+    import autopsy.static.tools.unpack as U
+
+    monkeypatch.setattr(U, "_MAX_UNPACK_TOTAL_BYTES", 100)
+    z = tmp_path / "big.zip"
+    with _zip.ZipFile(z, "w") as zf:
+        zf.writestr("payload.bin", b"x" * 500)  # declared file_size 500 > 100
+
+    out = unpack(str(z), empty_kb)
+    note = _bomb_note(out)
+    assert note is not None and note.detail["status"] == "flagged"
+    assert not (z.parent / f"{z.name}.unpacked").exists(), "partial tree must be discarded"
+
+
+def test_zip_entry_count_bomb_is_refused(
+    tmp_path: Path, empty_kb: IntakeReport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An inode/entry bomb (too many members) is refused."""
+    import zipfile as _zip
+
+    import autopsy.static.tools.unpack as U
+
+    monkeypatch.setattr(U, "_MAX_UNPACK_ENTRIES", 3)
+    z = tmp_path / "many.zip"
+    with _zip.ZipFile(z, "w") as zf:
+        for i in range(10):
+            zf.writestr(f"f{i}.txt", b"a")
+
+    out = unpack(str(z), empty_kb)
+    assert _bomb_note(out) is not None
+    assert not (z.parent / f"{z.name}.unpacked").exists()
+
+
+def test_zip_ratio_bomb_is_refused(
+    tmp_path: Path, empty_kb: IntakeReport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tiny compressed size expanding to a huge output (extreme ratio) is refused."""
+    import zipfile as _zip
+
+    import autopsy.static.tools.unpack as U
+
+    monkeypatch.setattr(U, "_UNPACK_RATIO_FLOOR_BYTES", 10)
+    monkeypatch.setattr(U, "_MAX_UNPACK_RATIO", 2)
+    z = tmp_path / "ratio.zip"
+    with _zip.ZipFile(z, "w", _zip.ZIP_DEFLATED) as zf:
+        zf.writestr("zeros.bin", b"\x00" * 4096)  # compresses tiny → high ratio
+
+    out = unpack(str(z), empty_kb)
+    assert _bomb_note(out) is not None
+    assert not (z.parent / f"{z.name}.unpacked").exists()
+
+
+def test_single_member_gz_bomb_is_bounded(
+    tmp_path: Path, empty_kb: IntakeReport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A single-member .gz has no trustworthy declared size, so the copy is bounded and aborts."""
+    import gzip as _gz
+
+    import autopsy.static.tools.unpack as U
+
+    monkeypatch.setattr(U, "_MAX_UNPACK_TOTAL_BYTES", 500)
+    monkeypatch.setattr(U, "_UNPACK_RATIO_FLOOR_BYTES", 100)
+    monkeypatch.setattr(U, "_MAX_UNPACK_RATIO", 2)
+    g = tmp_path / "blob.gz"
+    # Non-zero compressible payload (all-zero bytes would look like an empty tar to is_tarfile).
+    g.write_bytes(_gz.compress(b"A" * 8192))  # decompresses well past the bounded ceiling
+
+    out = unpack(str(g), empty_kb)
+    assert _bomb_note(out) is not None
+    assert not (g.parent / f"{g.name}.unpacked").exists()
+
+
+def test_normal_zip_still_extracts_under_caps(tmp_path: Path, empty_kb: IntakeReport) -> None:
+    """A benign archive is unaffected by the guard — it extracts and reports its tree as before."""
+    import zipfile as _zip
+
+    z = tmp_path / "ok.zip"
+    with _zip.ZipFile(z, "w") as zf:
+        zf.writestr("PLAY.exe", b"MZ\x90\x00 fake")
+        zf.writestr("readme.txt", b"hello")
+
+    out = unpack(str(z), empty_kb)
+    assert _bomb_note(out) is None
+    tree = next(f for f in out if f.kind == "tree")
+    assert tree.detail["members"] == 2
+    assert (z.parent / f"{z.name}.unpacked").is_dir()
+
+
+def test_verify_tree_rejects_oversize_extraction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The external-extractor backstop: an already-extracted tree over the caps is refused so a
+    7z/unar bomb's expanded output never reaches the pipeline."""
+    import pytest as _pytest
+
+    import autopsy.static.tools.unpack as U
+
+    root = tmp_path / "staged"
+    root.mkdir()
+    (root / "a.bin").write_bytes(b"x" * 4096)
+    monkeypatch.setattr(U, "_MAX_UNPACK_TOTAL_BYTES", 100)
+    with _pytest.raises(U._DecompressionBomb):
+        U._verify_tree(root)
+    # under the cap it passes
+    monkeypatch.setattr(U, "_MAX_UNPACK_TOTAL_BYTES", 1_000_000)
+    U._verify_tree(root)

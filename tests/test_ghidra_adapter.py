@@ -18,7 +18,7 @@ import pytest
 
 from autopsy.config import Settings
 from autopsy.domain.model import IntakeReport, SourceInfo
-from autopsy.reason.ghidra import GhidraDeepReader, _imports_to_findings, _strings_to_findings
+from autopsy.readers.ghidra import GhidraDeepReader, _imports_to_findings, _strings_to_findings
 
 
 def _kb() -> IntakeReport:
@@ -238,7 +238,7 @@ async def test_analysis_timeout_degrades_to_flagged_note(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When the side-car never reports ``analysis_complete`` in time → a flagged note, no raise."""
-    import autopsy.reason.ghidra as ghidra_mod
+    import autopsy.readers.ghidra as ghidra_mod
 
     # Shrink the poll window so the test doesn't actually wait 300s.
     monkeypatch.setattr(ghidra_mod, "_ANALYSIS_TIMEOUT_S", 0.05, raising=True)
@@ -250,9 +250,7 @@ async def test_analysis_timeout_degrades_to_flagged_note(
         async def initialize(self) -> None:
             pass
 
-        async def call_tool(
-            self, name: str, args: dict[str, Any] | None = None
-        ) -> SimpleNamespace:
+        async def call_tool(self, name: str, args: dict[str, Any] | None = None) -> SimpleNamespace:
             calls.append(name)
             if name == "import_binary":
                 return _result({"queued_count": 1})

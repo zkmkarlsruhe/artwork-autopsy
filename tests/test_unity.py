@@ -15,9 +15,11 @@ from pathlib import Path
 import pytest
 
 from autopsy.domain.model import Finding, IntakeReport, Layer, SourceInfo
-from autopsy.reason.ghidra import NullDeepReader
-from autopsy.reason.routing import build_routing_deep_reader
-from autopsy.reason.unity import (
+from autopsy.readers import unity as unity_mod
+from autopsy.readers._sidecar_client import SidecarResult
+from autopsy.readers.ghidra import NullDeepReader
+from autopsy.readers.routing import build_routing_deep_reader
+from autopsy.readers.unity import (
     UnityDeepReader,
     _era_for_version,
     build_unity_deep_reader,
@@ -28,6 +30,14 @@ from autopsy.reason.unity import (
 
 def _kb() -> IntakeReport:
     return IntakeReport(job_id="j", source=SourceInfo(key="local", filename="game.zip"))
+
+
+def _clear(p) -> None:
+    """Emulate the side-car client's clear-outdir contract in a monkeypatched ``decompile``."""
+    import shutil
+
+    shutil.rmtree(p, ignore_errors=True)
+    Path(p).mkdir(parents=True, exist_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -147,7 +157,7 @@ def test_era_mapping() -> None:
 @pytest.mark.asyncio
 async def test_mono_build_facts_and_dotnet_pointer(tmp_path: Path) -> None:
     exe = _mono_build(tmp_path, "2019.4.1f1")
-    reader = UnityDeepReader(container=None)
+    reader = UnityDeepReader(url=None)
     assert reader.available is False
     out = await reader.deep_read_binary(str(exe), _kb())
 
@@ -176,7 +186,7 @@ async def test_mono_build_facts_and_dotnet_pointer(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_il2cpp_build_backend_detected(tmp_path: Path) -> None:
     exe = _il2cpp_build(tmp_path, "2021.3.4f1")
-    out = await UnityDeepReader(container=None).deep_read_binary(str(exe), _kb())
+    out = await UnityDeepReader(url=None).deep_read_binary(str(exe), _kb())
     rt = next(f for f in out if f.kind == "runtime" and f.detail.get("module_id") == "unity")
     assert rt.detail["scripting_backend"] == "il2cpp"
     assert rt.detail["unity_version"] == "2021.3.4f1"
@@ -191,7 +201,7 @@ async def test_reads_version_when_target_is_data_file(tmp_path: Path) -> None:
     """Routing may hand us globalgamemanagers directly (inside *_Data) — parse it in place."""
     _mono_build(tmp_path, "2018.2.0f2")
     ggm = tmp_path / "game_Data" / "globalgamemanagers"
-    out = await UnityDeepReader(container=None).deep_read_binary(str(ggm), _kb())
+    out = await UnityDeepReader(url=None).deep_read_binary(str(ggm), _kb())
     rt = next(f for f in out if f.kind == "runtime" and f.detail.get("module_id") == "unity")
     assert rt.detail["unity_version"] == "2018.2.0f2"
     assert rt.detail["scripting_backend"] == "mono"
@@ -200,7 +210,7 @@ async def test_reads_version_when_target_is_data_file(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_webgl_platform_detected(tmp_path: Path) -> None:
     wasm = _webgl_build(tmp_path)
-    out = await UnityDeepReader(container=None).deep_read_binary(str(wasm), _kb())
+    out = await UnityDeepReader(url=None).deep_read_binary(str(wasm), _kb())
     rt = next(f for f in out if f.kind == "runtime" and f.detail.get("module_id") == "unity")
     assert rt.detail["platform"] == "webgl"
 
@@ -210,7 +220,7 @@ async def test_bundle_target_parses_version(tmp_path: Path) -> None:
     """A standalone UnityFS asset bundle (no *_Data around it) still yields its engine version."""
     bundle = tmp_path / "scene.unity3d"
     bundle.write_bytes(_unityfs_bundle("2019.x", "2019.4.9f1"))
-    out = await UnityDeepReader(container=None).deep_read_binary(str(bundle), _kb())
+    out = await UnityDeepReader(url=None).deep_read_binary(str(bundle), _kb())
     rt = next(f for f in out if f.kind == "runtime" and f.detail.get("module_id") == "unity")
     assert rt.detail["unity_version"] == "2019.4.9f1"
 
@@ -220,7 +230,7 @@ async def test_never_crashes_on_non_unity_target(tmp_path: Path) -> None:
     """A member with no Unity layout anywhere → a flagged note, never a crash."""
     junk = tmp_path / "mystery.bin"
     junk.write_bytes(b"\x00\x01\x02 not unity")
-    out = await UnityDeepReader(container=None).deep_read_binary(str(junk), _kb())
+    out = await UnityDeepReader(url=None).deep_read_binary(str(junk), _kb())
     assert out and all(isinstance(f, Finding) for f in out)
     assert any(f.kind == "re-deep-read" for f in out)
 
@@ -278,7 +288,7 @@ async def test_routing_reroutes_unity_launcher_exe_from_native(tmp_path: Path) -
 # Side-car flow — the persisted AssetRipper export (analysis/unity/<artifact>/export/)
 # ---------------------------------------------------------------------------
 
-from autopsy.reason._analysis_root import analysis_root  # noqa: E402
+from autopsy.readers._analysis_root import analysis_root  # noqa: E402
 
 
 @pytest.mark.asyncio
@@ -290,38 +300,33 @@ async def test_sidecar_export_persists_tree(
     emits a decompile finding with the HOST outdir, and scans the persisted export."""
     target = _mono_build(tmp_path)
     outdir = analysis_root(str(target), "unity") / "export"
-    seen_argv: list[list[str]] = []
+    seen: dict = {}
 
-    async def fake_exec(self, argv, *, check=True):
-        seen_argv.append(list(argv))
-        if argv[0] == "mkdir":
-            Path(argv[-1]).mkdir(parents=True, exist_ok=True)
-            return ""
-        if argv[0] == "AssetRipper":
-            out = Path(argv[argv.index("-o") + 1])
-            (out / "Scripts").mkdir(parents=True, exist_ok=True)
-            (out / "Scripts" / "Game.cs").write_text(
-                'string url = "http://scores.example.net/api";\n'
-            )
-            return ""
-        raise AssertionError(f"unexpected argv: {argv}")
+    async def fake_decompile(url, target, runtime, *, outdir, timeout, options=None):
+        seen["runtime"] = runtime
+        seen["target_is_dir"] = Path(target).is_dir()
+        _clear(outdir)
+        (Path(outdir) / "Scripts").mkdir(parents=True, exist_ok=True)
+        (Path(outdir) / "Scripts" / "Game.cs").write_text(
+            'string url = "http://scores.example.net/api";\n'
+        )
+        return SidecarResult(outdir=Path(outdir), status="ok")
 
-    monkeypatch.setattr(UnityDeepReader, "_exec", fake_exec)
+    monkeypatch.setattr(unity_mod, "decompile", fake_decompile)
     monkeypatch.setattr(UnityDeepReader, "available", property(lambda self: True))
-    reader = UnityDeepReader(container="sidecar")
+    reader = UnityDeepReader(url="http://sidecar:8000")
     out = await reader.deep_read_binary(str(target), _kb())
 
+    # the bundle ROOT (a directory) is what gets sent to the side-car (tarred client-side)
+    assert seen["runtime"] == "unity" and seen["target_is_dir"] is True
     dec = next(f for f in out if f.kind == "decompile")
     assert dec.detail["outdir"] == str(outdir)  # HOST path on the drive
-    assert "assetripper-" not in dec.detail["outdir"]  # the old container-/tmp naming is gone
     assert dec.detail["status"] == "ok" and dec.detail["exported_files"] == 1
     assert (outdir / "Scripts" / "Game.cs").is_file()  # SURVIVES for the analyst
     assert any(
         f.kind == "dead-link" and f.detail.get("url") == "http://scores.example.net/api"
         for f in out
     )
-    # export ran as ARGV over the bundle root, into the persisted outdir (never sh -c)
-    assert ["AssetRipper", str(tmp_path), "-o", str(outdir)] in seen_argv
 
 
 @pytest.mark.asyncio
@@ -334,32 +339,14 @@ async def test_sidecar_rerun_clears_stale_export(
     outdir.mkdir(parents=True)
     (outdir / "Stale.cs").write_text('string u = "http://stale.example/x";\n')
 
-    async def fake_exec(self, argv, *, check=True):
-        if argv[0] == "mkdir":
-            Path(argv[-1]).mkdir(parents=True, exist_ok=True)
-        return ""  # AssetRipper produces NOTHING this run
+    async def fake_decompile(url, target, runtime, *, outdir, timeout, options=None):
+        _clear(outdir)  # the client clears stale output before writing — a rerun inherits nothing
+        return SidecarResult(outdir=Path(outdir), status="empty")
 
-    monkeypatch.setattr(UnityDeepReader, "_exec", fake_exec)
+    monkeypatch.setattr(unity_mod, "decompile", fake_decompile)
     monkeypatch.setattr(UnityDeepReader, "available", property(lambda self: True))
-    reader = UnityDeepReader(container="sidecar")
+    reader = UnityDeepReader(url="http://sidecar:8000")
     out = await reader.deep_read_binary(str(target), _kb())
     dec = next(f for f in out if f.kind == "decompile")
     assert dec.detail["status"] == "empty" and dec.detail["exported_files"] == 0
     assert not (outdir / "Stale.cs").exists()
-
-
-@pytest.mark.asyncio
-async def test_exec_runs_as_worker_user(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The side-car exec passes the worker's uid:gid so the export tree is worker-owned."""
-    import os
-
-    users: list[str | None] = []
-
-    async def fake_container_exec(container, argv, *, timeout, check=True, user=None):
-        users.append(user)
-        return ""
-
-    monkeypatch.setattr("autopsy.reason.unity.container_exec", fake_container_exec)
-    reader = UnityDeepReader(container="c")
-    await reader._exec(["true"], check=False)
-    assert users == [f"{os.getuid()}:{os.getgid()}"]

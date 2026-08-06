@@ -5,7 +5,7 @@ artwork — the probe is driven by network PRIMITIVES, never by hostnames."""
 
 from __future__ import annotations
 
-from autopsy.reason import net_probe
+from autopsy.readers import net_probe
 
 
 def test_lingo_net_calls_are_found_with_blocks() -> None:
@@ -155,3 +155,52 @@ def test_negative_no_false_fire_on_inert_code() -> None:
     assert not net_probe.has_net_signal("document.getElementById('x').focus();", "javascript")
     assert not net_probe.has_net_signal("var a = 1; trace(a);", "flash")
     assert not net_probe.has_net_signal("print('hello'); x = len(items)", "python")
+
+
+# --- transport classification (raw_socket vs proxy_aware) — RUN-MODE driven, not format -----------
+
+
+def test_projector_getnettext_is_raw_socket() -> None:
+    """A getNetText/INetURL PROJECTOR does its own DNS + raw socket → raw_socket (ignores WinInet)."""
+    src = 'put getNetText("http://host.invalid/feed") into gID  -- via INetURL Xtra'
+    assert net_probe.transport_hint(src, "lingo", run_mode="projector") == "raw_socket"
+    # the block carries the tag when run_mode is threaded through the finder
+    blocks = net_probe.find_net_call_blocks(src, "lingo", run_mode="projector")
+    assert blocks and all(b["transport"] == "raw_socket" for b in blocks)
+
+
+def test_director_urldownloadtofile_is_proxy_aware_not_raw() -> None:
+    """A Director work whose ONLY net call is URLDownloadToFile (WinInet) must classify proxy_aware —
+    even as a projector — because WinInet honours the system proxy. The required anti-set-fitting test."""
+    src = 'URLDownloadToFileW(0, "http://host.invalid/x", "cache.dat", 0, 0)'
+    assert net_probe.transport_hint(src, "lingo", run_mode="projector") == "proxy_aware"
+    assert net_probe.transport_hint(src, "lingo", run_mode="unknown") == "proxy_aware"
+    blocks = net_probe.find_net_call_blocks(src, "native", run_mode="projector")
+    assert blocks and all(b["transport"] == "proxy_aware" for b in blocks)
+
+
+def test_same_engine_flips_by_run_mode_not_format() -> None:
+    """The GENERALIZATION GUARD: the SAME getNetText source is raw in a projector but proxy_aware as a
+    browser plugin — the decision is run mode, never the file format."""
+    src = 'getNetText("http://host.invalid/feed")'
+    assert net_probe.transport_hint(src, "lingo", run_mode="projector") == "raw_socket"
+    assert net_probe.transport_hint(src, "lingo", run_mode="plugin") == "proxy_aware"
+    assert net_probe.transport_hint(src, "lingo", run_mode="browser") == "proxy_aware"
+
+
+def test_run_mode_from_runtime_reuses_detector_labels_not_extension() -> None:
+    assert net_probe.run_mode_from_runtime("Macromedia Director (bundled projector)") == "projector"
+    assert net_probe.run_mode_from_runtime("DirPlayer or Shockwave plugin") == "plugin"
+    assert net_probe.run_mode_from_runtime("Java applet (JVM)") == "applet"
+    assert net_probe.run_mode_from_runtime("Macromedia Director / Shockwave") == "unknown"
+
+
+def test_neterror_codes_are_a_fetch_failure_diagnostic() -> None:
+    """4165/4146 in a netError branch read as fetch-failure, never as a parse/decode bug."""
+    src = 'if netError(pNetID) = "OK" then textcheck else put "Error" && netError(pNetID)'
+    assert net_probe.net_error_hints(src) == []  # no numeric code present
+    coded = "if netError(pNetID) = 4165 then retry\nelse if netError(pNetID)=4146 then abort"
+    hints = net_probe.net_error_hints(coded)
+    codes = {h["code"] for h in hints}
+    assert codes == {"4165", "4146"}
+    assert all("parse" in h["meaning"] for h in hints)  # explicitly framed against a parse bug

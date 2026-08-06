@@ -20,7 +20,7 @@ from pathlib import Path
 
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
 from autopsy.domain.url_hygiene import clean_url
-from autopsy.reason import net_probe
+from autopsy.readers import net_probe
 from autopsy.static.registry import register_tool
 
 _SRC = "web_probe (python)"

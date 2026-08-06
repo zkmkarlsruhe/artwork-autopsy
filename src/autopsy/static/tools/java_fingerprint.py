@@ -1,6 +1,6 @@
 """Static tool: ``java_fingerprint`` — PARSE-ONLY structural fingerprint of a Java artifact (DESIGN §4).
 
-The deterministic, no-JVM half of the Java autopsy (analysis-arsenal §2/§6). Where ``detect_runtime``
+The deterministic, no-JVM half of the Java autopsy (analysis-arsenal §2/§6). Where ``runtime-dispatch``
 answers *"is this the JVM?"* this tool answers *"WHICH Java, launched HOW, needing WHAT"* — from bytes
 alone, in the slim worker (``zipfile`` + ``struct``, parse-never-execute — DESIGN §2.2 / §4). It never
 runs the artwork, never shells out; a corrupt member is skipped, never fatal.
@@ -29,6 +29,7 @@ assembles (frameworks, required-JRE verdict, run-recipe hints).
 
 from __future__ import annotations
 
+import re
 import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -426,13 +427,15 @@ def _fingerprint_zip(target: str) -> list[Finding]:
     with zipfile.ZipFile(target) as zf:
         names = zf.namelist()
 
-        # -- MANIFEST extras + entry hints --
+        # -- MANIFEST extras + Maven coordinate + entry hints --
         attrs: dict[str, str] = {}
         if "META-INF/MANIFEST.MF" in names:
             attrs = _parse_manifest(
                 _read_bounded(zf, "META-INF/MANIFEST.MF", 1 << 20).decode("utf-8", "replace")
             )
-            findings += _manifest_extra_findings(target, name, attrs)
+        # The Maven descriptor is independent of the manifest — emit the metadata finding whenever
+        # EITHER is present (a jar may self-declare a coordinate with a bare/absent manifest).
+        findings += _manifest_extra_findings(target, name, attrs, _maven_coordinate(names))
 
         # -- .class version band + a class-bytes sample for obfuscation --
         class_members = [n for n in names if n.endswith(".class")]
@@ -475,8 +478,50 @@ def _fingerprint_zip(target: str) -> list[Finding]:
     return findings
 
 
-def _manifest_extra_findings(target: str, name: str, attrs: dict[str, str]) -> list[Finding]:
-    """SplashScreen-Image / Sealed / Implementation-* / Web-Start / MIDlet MANIFEST extras."""
+#: A jar's embedded Maven descriptor — ``META-INF/maven/<groupId>/<artifactId>/pom.properties`` (or
+#: ``pom.xml``). A jar that CARRIES its own published Maven descriptor is a third-party library by its
+#: OWN self-declaration — the strongest generic "this is a dependency" content signal (no hardcoded
+#: library names; the coordinate is the jar's own).
+_MAVEN_DESC = re.compile(r"^META-INF/maven/([^/]+)/([^/]+)/pom\.(?:properties|xml)$", re.IGNORECASE)
+
+
+def _maven_coordinate(names: list[str]) -> str | None:
+    """The jar's self-declared Maven coordinate ``groupId/artifactId`` from an embedded
+    ``META-INF/maven/.../pom.properties|pom.xml``, or ``None`` when the jar carries no descriptor."""
+    for n in names:
+        m = _MAVEN_DESC.match(n)
+        if m:
+            return f"{m.group(1)}/{m.group(2)}"
+    return None
+
+
+def jar_self_declared_library(path: str) -> bool:
+    """Whether a jar SELF-DECLARES as a third-party library — a published Maven coordinate OR a vendor
+    manifest — the SAME content signal the commodity classifier consumes. CONTENT-based, so the verdict
+    holds no matter WHERE the jar sits: a dep in ``lib/`` or a loose agent jar (byte-buddy) at the bundle
+    root reads identically. The entry-point picker uses this to strike libraries from candidacy without a
+    filename/position guess. Parse-only; never raises (a corrupt jar is simply "not a known library")."""
+    from autopsy.domain.scoping import is_vendor_manifest
+
+    try:
+        with zipfile.ZipFile(path) as zf:
+            names = zf.namelist()
+            if _maven_coordinate(names):
+                return True
+            if "META-INF/MANIFEST.MF" not in names:
+                return False
+            text = _read_bounded(zf, "META-INF/MANIFEST.MF", 1 << 20).decode("utf-8", "replace")
+    except (zipfile.BadZipFile, OSError, KeyError):
+        return False
+    return is_vendor_manifest(_parse_manifest(text))
+
+
+def _manifest_extra_findings(
+    target: str, name: str, attrs: dict[str, str], maven_coordinate: str | None = None
+) -> list[Finding]:
+    """SplashScreen-Image / Sealed / Implementation-* / Web-Start / MIDlet MANIFEST extras + the jar's
+    self-declared Maven coordinate (the content signal the commodity-scope classifier reads to tell a
+    third-party library from the artist's own jar)."""
     out: list[Finding] = []
     extras: dict[str, object] = {}
     for key in (
@@ -493,17 +538,28 @@ def _manifest_extra_findings(target: str, name: str, attrs: dict[str, str]) -> l
         "Created-By",
         "Build-Jdk",
         "Build-Jdk-Spec",
+        # OSGi / JPMS provenance — a third-party library self-identifies here even without a Maven
+        # descriptor (the commodity classifier's "vendor manifest" content signal).
+        "Bundle-SymbolicName",
+        "Bundle-Vendor",
+        "Automatic-Module-Name",
     ):
         if attrs.get(key):
             extras[key] = attrs[key]
-    if extras:
+    if extras or maven_coordinate:
+        detail: dict[str, object] = {"from": name, "manifest": extras, "via": "manifest"}
+        if maven_coordinate:
+            detail["maven_coordinate"] = maven_coordinate
+        summary_bits = sorted(extras)
+        if maven_coordinate:
+            summary_bits = [f"maven:{maven_coordinate}", *summary_bits]
         out.append(
             Finding(
                 kind="metadata",
                 layer=Layer.GUEST,
-                summary=f"{name}: MANIFEST extras ({', '.join(sorted(extras))})",
-                detail={"from": name, "manifest": extras, "via": "manifest"},
-                evidence="MANIFEST.MF main attributes",
+                summary=f"{name}: MANIFEST extras ({', '.join(summary_bits)})",
+                detail=detail,
+                evidence="MANIFEST.MF main attributes + META-INF/maven descriptor",
                 source_tool=_SRC,
                 confidence=Confidence.HIGH,
                 target_path=target,

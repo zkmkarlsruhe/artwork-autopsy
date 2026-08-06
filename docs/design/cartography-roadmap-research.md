@@ -79,7 +79,7 @@ extension (sub-member node ids); disk images + PDF/EPUB are pure Type-A clones o
 ## Part 3 — The dynamic side: a runtime cartographer for rvmc
 
 The static pass flags orphans; many are not dead — they are loaded **dynamically** (a JS-built
-`frame.src`, a Director `go to the frame of member(...)`, a config-driven asset path). eden.garden's
+`frame.src`, a Director `go to the frame of member(...)`, a config-driven asset path). A Flash net-art work's
 93 orphans are the live proof. A **runtime cartographer** records what the running work actually
 touches during an rvmc period-VM run and merges it back — turning orphans into "referenced-at-runtime".
 

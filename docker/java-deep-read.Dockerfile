@@ -71,5 +71,14 @@ RUN jdeps --version \
     && java -jar /opt/procyon/procyon.jar --help >/dev/null 2>&1 || true \
     && krak2 --help >/dev/null 2>&1 || true
 
-# The container idles; the reader drives it via `docker exec`. Keep it up.
-CMD ["tail", "-f", "/dev/null"]
+# OpenAPI server + deps in a venv (never the system interpreter — PEP 668).
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir "fastapi>=0.110" "uvicorn>=0.29" "python-multipart>=0.0.9"
+WORKDIR /app
+COPY docker/sidecar_server.py /app/sidecar_server.py
+ENV AUTOPSY_SIDECAR_RUNTIME=java
+EXPOSE 8000
+# Serve the OpenAPI decompile API — the whole jdeps + decompiler chain runs per request (upload once).
+CMD ["/opt/venv/bin/uvicorn", "sidecar_server:app", "--host", "0.0.0.0", "--port", "8000"]

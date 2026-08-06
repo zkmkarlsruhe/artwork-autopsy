@@ -11,6 +11,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from autopsy.ai.understand import (
+    StubUnderstander,
+    render_understand_md,
+    template_understand_doc,
+)
 from autopsy.domain.behavior import build_behavior_map
 from autopsy.domain.behavior_map import (
     BehaviorMap,
@@ -27,11 +32,6 @@ from autopsy.domain.model import (
     IntakeReport,
     Layer,
     SourceInfo,
-)
-from autopsy.reason.understand import (
-    StubUnderstander,
-    render_understand_md,
-    template_understand_doc,
 )
 
 
@@ -189,13 +189,13 @@ def _lifted(tmp_path: Path) -> tuple[IntakeReport, BehaviorMap]:
 
 def test_lift_builds_root_component_and_main_behavior(tmp_path: Path) -> None:
     _, bmap = _lifted(tmp_path)
-    root = bmap.get("component:app/play.exe")
+    root = bmap.get("file:app/play.exe")
     assert root is not None and root.kind is BehaviorNodeKind.COMPONENT
     beh = bmap.get("behavior:main")
     assert beh is not None and beh.kind is BehaviorNodeKind.BEHAVIOR
     # the root component invokes the main behaviour
     assert any(
-        e.src == "component:app/play.exe"
+        e.src == "file:app/play.exe"
         and e.dst == "behavior:main"
         and e.relation is BehaviorRelation.INVOKES
         for e in bmap.edges
@@ -216,9 +216,14 @@ def test_lift_runtime_dependency_and_endpoint_and_state(tmp_path: Path) -> None:
     assert any("192.168.122.1" in e.id for e in endpoints), [e.id for e in endpoints]
     assert any(e.relation is BehaviorRelation.TALKS_TO for e in bmap.edges)
 
-    # state-store: the referenced config member + a reads edge from the exe
-    state = bmap.nodes_of_kind(BehaviorNodeKind.STATE_STORE)
-    assert any("params208.txt" in s.id for s in state)
+    # the referenced config member is anchored by ONE unified file-role node (``file:<member>``) and the
+    # exe reads it. The URL it carries promotes it to a COMPONENT (strongest kind wins in the unified
+    # namespace via the network lift); pre-unification this member split into a component+state-store
+    # TWIN — now it is a single node, so no duplicate. The reads-from-exe relation is the invariant.
+    params = bmap.get("file:app/params208.txt")
+    assert params is not None
+    # exactly one node anchors that member (no twin)
+    assert len([n for n in bmap.nodes if n.id == "file:app/params208.txt"]) == 1
     assert any(
         e.relation is BehaviorRelation.READS and "params208.txt" in e.dst for e in bmap.edges
     )
@@ -247,6 +252,53 @@ def test_lift_fidelity_risk_annotates_output(tmp_path: Path) -> None:
     assert out.detail.get("fidelity_risks")
 
 
+def test_commodity_nodes_tagged_authored_exempt() -> None:
+    """Bundled third-party layer is tagged ``commodity`` GENERICALLY so downstream can subtract it,
+    while the authored launcher / the work's own unversioned jar stay untagged.
+
+    A bundled-java-app shape: an authored launcher (the entry) imports its own ``app.jar`` (no version
+    → authored), a version-named library ``byte-buddy-1.15.11.jar`` (→ library-artifact), and a
+    ``node_modules`` member (→ vendored-runtime). Only the commodity ones carry ``detail['commodity']``."""
+    from autopsy.domain.runtime_graph import EdgeRelation, NodeRole, RunGraph
+
+    kb = _kb()
+    kb.entry_point = EntryPoint(
+        path="bundle/bin/Work",
+        kind="executable-guess",
+        authority=Authority.LLM_FALLBACK,
+        evidence="launcher",
+    )
+    g = RunGraph()
+    g.upsert("bundle/bin/Work", NodeRole.ENTRY)
+    for dep in (
+        "bundle/lib/app.jar",  # the work's OWN jar — unversioned → authored
+        "bundle/lib/byte-buddy-1.15.11.jar",  # published third-party artifact → commodity
+        "bundle/node_modules/left-pad/index.js",  # vendored runtime subtree → commodity
+    ):
+        g.upsert(dep, NodeRole.DATA)
+        g.link("bundle/bin/Work", dep, EdgeRelation.IMPORTS, evidence="links")
+    kb.run_graph = g
+
+    bmap = build_behavior_map(kb)
+
+    bb = bmap.get("lib:bundle/lib/byte-buddy-1.15.11.jar")
+    assert bb is not None and bb.detail.get("commodity") is True
+    assert bb.detail.get("commodity_signal") == "library-artifact"
+    # a NON-anchor version-named lib (not the work's name) is CONFIDENT → auto-subtracted, no HITL
+    assert bb.detail.get("commodity_confidence") == "confident"
+
+    nm = bmap.get("lib:bundle/node_modules/left-pad/index.js")
+    assert nm is not None and nm.detail.get("commodity") is True
+    assert nm.detail.get("commodity_signal") == "vendored-runtime"
+    assert nm.detail.get("commodity_confidence") == "confident"  # vendored subtree → auto-subtract
+
+    # the work's own unversioned jar and the authored entry component are NOT tagged.
+    app = bmap.get("lib:bundle/lib/app.jar")
+    assert app is not None and "commodity" not in app.detail
+    root = bmap.get("file:bundle/bin/Work")
+    assert root is not None and "commodity" not in root.detail
+
+
 def test_bundled_asset_without_evidence_gets_no_renders_edge(tmp_path: Path) -> None:
     """A bundled ASSET with no reads/render evidence is SEEDED but gets NO ``root --RENDERS--> asset``.
 
@@ -268,12 +320,57 @@ def test_bundled_asset_without_evidence_gets_no_renders_edge(tmp_path: Path) -> 
 
     bmap = build_behavior_map(kb)
     # BOTH assets are seeded as nodes ...
-    assert bmap.get("asset:app/unused.png") is not None
-    assert bmap.get("asset:app/shown.png") is not None
+    assert bmap.get("file:app/unused.png") is not None
+    assert bmap.get("file:app/shown.png") is not None
     # ... but only the evidence-backed one is RENDERED.
     renders = {e.dst for e in bmap.edges if e.relation is BehaviorRelation.RENDERS}
-    assert "asset:app/shown.png" in renders
-    assert "asset:app/unused.png" not in renders
+    assert "file:app/shown.png" in renders
+    assert "file:app/unused.png" not in renders
+
+
+def test_media_track_folds_onto_asset_and_bundled_media_gets_bundles_edge(tmp_path: Path) -> None:
+    """No floating nodes: a descriptive ``media-track`` behaviour FOLDS onto its ``.mov`` asset (not a
+    separate node), and a bundled-but-not-rendered asset attaches via ``bundles`` (containment) — never
+    a false ``renders``. This is the no-orphan guarantee that stays inside the evidence doctrine."""
+    from autopsy.domain.runtime_graph import EdgeRelation, NodeRole, RunGraph
+
+    kb = _kb()
+    kb.entry_point = EntryPoint(
+        path="app/play.exe", kind="windows-gui", authority=Authority.DETERMINISTIC, evidence="PE"
+    )
+    g = RunGraph()
+    g.upsert("app/play.exe", NodeRole.ENTRY)
+    g.upsert("noize/blend.mov", NodeRole.ASSET, label="blend.mov")  # bundled media, no reads edge
+    g.link("app/play.exe", "noize/blend.mov", EdgeRelation.CONTAINS, evidence="unpacked")
+    kb.run_graph = g
+    kb.findings.append(
+        Finding(
+            kind="behavior",
+            layer=Layer.GUEST,
+            target_path="noize/blend.mov",
+            summary="QuickTime movie plays 2 track(s): video; sound.",
+            detail={"behavior_kind": "media-track"},
+            evidence="moov atom walk",
+            source_tool="qt_behavior",
+            confidence=Confidence.HIGH,
+        )
+    )
+    bmap = build_behavior_map(kb)
+
+    # the media-track FOLDED onto the asset — no separate floating behaviour node
+    assert bmap.get("behavior:media-track:noize/blend.mov") is None
+    asset = bmap.get("file:noize/blend.mov")
+    assert asset is not None and "track" in asset.summary.lower()
+
+    # bundled asset connected by CONTAINMENT (bundles), NOT a false 'renders' claim
+    bundles = {e.dst for e in bmap.edges if e.relation is BehaviorRelation.BUNDLES}
+    renders = {e.dst for e in bmap.edges if e.relation is BehaviorRelation.RENDERS}
+    assert "file:noize/blend.mov" in bundles
+    assert "file:noize/blend.mov" not in renders
+
+    # the no-orphan guarantee: every node is connected
+    linked = {e.src for e in bmap.edges} | {e.dst for e in bmap.edges}
+    assert [n.id for n in bmap.nodes if n.id not in linked] == []
 
 
 def test_runtime_lift_unifies_node_id_no_bogus_conflict(tmp_path: Path) -> None:
@@ -352,7 +449,7 @@ def test_capability_finding_lifts_to_behavior_and_network_endpoint() -> None:
     # the absolute-path capability must NOT spawn a second component node (the two-top-level-nodes bug)
     comps = [n for n in bmap.nodes if n.kind is BehaviorNodeKind.COMPONENT]
     assert len(comps) == 1, [c.id for c in comps]
-    assert comps[0].id == "component:MAC-WORK"
+    assert comps[0].id == "file:MAC-WORK"
 
 
 def test_prose_runtime_finding_does_not_fabricate_a_node() -> None:
@@ -403,7 +500,10 @@ def test_lift_folds_detail_map_seam(tmp_path: Path) -> None:
                     ],
                     "edges": [
                         {
-                            "src": "component:app/play.exe",
+                            # a module contributing an edge to the entry component MUST cite the
+                            # canonical unified file-role id (``file:<member>``) so it lands on the real
+                            # node instead of spawning a duplicate — see domain.behavior._file_id.
+                            "src": "file:app/play.exe",
                             "dst": "input:webcam",
                             "relation": "reads",
                             "summary": "reads the webcam",
@@ -418,7 +518,7 @@ def test_lift_folds_detail_map_seam(tmp_path: Path) -> None:
     bmap = build_behavior_map(kb)
     webcam = bmap.get("input:webcam")
     assert webcam is not None and webcam.kind is BehaviorNodeKind.INPUT_DEVICE
-    assert any(e.src == "component:app/play.exe" and e.dst == "input:webcam" for e in bmap.edges)
+    assert any(e.src == "file:app/play.exe" and e.dst == "input:webcam" for e in bmap.edges)
     assert any(p.source == "java" for p in webcam.provenance)
 
 
@@ -458,6 +558,72 @@ def test_fold_skips_malformed_kind_and_relation_and_keeps_detail(tmp_path: Path)
     assert not any(e.src == "component:app/play.exe" and e.dst == "state:cfg" for e in bmap.edges)
 
 
+def test_file_role_identity_is_the_member_not_the_kind() -> None:
+    """REGRESSION (duplicate-node bug): a member lifted under two file-role kinds is ONE node with the
+    strongest kind — twins are impossible BY CONSTRUCTION because file-role identity is the MEMBER
+    (``file:<member>``), not ``{kind}:<member>``. Behaviours on the member stay SEPARATE (a work does
+    many things), and no node is orphaned.
+
+    Two shapes, both dominant on the bench: (1) a runnable file ALSO read as data (component +
+    state-store) — a launcher.jar app.bat reads; (2) a decompiled file ALSO treated as media
+    (component + media-asset) — a Flash .swf. Each must collapse to a single COMPONENT node."""
+    from autopsy.domain.runtime_graph import EdgeRelation, NodeRole, RunGraph
+
+    kb = _kb()
+    kb.entry_point = EntryPoint(
+        path="app.bat", kind="script", authority=Authority.DETERMINISTIC, evidence="bat"
+    )
+    g = RunGraph()
+    g.upsert("app.bat", NodeRole.ENTRY, label="app.bat")
+    # (1) launcher.jar: a runnable component (it reads a config → lifted as a component SRC) that the
+    #     bat ALSO reads as data (→ lifted as a state-store DST). Pre-unification = component+state twin.
+    g.upsert("launcher.jar", NodeRole.DATA, label="launcher.jar")
+    g.upsert("config.ini", NodeRole.CONFIG, label="config.ini")
+    g.link("app.bat", "launcher.jar", EdgeRelation.READS, evidence="start launcher.jar")
+    g.link("launcher.jar", "config.ini", EdgeRelation.READS, evidence="launcher reads config.ini")
+    # (2) intro.swf: a media asset (bat renders it) that is ALSO decompiled/run as a component (it reads
+    #     a data file → lifted as a component SRC). Pre-unification = component+media-asset twin.
+    g.upsert("intro.swf", NodeRole.ASSET, label="intro.swf")
+    g.upsert("data.dat", NodeRole.DATA, label="data.dat")
+    g.link("app.bat", "intro.swf", EdgeRelation.READS, evidence="plays intro.swf")
+    g.link("intro.swf", "data.dat", EdgeRelation.READS, evidence="intro.swf reads data.dat")
+    kb.run_graph = g
+    # launcher.jar ALSO carries an authored behaviour (a code-semantics finding) → it is a COMPONENT,
+    # and the behaviour is a SEPARATE node keyed on behavior:<kind>:<member>.
+    kb.findings.append(
+        Finding(
+            kind="behavior",
+            layer=Layer.GUEST,
+            target_path="launcher.jar",
+            summary="launcher.jar opens a socket",
+            detail={"behavior_kind": "network-io"},
+            evidence="bytecode scan",
+            source_tool="java",
+            confidence=Confidence.HIGH,
+        )
+    )
+    bmap = build_behavior_map(kb)
+
+    # each member is ONE node in the unified file namespace — no {kind}:{member} twins
+    for member in ("app.bat", "launcher.jar", "intro.swf"):
+        anchored = [
+            n for n in bmap.nodes if member in n.id and n.kind is not BehaviorNodeKind.BEHAVIOR
+        ]
+        assert len(anchored) == 1, (member, [n.id for n in anchored])
+        assert anchored[0].id == f"file:{member}"
+    # the strongest kind wins: the jar imported by the bat is a COMPONENT (not a state-store);
+    # the decompiled swf is a COMPONENT (not a media-asset).
+    assert bmap.get("file:launcher.jar").kind is BehaviorNodeKind.COMPONENT
+    assert bmap.get("file:intro.swf").kind is BehaviorNodeKind.COMPONENT
+    # behaviours on a member stay MULTIPLE/separate (keyed on behavior:<kind>:<member>)
+    assert bmap.get("behavior:network-io:launcher.jar") is not None
+    # no legacy split-namespace twins survive
+    assert not any(n.id.startswith(("component:", "asset:", "state:")) for n in bmap.nodes)
+    # no orphans: every node is connected
+    linked = {e.src for e in bmap.edges} | {e.dst for e in bmap.edges}
+    assert [n.id for n in bmap.nodes if n.id not in linked] == []
+
+
 def test_lift_is_idempotent(tmp_path: Path) -> None:
     kb, first = _lifted(tmp_path)
     second = build_behavior_map(kb)
@@ -476,7 +642,7 @@ async def test_stub_understander_fills_sections_and_cites_ids(tmp_path: Path) ->
     assert doc.job_id == kb.job_id
     assert doc.identity and doc.what_it_does and doc.what_it_needs_to_run
     # citations: the identity/needs sections reference behavior-node ids
-    assert "component:app/play.exe" in doc.identity
+    assert "file:app/play.exe" in doc.identity
     assert "`runtime:" in doc.what_it_needs_to_run or "`lib:" in doc.what_it_needs_to_run
     # the likely-dead endpoint becomes an open question
     assert any("192.168.122.1" in q for q in doc.open_questions)
@@ -484,7 +650,7 @@ async def test_stub_understander_fills_sections_and_cites_ids(tmp_path: Path) ->
 
 def test_ground_citations_drops_hallucinated_ids() -> None:
     """LLM-cited node ids absent from the map are dropped (never ship a hallucinated citation)."""
-    from autopsy.reason.understand import _ground_citations, _UnderstandOutput
+    from autopsy.ai.understand import _ground_citations, _UnderstandOutput
 
     bmap = BehaviorMap()
     bmap.upsert("component:app/play.exe", BehaviorNodeKind.COMPONENT)
@@ -505,15 +671,15 @@ def test_ground_citations_drops_hallucinated_ids() -> None:
 
 def test_empty_llm_response_falls_back_to_template(tmp_path: Path) -> None:
     """A schema-valid-but-EMPTY LLM doc merges the deterministic template (never '_none recorded_')."""
+    from autopsy.ai.understand import _merge_with_template
     from autopsy.domain.model import UnderstandDoc
-    from autopsy.reason.understand import _merge_with_template
 
     kb, _ = _lifted(tmp_path)
     empty = UnderstandDoc(job_id=kb.job_id)  # every section blank
     merged = _merge_with_template(empty, kb)
     assert merged.identity and merged.what_it_does and merged.what_it_needs_to_run
     # the template grounds identity in a node id, so the merged doc is useful, not empty
-    assert "component:app/play.exe" in merged.identity
+    assert "file:app/play.exe" in merged.identity
 
 
 def test_template_doc_renders_markdown(tmp_path: Path) -> None:
@@ -527,3 +693,98 @@ def test_template_doc_renders_markdown(tmp_path: Path) -> None:
         "## Open questions",
     ):
         assert heading in md
+
+
+# ---------------------------------------------------------------------------
+# The interaction map: input handler -> effect it drives (INPUT_DEVICE + TRIGGERED_BY)
+# ---------------------------------------------------------------------------
+def _interaction_kb() -> IntakeReport:
+    from autopsy.domain.runtime_graph import NodeRole, RunGraph
+
+    kb = _kb()
+    kb.entry_point = EntryPoint(
+        path="WORK", kind="director", authority=Authority.DETERMINISTIC, evidence="rsrc"
+    )
+    g = RunGraph()
+    g.upsert("WORK", NodeRole.ENTRY)
+    kb.run_graph = g
+    return kb
+
+
+def test_causal_input_trigger_becomes_interaction_edge() -> None:
+    """A causal network effect whose enclosing handler is a human-input event (click -> fetch url)
+    lights up the dead INPUT_DEVICE/TRIGGERED_BY vocab: input:mouse --triggered-by from the effect."""
+    kb = _interaction_kb()
+    kb.findings.append(
+        Finding(
+            kind="fetch-mechanism",
+            layer=Layer.NETWORK,
+            summary="on mouseUp: gotoNetPage(-> http://idd.tamabi.ac.jp/)",
+            detail={
+                "behavior_kind": "network-call",
+                "host": "idd.tamabi.ac.jp",
+                "mechanism": "gotoNetPage",
+                "trigger": "mouseUp",
+                "via": "seam-causal",
+            },
+            evidence="seam-path in WORK",
+            source_tool="code-semantics",
+            target_path="WORK",
+        )
+    )
+    bmap = build_behavior_map(kb)
+    inp = bmap.get("input:mouse")
+    assert inp is not None and inp.kind is BehaviorNodeKind.INPUT_DEVICE
+    assert any(
+        e.relation is BehaviorRelation.TRIGGERED_BY and e.dst == "input:mouse" for e in bmap.edges
+    ), "the fetch effect must be triggered-by the mouse input"
+
+
+def test_interaction_join_finding_wires_effect_and_input() -> None:
+    """A per-lang interactions() join (rollOver -> puppetSound) becomes owner->effect->input."""
+    kb = _interaction_kb()
+    kb.findings.append(
+        Finding(
+            kind="behavior",
+            layer=Layer.GUEST,
+            summary="interaction: on rollOver -> puppetSound(hiss)",
+            detail={
+                "behavior_kind": "interaction",
+                "input_event": "rollOver",
+                "effect_kind": "media",
+                "effect_target": "puppetSound(hiss)",
+                "via": "handler-body",
+            },
+            evidence="effect sits in the rollOver handler",
+            source_tool="code-semantics",
+            target_path="WORK",
+        )
+    )
+    bmap = build_behavior_map(kb)
+    assert bmap.get("input:mouse") is not None  # rollOver is a mouse input
+    eff = next((n for n in bmap.nodes if n.id.startswith("behavior:media:")), None)
+    assert eff is not None, "the media effect node must exist"
+    assert any(
+        e.relation is BehaviorRelation.TRIGGERED_BY and e.src == eff.id and e.dst == "input:mouse"
+        for e in bmap.edges
+    )
+
+
+def test_bare_input_handler_that_does_nothing_is_dropped() -> None:
+    """A handler with no classified effect is NOISE (every interactive work has a mouseUp) — no node."""
+    kb = _interaction_kb()
+    kb.findings.append(
+        Finding(
+            kind="behavior",
+            layer=Layer.GUEST,
+            summary="interaction: on mouseUp handler",
+            detail={"behavior_kind": "interaction", "mechanism": "on mouseUp"},
+            evidence="on mouseUp handler",
+            source_tool="code-semantics",
+            target_path="WORK",
+        )
+    )
+    bmap = build_behavior_map(kb)
+    assert bmap.get("input:mouse") is None
+    assert not any(e.relation is BehaviorRelation.TRIGGERED_BY for e in bmap.edges)
+    assert not any(n.id.startswith("behavior:interaction:") for n in bmap.nodes)

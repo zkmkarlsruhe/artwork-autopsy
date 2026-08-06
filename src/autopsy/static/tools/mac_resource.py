@@ -337,6 +337,8 @@ def mac_resource(target: str, context: IntakeReport) -> list[Finding]:
         return findings
 
     resource_types = result["resource_types"]
+    if not isinstance(resource_types, list):
+        resource_types = []
     confidence = Confidence.HIGH if resource_types or result["type_code"] else Confidence.MEDIUM
     findings.append(
         Finding(

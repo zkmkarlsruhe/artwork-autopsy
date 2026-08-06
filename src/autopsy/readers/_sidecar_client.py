@@ -1,0 +1,130 @@
+"""HTTP transport to the OpenAPI deep-read side-cars — replaces the ``docker exec`` seam.
+
+Every deep-reader used to shell into its side-car with ``docker exec`` over a shared ``/state``
+mount (``_sidecar_exec.container_exec``). That coupling silently failed whenever the job workspace
+wasn't literally at the container's mount point (a bare CLI run) — the decompiler wrote its output
+where the host-side harvest couldn't see it, yielding an empty tree and no error. This module is the
+replacement: POST the artifact BYTES to a stateless HTTP side-car, get its output tree back as a
+tar, and extract it into the SAME ``analysis_root`` path the harvest already reads — so the harvest
+functions are unchanged and the fleet-vs-CLI parity bug is gone.
+
+Inline transport only for now (bytes in the request body, tar in the response). The S3 backend (POST
+an ``s3_key`` the side-car pulls, for large artifacts) lands with the ``build_storage`` s3 wiring.
+
+Imports NO ``pydantic_ai`` (charter rule #1); lives in ``reason/`` (the RE layer).
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import logging
+import os
+import shutil
+import tarfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# This module is the deep-read transport SEAM (async, tar-returning) — the sibling of
+# static.tools._sidecar_http (sync, JSON). It is a sanctioned httpx owner (SEAMS + the ruff ban).
+import httpx  # noqa: TID251
+
+_log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class SidecarResult:
+    """What a side-car returned: the on-disk output tree + the tool's version/log/status.
+
+    ``meta`` is the full ``_meta.json`` the server folded into the tar — version/log/status plus any
+    runtime-specific extras (e.g. java's parsed ``jdeps`` stdout) the client harvest reads directly.
+    """
+
+    outdir: Path
+    version: str = ""
+    log: str = ""
+    status: str = ""  # "ok" | "empty" | "unsupported"
+    meta: dict = field(default_factory=dict)
+
+
+def sidecar_availability(url: str | None) -> tuple[bool, str]:
+    """``(available?, reason)`` for an HTTP side-car — mirrors the old docker-exec availability
+    contract so ``routing.availability`` + the analyst's ``deep_read`` tool surface are unchanged.
+    ``available`` is url-set (a lazy call-time reachability check degrades to a flagged note, exactly
+    like an absent container did) — no eager health probe, matching the ghidra/MCP HTTP readers."""
+    if not url:
+        return False, "url not configured"
+    return True, f"side-car {url}"
+
+
+def _safe_extract(tar: tarfile.TarFile, member: tarfile.TarInfo, outdir: Path) -> None:
+    """Write one tar member under ``outdir``, refusing any path that escapes it (cast names come from
+    the artwork and are untrusted). Skips non-files."""
+    if not member.isfile():
+        return
+    dest = (outdir / member.name).resolve()
+    if os.path.commonpath([str(dest), str(outdir.resolve())]) != str(outdir.resolve()):
+        _log.warning("side-car tar member escapes outdir, skipped: %s", member.name)
+        return
+    src = tar.extractfile(member)
+    if src is None:
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(src.read())
+
+
+async def decompile(
+    url: str,
+    target: str,
+    runtime: str,
+    *,
+    outdir: Path,
+    timeout: float,
+    options: dict | None = None,
+) -> SidecarResult:
+    """POST ``target``'s bytes to the ``runtime`` side-car at ``url``; extract the returned tar tree
+    into ``outdir`` (cleared first, as the docker-exec path did). Returns the version/log/status the
+    server folded into the tar's ``_meta.json``. Raises ``httpx.HTTPError`` on transport failure — the
+    reader's existing degrade-to-flagged-note guard turns that into a note, never a crash."""
+    outdir = Path(outdir)
+    shutil.rmtree(outdir, ignore_errors=True)
+    outdir.mkdir(parents=True, exist_ok=True)
+    tp = Path(target)
+    # A DIRECTORY target (unity's bundle root) is uploaded as a tar the server expands; a single file
+    # is uploaded as-is. Same endpoint — the server knows which runtimes take a directory input.
+    if tp.is_dir():
+        body = io.BytesIO()
+        with tarfile.open(fileobj=body, mode="w") as tar:
+            tar.add(str(tp), arcname=".")
+        upload = body.getvalue()
+    else:
+        upload = tp.read_bytes()
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.post(
+            url.rstrip("/") + "/decompile",
+            files={"file": (tp.name, upload, "application/octet-stream")},
+            data={"filename": tp.name, "options": json.dumps(options or {})},
+        )
+    if resp.status_code == 422:  # the side-car says this artifact isn't its format — not an error
+        return SidecarResult(outdir, status="unsupported")
+    resp.raise_for_status()
+    version = resp.headers.get("X-Sidecar-Version", "")
+    status = resp.headers.get("X-Sidecar-Status", "")
+    log = ""
+    meta: dict = {}
+    with tarfile.open(fileobj=io.BytesIO(resp.content), mode="r") as tar:
+        for member in tar.getmembers():
+            if member.name == "_meta.json" and member.isfile():
+                extracted = tar.extractfile(member)
+                if extracted is not None:
+                    meta = json.loads(extracted.read().decode("utf-8", "replace"))
+                    version = meta.get("version", version)
+                    log = meta.get("log", log)
+                    status = meta.get("status", status)
+                continue
+            _safe_extract(tar, member, outdir)
+    _log.info("side-car %s decompiled %s -> %s (%s)", runtime, tp.name, outdir, status)
+    return SidecarResult(outdir, version=version, log=log, status=status, meta=meta)
+
+
+__all__ = ["SidecarResult", "decompile", "sidecar_availability"]

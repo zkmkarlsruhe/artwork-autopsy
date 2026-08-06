@@ -7,7 +7,7 @@ symbol strings and ``*.invalid`` / no hosts — the probe is driven by network P
 
 from __future__ import annotations
 
-from autopsy.reason.content_scan import _scan
+from autopsy.readers.content_scan import _scan
 
 
 def _net_findings(findings):

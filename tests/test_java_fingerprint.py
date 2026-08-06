@@ -160,6 +160,38 @@ def test_jar_fingerprint_full(tmp_path: Path) -> None:
     assert any("splash.png" in r for r in media.detail["references"])
 
 
+def test_metadata_surfaces_maven_coordinate(tmp_path: Path) -> None:
+    """A jar's embedded META-INF/maven descriptor is surfaced as detail['maven_coordinate'] — the
+    self-declared 'this is a third-party library' content signal the commodity classifier reads."""
+    jar = tmp_path / "guava-33.4.0-jre.jar"
+    with zipfile.ZipFile(jar, "w") as zf:
+        zf.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\n\n")
+        zf.writestr("com/google/common/Foo.class", _class_bytes(52))
+        zf.writestr(
+            "META-INF/maven/com.google.guava/guava/pom.properties",
+            "groupId=com.google.guava\nartifactId=guava\nversion=33.4.0-jre\n",
+        )
+    meta = next(f for f in java_fingerprint(str(jar), _kb()) if f.kind == "metadata")
+    assert meta.detail["maven_coordinate"] == "com.google.guava/guava"
+
+
+def test_metadata_surfaces_vendor_manifest_keys(tmp_path: Path) -> None:
+    """OSGi/JPMS provenance attrs (Bundle-SymbolicName / Automatic-Module-Name) ride the manifest dict
+    even without a Maven descriptor — the 'vendor manifest' content signal for a bare-but-branded lib."""
+    jar = tmp_path / "somelib-1.0.jar"
+    with zipfile.ZipFile(jar, "w") as zf:
+        zf.writestr(
+            "META-INF/MANIFEST.MF",
+            "Manifest-Version: 1.0\nBundle-SymbolicName: org.example.somelib\n"
+            "Automatic-Module-Name: org.example.somelib\n\n",
+        )
+        zf.writestr("org/example/X.class", _class_bytes(52))
+    meta = next(f for f in java_fingerprint(str(jar), _kb()) if f.kind == "metadata")
+    assert meta.detail["manifest"]["Bundle-SymbolicName"] == "org.example.somelib"
+    assert meta.detail["manifest"]["Automatic-Module-Name"] == "org.example.somelib"
+    assert "maven_coordinate" not in meta.detail  # no descriptor → coordinate absent
+
+
 def test_bare_class_fingerprint(tmp_path: Path) -> None:
     cls = tmp_path / "Sketch.class"
     cls.write_bytes(_class_bytes(52))  # Java 8

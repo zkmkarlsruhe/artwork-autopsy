@@ -6,11 +6,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from autopsy.api import create_app
-from autopsy.artifacts import write_artifacts
 from autopsy.config import Settings
 from autopsy.domain.kb import build_kb
 from autopsy.domain.model import IntakeReport, SourceInfo
 from autopsy.domain.runbook import build_runbook, build_suggestions
+from autopsy.report.artifacts import write_artifacts
 from autopsy.storage import build_storage
 
 # DriveStorage needs the optional vmctl-core (the shared artwork-drive schema) — the `drive`
@@ -144,6 +144,13 @@ def test_write_artifacts(tmp_path):
     assert "runbook.json" in written and "runbook.md" in written
     assert "suggestions.json" in written
     assert (tmp_path / "analysis" / "kb" / "00-overview.md").exists()
+    # the autopsy→rvmc transport handoff rides alongside the manifest (schema 1)
+    assert "network-config.json" in written
+    import json as _json
+
+    net_cfg = _json.loads((tmp_path / "analysis" / "network-config.json").read_text())
+    assert net_cfg["schema"] == 1
+    assert set(net_cfg) == {"schema", "transport", "wbc", "dns", "endpoints", "confidence"}
 
 
 # --- typed stage-1 handoff (vmctl_core AnalysisRef) --------------------------------

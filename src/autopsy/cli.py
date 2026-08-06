@@ -16,16 +16,18 @@ import shutil
 import signal
 import sys
 import time
-from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from autopsy.artifacts import write_artifacts
+from autopsy.ai.understand import (
+    LLMUnderstander,
+    StubUnderstander,
+    render_understand_md,
+)
+from autopsy.composition import compose_pipeline, translate_artist_notes_if
 from autopsy.config import get_settings
 from autopsy.domain.kb import build_kb
 from autopsy.domain.model import (
-    Finding,
-    IntakeReport,
     Job,
     JobContext,
     JobStatus,
@@ -33,31 +35,14 @@ from autopsy.domain.model import (
     SourceInfo,
 )
 from autopsy.domain.pipeline import run_pipeline
+from autopsy.domain.ports import NullSessionHost
 from autopsy.domain.preflight import PreflightReport
 from autopsy.domain.runbook import build_runbook, build_suggestions
-from autopsy.reason.pydanticai import PydanticAIReasoner, StubReasoner
-from autopsy.reason.routing import build_routing_deep_reader_from_settings
-from autopsy.reason.understand import (
-    LLMUnderstander,
-    StubUnderstander,
-    render_understand_md,
-)
-from autopsy.runtime.dispatch import dispatch as _catalog_dispatch
+from autopsy.report.artifacts import write_artifacts
 from autopsy.storage import build_storage
 
 if TYPE_CHECKING:  # the concrete store is imported lazily inside _run_job (child-only dependency)
-    from autopsy.jobs.store import JobStore
-
-
-def _dispatch_runtimes(
-    members: list[tuple[str, str]], kb: IntakeReport, *, declared: str | None
-) -> list[Finding]:
-    """Adapter: the yaml-catalog dispatcher as the pipeline's ``RuntimeDispatcher`` callable.
-
-    Keeps the yaml import OUT of ``domain/`` (the loader lives in ``autopsy.runtime``); the pipeline
-    only sees a thin callable returning finished Findings.
-    """
-    return _catalog_dispatch(members, kb, declared=declared).findings
+    pass
 
 
 _HINT_FIELDS = {
@@ -116,6 +101,52 @@ class _StderrProgress:
         print(f"  · {phase}: {message}{tail}", file=sys.stderr, flush=True)
 
 
+class CliSessionHost(NullSessionHost):
+    """The TTY/stdin :class:`~autopsy.domain.ports.SessionHost`: stderr progress, a blocking y/N
+    preflight confirm, and inline answers to the analyst's questions. Unsolicited guidance + durable
+    scope memory have no channel in a blocking CLI (that is the web's job) — those inherit the
+    :class:`NullSessionHost` no-ops."""
+
+    def __init__(self, *, archive_name: str, assume_yes: bool, cancelled: asyncio.Event) -> None:
+        super().__init__(_StderrProgress())
+        self._archive_name = archive_name
+        self._assume_yes = assume_yes
+        self._cancelled = cancelled
+
+    def interactive(self) -> bool:
+        return True  # a TTY researcher can answer inline; a non-TTY simply gets None per ask
+
+    def preflight_mode(self) -> str:
+        return "sync"
+
+    def cancelled(self) -> bool:
+        return self._cancelled.is_set()
+
+    def confirm_installer(self, report: PreflightReport) -> bool:
+        print("\n" + "=" * 72 + f"\nPREFLIGHT — {self._archive_name}\n" + "=" * 72, file=sys.stderr)
+        print(report.message, file=sys.stderr)
+        if self._assume_yes:
+            print("\n[--yes] proceeding.", file=sys.stderr)
+            return True
+        if not sys.stdin.isatty():
+            print(
+                "\nNot a TTY — re-run with --yes to proceed, or upload the artwork's own files.",
+                file=sys.stderr,
+            )
+            return False
+        return input("\nProceed with the analysis anyway? [y/N] ").strip().lower() in ("y", "yes")
+
+    def ask(self, question: str) -> str | None:
+        if not sys.stdin.isatty():
+            return None
+        print("\n" + "-" * 72 + "\nANALYST ASKS:\n" + question + "\n" + "-" * 72, file=sys.stderr)
+        try:
+            answer = input("your answer (blank to skip): ").strip()
+        except EOFError:
+            return None
+        return answer or None
+
+
 async def _analyze(
     archive: Path,
     *,
@@ -140,74 +171,38 @@ async def _analyze(
         status=JobStatus.QUEUED,
         context=_build_context(context, hints),
     )
-    key = settings.llm.api_key
-    use_llm = not no_llm and key and key != "sk-nokey"
-    reasoner = PydanticAIReasoner(settings) if use_llm else StubReasoner()
-    deep_reader = build_routing_deep_reader_from_settings(settings)
+    comp = compose_pipeline(settings, no_llm=no_llm)
+    use_llm = comp.use_llm
     # No caps on the analysis (agentic-investigation-design.md): it runs until coherent or the
     # researcher cancels. Ctrl-C / SIGTERM sets the cooperative cancel → the analyst composes a
     # PARTIAL report from what it found so far (never a lost run). A stderr heartbeat shows churn.
     cancelled = asyncio.Event()
+
+    def _on_signal() -> None:
+        print("\ncancelling — composing partial report…", file=sys.stderr, flush=True)
+        cancelled.set()
+
     loop = asyncio.get_running_loop()
     for _sig in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError):  # add_signal_handler is POSIX-only
-            loop.add_signal_handler(
-                _sig,
-                lambda: (
-                    print("\ncancelling — composing partial report…", file=sys.stderr, flush=True),
-                    cancelled.set(),
-                ),
-            )
+            loop.add_signal_handler(_sig, _on_signal)
 
-    # STEP 1.5 preflight: if the upload looks like it bundles a runtime installer, report + ask.
-    # --yes auto-confirms; a TTY prompts; non-interactive without --yes stops (exit 3) with the note.
-    def _confirm_installer(pf: PreflightReport) -> bool:
-        print("\n" + "=" * 72 + f"\nPREFLIGHT — {archive.name}\n" + "=" * 72, file=sys.stderr)
-        print(pf.message, file=sys.stderr)
-        if assume_yes:
-            print("\n[--yes] proceeding.", file=sys.stderr)
-            return True
-        if not sys.stdin.isatty():
-            print(
-                "\nNot a TTY — re-run with --yes to proceed, or upload the artwork's own files.",
-                file=sys.stderr,
-            )
-            return False
-        return input("\nProceed with the analysis anyway? [y/N] ").strip().lower() in ("y", "yes")
-
-    # Human-in-the-loop chat (interactive CLI): a TTY researcher can answer the analyst's questions
-    # inline. No answer on a non-TTY (piped/CI) → the agent proceeds and flags an unknown. Unsolicited
-    # guidance has no channel in a blocking CLI (that's the web's job) — left off here.
-    def _cli_ask(question: str) -> str | None:
-        if not sys.stdin.isatty():
-            return None
-        print("\n" + "-" * 72 + "\nANALYST ASKS:\n" + question + "\n" + "-" * 72, file=sys.stderr)
-        try:
-            answer = input("your answer (blank to skip): ").strip()
-        except EOFError:
-            return None
-        return answer or None
-
+    # STEP 1.5 preflight + HITL chat ride the ONE SessionHost port (P3): CliSessionHost = stderr
+    # progress, blocking y/N confirm (--yes auto, non-TTY stops with the note), inline TTY answers.
+    host = CliSessionHost(archive_name=archive.name, assume_yes=assume_yes, cancelled=cancelled)
     kb = await run_pipeline(
         job,
-        reasoner=reasoner,
+        reasoner=comp.reasoner,
         storage=storage,
-        deep_reader=deep_reader,
-        dispatcher=_dispatch_runtimes,
-        member_cap=settings.budgets.max_static1_members,
-        node_budget=settings.budgets.max_graph_nodes,
-        max_sessions=settings.investigate.max_sessions,
-        # Circle-check interval (never a cap): the run goes until solved/converged; every interval it
-        # asks via _cli_ask whether to keep going. The researcher can also cancel at any time.
-        ask_interval_s=settings.budgets.ask_interval_s,
-        progress=_StderrProgress(),
-        cancel=cancelled.is_set,
-        ask=_cli_ask,
-        confirm_installer=_confirm_installer,
+        deep_reader=comp.deep_reader,
+        dispatcher=comp.dispatcher,
+        limits=comp.limits,
+        host=host,
     )
     if "preflight: analysis not run" in (kb.verdict or ""):
         print(kb.verdict, file=sys.stderr)
         return 3
+    translate_artist_notes_if(kb, settings, use_llm=use_llm)
     bundle = build_kb(kb)
     runbook = build_runbook(kb)
     suggestions = build_suggestions(kb)
@@ -234,72 +229,6 @@ async def _analyze(
     }
     print(json.dumps(out, indent=2))
     return 0
-
-
-#: Human-in-the-loop chat poll cadence + ceiling on ONE blocking ask. The analyst has no caps, but a
-#: question can't wait forever: the runner enforces a HARD job timeout (wall_clock + side-car
-#: headroom) as wall-clock from job start, and a killed child composes NO partial. So the ceiling is
-#: deliberately SHORT (5 min — ample for a researcher who is watching the live view) and well under
-#: that headroom, so a single slow ask can't tip a nearly-budget-spent run over the timeout; on
-#: fall-through the agent proceeds and flags an unknown. Cancel short-circuits the wait immediately.
-_ASK_POLL_S = 2.0
-_ASK_MAX_WAIT_S = 300
-_ASK_BEAT_S = 20  # stamp the heartbeat while blocked so the wait itself doesn't look stale
-
-
-def _store_chat_callbacks(
-    store: JobStore, job_id: str
-) -> tuple[Callable[[str], str | None], Callable[[], list[str]]]:
-    """Build the store-backed ``ask``/``guidance`` chat callbacks for the child (job/web path).
-
-    ``ask`` posts the analyst's question, then polls the store for the researcher's answer — off the
-    event loop (the tool wraps it in ``to_thread``), honouring cancel and keeping the heartbeat
-    alive so a thinking researcher doesn't trip the stale sweep. ``guidance`` drains the
-    researcher's unsolicited notes (delivered once).
-    """
-
-    def ask(question: str) -> str | None:
-        try:
-            qid = store.post_message(job_id, "analyst", "question", question[:4000])
-        except Exception:  # no channel → let the agent proceed and flag an unknown
-            return None
-        with contextlib.suppress(Exception):
-            store.emit_event(job_id, "investigate", f"awaiting researcher: {question[:120]}")
-        deadline = time.monotonic() + _ASK_MAX_WAIT_S
-        last_beat = time.monotonic()
-        while time.monotonic() < deadline:
-            with contextlib.suppress(Exception):
-                if store.is_cancel_requested(job_id):
-                    return None
-                ans = store.answer_for(job_id, qid)
-                if ans is not None:
-                    store.emit_event(job_id, "investigate", "researcher answered — resuming")
-                    return ans
-                # A free-form thought the researcher injects WHILE the analyst is blocked also
-                # answers the question — the UI sends everything as guidance, so the researcher
-                # never has to distinguish 'answer' from 'steer'; any message unblocks the wait.
-                guided = store.drain_guidance(job_id)
-                if guided:
-                    store.emit_event(job_id, "investigate", "researcher guided — resuming")
-                    return " ".join(guided)
-            now = time.monotonic()
-            if now - last_beat >= _ASK_BEAT_S:
-                with contextlib.suppress(Exception):
-                    store.heartbeat(job_id)
-                last_beat = now
-            time.sleep(_ASK_POLL_S)
-        # No answer within the ceiling — say so on the log; the agent proceeds + flags an unknown.
-        with contextlib.suppress(Exception):
-            store.emit_event(job_id, "investigate", "no researcher answer — proceeding")
-        return None
-
-    def guidance() -> list[str]:
-        try:
-            return store.drain_guidance(job_id)
-        except Exception:
-            return []
-
-    return ask, guidance
 
 
 def _run_job(job_id: str) -> int:
@@ -343,6 +272,16 @@ def _run_job(job_id: str) -> int:
                 file=sys.stderr,
             )
             return 3
+        # The claim IDENTITY (owner + attempt) this child now holds. Every child-side store
+        # transition is gated on it so an orphaned prior attempt (already requeued and re-claimed by
+        # another worker) can never overwrite the live claim's row. The runner-spawned child inherits
+        # its runner's attempt via env; a standalone child reads back the attempt its claim just set.
+        attempt_env = os.environ.get("AUTOPSY_CLAIM_ATTEMPT")
+        if attempt_env is not None:
+            claim_attempt: int | None = int(attempt_env)
+        else:
+            claimed_row = store.get_job(job_id)
+            claim_attempt = int(claimed_row["attempt"]) if claimed_row else None
 
         # A standalone child has no supervising runner to stamp its heartbeat, so it must prove its
         # OWN liveness — otherwise a quiet analyst turn longer than stale_after_s lets the fleet's
@@ -358,47 +297,45 @@ def _run_job(job_id: str) -> int:
             heartbeat_thread = threading.Thread(target=_self_heartbeat, daemon=True)
             heartbeat_thread.start()
 
-        store.mark_running(job_id)
-        progress = PgProgress(store, job_id)
-        # Cooperative cancel: the child polls the store flag (set by POST /jobs/{id}/cancel) between
-        # analyst turns and composes a graceful partial — no signal needed for a UI-driven stop.
-        # Human-in-the-loop chat rides the same store: the analyst asks + the researcher guides.
-        ask, guidance = _store_chat_callbacks(store, job_id)
+        store.mark_running(job_id, owner=owner, attempt=claim_attempt)
+        # ONE store-backed SessionHost (P3): progress, cooperative cancel (POST /jobs/{id}/cancel),
+        # the ask/guidance HITL chat, durable network-scope memory, async preflight persist, and the
+        # early terminal commit (a SIGKILL during the slow narration/artifact-write then keeps the
+        # done-partial) — all behind the one port the pipeline takes.
+        from autopsy.jobs.session_host import StoreSessionHost
 
-        # Early terminal commit: the moment the pipeline reaches a terminal KB (before the slow
-        # understand-narration + artifact write), mark the store so a SIGKILL during those keeps the
-        # done-partial instead of reconciling to failed (fail_if_active won't touch a terminal row).
-        def _commit_early(s: dict[str, object]) -> None:
-            st = str(s.get("status", ""))
-            if st in ("done", "done-partial", "failed"):
-                with contextlib.suppress(Exception):
-                    store.finish(job_id, st, result=s)
+        host = StoreSessionHost(
+            store,
+            job_id,
+            progress=PgProgress(store, job_id),
+            reports_path=build_storage(settings).reports_path(job_id),
+            owner=owner,
+            attempt=claim_attempt,
+        )
 
         try:
-            summary = asyncio.run(
-                execute_job(
-                    job,
-                    settings,
-                    progress=progress,
-                    cancel=lambda: store.is_cancel_requested(job_id),
-                    ask=ask,
-                    guidance=guidance,
-                    on_terminal=_commit_early,
-                )
-            )
+            summary = asyncio.run(execute_job(job, settings, host=host))
         except Exception as exc:
-            store.finish(job_id, "failed", error=f"{exc}\n{traceback.format_exc(limit=8)}")
+            store.finish(
+                job_id,
+                "failed",
+                error=f"{exc}\n{traceback.format_exc(limit=8)}",
+                owner=owner,
+                attempt=claim_attempt,
+            )
             print(f"job {job_id} failed: {exc}", file=sys.stderr)
             return 1
         status = summary.get("status", "done")
         # STEP 1.5 PAUSE is a NON-terminal rest, not a finish — the confirm endpoint requeues it.
         if status == "awaiting-confirmation":
-            store.mark_awaiting(job_id, result=summary)
+            store.mark_awaiting(job_id, result=summary, owner=owner, attempt=claim_attempt)
             return 0
         store.finish(
             job_id,
             status if status in ("done", "done-partial", "failed") else "done",
             result=summary,
+            owner=owner,
+            attempt=claim_attempt,
         )
         return 0
     finally:

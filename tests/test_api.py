@@ -7,6 +7,7 @@ stubbed. We assert the four endpoints' wiring (DESIGN §2 / §6), the web-UI mou
 
 from __future__ import annotations
 
+import importlib.util
 import io
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,15 @@ from autopsy import api as api_module
 from autopsy.api import create_app
 from autopsy.config import Settings, StorageSettings, WebUISettings
 from autopsy.storage import build_storage
+
+# The ``drive`` storage backend needs the optional vmctl-core sibling (the shared artwork-drive
+# schema). The two drive-workspace tests below skip when it is absent — same convention as
+# tests/test_drive_storage.py's module-level importorskip — instead of hard-failing on
+# ModuleNotFoundError in a standalone (no vmctl-core) checkout.
+_needs_drive = pytest.mark.skipif(
+    importlib.util.find_spec("vmctl_core") is None,
+    reason="drive storage backend requires the optional vmctl-core (poetry install --extras drive)",
+)
 
 
 @pytest.fixture
@@ -119,8 +129,15 @@ class FakeJobStore:
     ) -> int:
         mid = len(self.msgs) + 1
         self.msgs.append(
-            {"id": mid, "job_id": job_id, "sender": sender, "kind": kind, "body": body,
-             "ref_id": ref_id, "consumed": False}
+            {
+                "id": mid,
+                "job_id": job_id,
+                "sender": sender,
+                "kind": kind,
+                "body": body,
+                "ref_id": ref_id,
+                "consumed": False,
+            }
         )
         return mid
 
@@ -130,16 +147,25 @@ class FakeJobStore:
     def drain_guidance(self, job_id: str) -> list[str]:
         out = []
         for m in self.msgs:
-            if (m["job_id"] == job_id and m["sender"] == "researcher"
-                    and m["kind"] == "guidance" and not m["consumed"]):
+            if (
+                m["job_id"] == job_id
+                and m["sender"] == "researcher"
+                and m["kind"] == "guidance"
+                and not m["consumed"]
+            ):
                 m["consumed"] = True
                 out.append(m["body"])
         return out
 
     def answer_for(self, job_id: str, question_id: int) -> str | None:
         for m in self.msgs:
-            if (m["job_id"] == job_id and m["sender"] == "researcher" and m["kind"] == "answer"
-                    and m["ref_id"] == question_id and not m["consumed"]):
+            if (
+                m["job_id"] == job_id
+                and m["sender"] == "researcher"
+                and m["kind"] == "answer"
+                and m["ref_id"] == question_id
+                and not m["consumed"]
+            ):
                 m["consumed"] = True
                 return str(m["body"])
         return None
@@ -214,6 +240,29 @@ def test_post_jobs_sanitizes_traversal_filename(
     assert fake_store.submitted[-1].source.filename == "evil.zip"  # basename only
 
 
+def test_post_jobs_rejects_oversize_upload(tmp_path: Any, fake_store: FakeJobStore) -> None:
+    """The upload is STREAMED to disk with a byte ceiling — a body over ``max_upload_bytes`` is
+    aborted with 413 (never read whole into RAM), and no job row is submitted."""
+    settings = Settings(
+        storage=StorageSettings(root=str(tmp_path / "state"), max_upload_bytes=512),
+        web_ui=WebUISettings(enabled=True),
+    )
+    client = TestClient(create_app(settings))
+    before = len(fake_store.submitted)
+    resp = client.post(
+        "/jobs",
+        files={"file": ("big.bin", b"x" * 4096, "application/octet-stream")},
+    )
+    assert resp.status_code == 413
+    assert len(fake_store.submitted) == before  # nothing enqueued
+    # A within-cap upload on the same tight ceiling still succeeds (the cap isn't a hard block).
+    ok = client.post(
+        "/jobs",
+        files={"file": ("small.bin", b"x" * 100, "application/octet-stream")},
+    )
+    assert ok.status_code == 202
+
+
 def test_post_jobs_stages_bundle_into_workspace(
     settings: Settings, fake_store: FakeJobStore
 ) -> None:
@@ -227,6 +276,7 @@ def test_post_jobs_stages_bundle_into_workspace(
     assert (ws / "artwork.zip").is_file()
 
 
+@_needs_drive
 def test_post_jobs_stages_bundle_into_drive_workspace(
     tmp_path: Any, fake_store: FakeJobStore
 ) -> None:
@@ -322,7 +372,9 @@ def test_preflight_pause_confirm_flow(settings: Settings, fake_store: FakeJobSto
         "/jobs", files={"file": ("artwork.zip", _zip_bytes(), "application/zip")}
     ).json()["job_id"]
     _write_preflight(settings, job_id)
-    fake_store.set_status(job_id, "awaiting-confirmation", result={"status": "awaiting-confirmation"})
+    fake_store.set_status(
+        job_id, "awaiting-confirmation", result={"status": "awaiting-confirmation"}
+    )
 
     # Poll surfaces the pause + the report inline.
     poll = client.get(f"/jobs/{job_id}").json()
@@ -389,6 +441,7 @@ def test_get_job_events_incremental(settings: Settings, fake_store: FakeJobStore
     assert [e["message"] for e in delta] == ["three"]
 
 
+@_needs_drive
 def test_resubmit_active_drive_job_409(tmp_path: Any, fake_store: FakeJobStore) -> None:
     """Double-submitting an in-flight artwork must not fork a second run (ActiveJobError -> 409).
 
@@ -454,9 +507,9 @@ def _persistable_report(job_id: str) -> Any:
 
 def _write_report_to_disk(settings: Settings, kb: Any) -> None:
     """Write the deliverables to the durable disk record (what the runner's child does)."""
-    from autopsy.artifacts import write_artifacts
     from autopsy.domain.kb import build_kb
     from autopsy.domain.runbook import build_runbook, build_suggestions
+    from autopsy.report.artifacts import write_artifacts
     from autopsy.storage import build_storage
 
     storage = build_storage(settings)
@@ -528,7 +581,7 @@ def test_enrich_returns_proposal(
 
     We patch ``PydanticAIReasoner`` to the framework-free ``StubReasoner`` so no live LLM is touched.
     """
-    import autopsy.reason.pydanticai as reason_module
+    import autopsy.ai.pydanticai as reason_module
 
     monkeypatch.setattr(
         reason_module, "PydanticAIReasoner", lambda _settings: reason_module.StubReasoner()

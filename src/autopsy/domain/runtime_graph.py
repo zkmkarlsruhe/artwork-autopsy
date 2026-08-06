@@ -21,7 +21,9 @@ from __future__ import annotations
 
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+
+from autopsy.domain.member_id import MemberIndex
 
 # ---------------------------------------------------------------------------
 # Node + edge vocabulary (STRUCTURAL_LOOP.md "RunGraph")
@@ -80,6 +82,11 @@ class GraphNode(BaseModel):
     deep_read: bool = Field(
         default=False, description="A deep tool has read this node's full content (dedup guard)."
     )
+    digest: str = Field(
+        default="",
+        description="sha256 of the member's bytes (file nodes only) — content identity used to fold "
+        "byte-identical copies in the report graph and to tell same-name/different-content apart.",
+    )
     rank: float = Field(
         default=0.0, description="PageRank importance over the reference graph (Aider-style)."
     )
@@ -109,6 +116,31 @@ class GraphEdge(BaseModel):
     )
 
 
+class GraphReconciliation(BaseModel):
+    """The Software-Reflexion diff (Murphy/Notkin/Sullivan, FSE 1995) of the cartographer overlay:
+    the analyst's traced flow edges reconciled against the deterministic skeleton edges, as an
+    AUDITABLE artifact (turns the overlay from unfalsifiable prose into three explicit lists).
+
+    Each entry is a ``"src -relation-> dst"`` descriptor. Reconciliation is on the full
+    (src, dst, relation) triple — an analyst edge that re-characterises a deterministic edge's
+    RELATION shows up as both a divergence (the new relation) and an absence (the unexplained one),
+    which is the honest reading.
+    """
+
+    convergent: list[str] = Field(
+        default_factory=list,
+        description="Analyst-traced edges backed by a real deterministic edge.",
+    )
+    divergent: list[str] = Field(
+        default_factory=list,
+        description="Analyst-traced edges with NO deterministic support — deep-inference to audit.",
+    )
+    absent: list[str] = Field(
+        default_factory=list,
+        description="Deterministic edges the analyst's flow narrative never explains.",
+    )
+
+
 class RunGraph(BaseModel):
     """The directed run graph of the artwork (STRUCTURAL_LOOP.md), carried in the ``IntakeReport``.
 
@@ -119,6 +151,14 @@ class RunGraph(BaseModel):
 
     nodes: list[GraphNode] = Field(default_factory=list)
     edges: list[GraphEdge] = Field(default_factory=list)
+    #: Set by the cartographer pass (``reason.graph_refine``) — the overlay-vs-skeleton reflexion diff.
+    reconciliation: GraphReconciliation | None = None
+
+    #: Lazily-built canonical member-id index over the graph's member-backed nodes (the ONE structural
+    #: resolver — see ``domain.member_id`` / ``behavior._member_index``). PrivateAttr: NOT serialized,
+    #: NOT in the fingerprint; rebuilt on node-count drift so it never goes stale.
+    _member_index_cache: MemberIndex | None = PrivateAttr(default=None)
+    _member_index_len: int = PrivateAttr(default=-1)
 
     # -- node access / mutation (kept dumb; no framework) -------------------
 
@@ -174,7 +214,11 @@ class RunGraph(BaseModel):
                 return
         self.edges.append(
             GraphEdge(
-                src=src, dst=dst, relation=relation, evidence=evidence, confidence_tier=confidence_tier
+                src=src,
+                dst=dst,
+                relation=relation,
+                evidence=evidence,
+                confidence_tier=confidence_tier,
             )
         )
 

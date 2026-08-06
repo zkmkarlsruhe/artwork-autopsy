@@ -9,13 +9,16 @@ captured shape.
 
 from __future__ import annotations
 
+import shutil
 import struct
 from pathlib import Path
 
 import pytest
 
 from autopsy.domain.model import IntakeReport, SourceInfo
-from autopsy.reason.dotnet import (
+from autopsy.readers import dotnet as dotnet_mod
+from autopsy.readers._sidecar_client import SidecarResult
+from autopsy.readers.dotnet import (
     DotNetDeepReader,
     _csharp_to_findings,
     _managed_pe_findings,
@@ -24,6 +27,12 @@ from autopsy.reason.dotnet import (
 
 def _kb() -> IntakeReport:
     return IntakeReport(job_id="j", source=SourceInfo(key="local", filename="a.exe"))
+
+
+def _clear(p: Path) -> None:
+    """Emulate the side-car client's clear-outdir contract in a monkeypatched ``decompile``."""
+    shutil.rmtree(p, ignore_errors=True)
+    Path(p).mkdir(parents=True, exist_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -206,7 +215,7 @@ async def test_degrades_when_no_sidecar(tmp_path: Path) -> None:
     """No side-car → the CLI/metadata facts still run; ilspycmd degrades to a flagged note."""
     f = tmp_path / "work.exe"
     _build_managed_pe(f, version=b"v4.0.30319", asm_names=["mscorlib", "System.Windows.Forms"])
-    reader = DotNetDeepReader(container=None)
+    reader = DotNetDeepReader(url=None)
     assert reader.available is False
     out = await reader.deep_read_binary(str(f), _kb())
 
@@ -253,7 +262,7 @@ def test_csharp_parser_empty_source_yields_nothing() -> None:
 # Side-car flow — the persisted C# source tree (analysis/dotnet/<artifact>/src/)
 # ---------------------------------------------------------------------------
 
-from autopsy.reason._analysis_root import analysis_root  # noqa: E402
+from autopsy.readers._analysis_root import analysis_root  # noqa: E402
 
 
 @pytest.mark.asyncio
@@ -266,25 +275,18 @@ async def test_sidecar_persists_source_tree(
     target = tmp_path / "work.exe"
     _build_managed_pe(target, version=b"v4.0.30319", asm_names=["mscorlib"])
     srcdir = analysis_root(str(target), "dotnet") / "src"
-    seen_argv: list[list[str]] = []
 
-    async def fake_exec(self, argv, *, check=True):
-        seen_argv.append(list(argv))
-        if argv[0] == "mkdir":
-            Path(argv[-1]).mkdir(parents=True, exist_ok=True)
-            return ""
-        if argv[0] == "ilspycmd":
-            out = Path(argv[argv.index("-o") + 1])
-            (out / "Program.cs").write_text(
-                "class P { void M() { new System.Net.WebClient()"
-                '.DownloadString("http://dead.example.net/api"); } }\n'
-            )
-            return ""
-        raise AssertionError(f"unexpected argv: {argv}")
+    async def fake_decompile(url, target, runtime, *, outdir, timeout, options=None):
+        _clear(outdir)
+        (Path(outdir) / "Program.cs").write_text(
+            "class P { void M() { new System.Net.WebClient()"
+            '.DownloadString("http://dead.example.net/api"); } }\n'
+        )
+        return SidecarResult(outdir=Path(outdir), status="ok")
 
-    monkeypatch.setattr(DotNetDeepReader, "_exec", fake_exec)
+    monkeypatch.setattr(dotnet_mod, "decompile", fake_decompile)
     monkeypatch.setattr(DotNetDeepReader, "available", property(lambda self: True))
-    reader = DotNetDeepReader(container="sidecar")
+    reader = DotNetDeepReader(url="http://sidecar:8000")
     out = await reader.deep_read_binary(str(target), _kb())
 
     dec = next(f for f in out if f.kind == "decompile")
@@ -294,8 +296,6 @@ async def test_sidecar_persists_source_tree(
     assert any(
         f.kind == "dead-link" and f.detail.get("url") == "http://dead.example.net/api" for f in out
     )
-    # decompile ran as ARGV with the persisted outdir (never sh -c)
-    assert ["ilspycmd", "-o", str(srcdir), str(target)] in seen_argv
 
 
 @pytest.mark.asyncio
@@ -309,33 +309,15 @@ async def test_sidecar_rerun_clears_stale_source(
     srcdir.mkdir(parents=True)
     (srcdir / "Stale.cs").write_text('class S { string u = "http://stale.example/x"; }\n')
 
-    async def fake_exec(self, argv, *, check=True):
-        if argv[0] == "mkdir":
-            Path(argv[-1]).mkdir(parents=True, exist_ok=True)
-        return ""  # ilspycmd produces NOTHING this run
+    async def fake_decompile(url, target, runtime, *, outdir, timeout, options=None):
+        _clear(outdir)  # the client clears stale output before writing — a rerun inherits nothing
+        return SidecarResult(outdir=Path(outdir), status="empty")
 
-    monkeypatch.setattr(DotNetDeepReader, "_exec", fake_exec)
+    monkeypatch.setattr(dotnet_mod, "decompile", fake_decompile)
     monkeypatch.setattr(DotNetDeepReader, "available", property(lambda self: True))
-    reader = DotNetDeepReader(container="sidecar")
+    reader = DotNetDeepReader(url="http://sidecar:8000")
     out = await reader.deep_read_binary(str(target), _kb())
     dec = next(f for f in out if f.kind == "decompile")
     assert dec.detail["status"] == "empty" and dec.detail["cs_files"] == 0
     assert not (srcdir / "Stale.cs").exists()
     assert not any("stale.example" in str(f.detail.get("url", "")) for f in out)
-
-
-@pytest.mark.asyncio
-async def test_exec_runs_as_worker_user(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The side-car exec passes the worker's uid:gid so the written tree is worker-owned."""
-    import os
-
-    users: list[str | None] = []
-
-    async def fake_container_exec(container, argv, *, timeout, check=True, user=None):
-        users.append(user)
-        return ""
-
-    monkeypatch.setattr("autopsy.reason.dotnet.container_exec", fake_container_exec)
-    reader = DotNetDeepReader(container="c")
-    await reader._exec(["true"], check=False)
-    assert users == [f"{os.getuid()}:{os.getgid()}"]

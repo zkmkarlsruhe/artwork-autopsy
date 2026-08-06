@@ -7,8 +7,9 @@ system at a glance; the depth lives in [`DESIGN.md`](DESIGN.md) (what it does),
 [`design/`](design/) corpus (runtime modules, detection ladder, arsenal, classifier + fingerprint,
 the agentic-investigation design).
 
-The same diagram renders on the web hub at `/about` (Mermaid via CDN) — it is the canonical picture
-of the pipeline and is kept accurate to the current design.
+The same diagram renders on the web hub at `/about` (vendored Mermaid; the page reads this file's
+first mermaid block) — it is the canonical picture of the pipeline and is kept accurate to the
+current design.
 
 ## The system
 
@@ -26,7 +27,12 @@ flowchart TD
 
     %% ── STEP 1.5 — preflight installer checkpoint (human-in-the-loop) ──
     preflight["STEP 1.5 · preflight checkpoint<br/>bundled runtime-installer detected? → PAUSE<br/>(AWAITING_CONFIRMATION), ask the researcher.<br/>never auto-rejects — an installer can BE the art"]
-    preflight --> dispatch
+    preflight --> orient
+
+    %% ── ORIENT + ANCHOR-AWARE SCOPE COLLAPSE ────────────────
+    orient["ORIENT · entry point + work-vs-commodity<br/>deterministic bundle portrait (tree + PE metadata) →<br/>LLM judge decides the entry + partitions work from runtime;<br/>ambiguity surfaces as a researcher question (tagged note)"]
+    orient --> collapse["anchor-aware opaque collapse<br/>drop the commodity bulk (bundled runtime trees), but<br/>KEEP the judged work members + entry (orient_keep_members)<br/>— a Unity launcher never vanishes with its engine"]
+    collapse --> dispatch
 
     subgraph DISPATCH["Runtime-module dispatch (data-driven · runtime-catalog.yaml)"]
         direction TB
@@ -45,7 +51,7 @@ flowchart TD
     reader["RoutingDeepReader<br/>per-runtime decompilers, by node role"]
     reader --> rays["Director → ProjectorRays / Lingo"]
     reader --> jadx["Java → JADX / CFR"]
-    reader --> ghidra["native PE → Ghidra (pyghidra-mcp)"]
+    reader --> ghidra["native PE → Ghidra (pyghidra-mcp)<br/>managed .NET PE → dotnet reader (ilspycmd), not Ghidra;<br/>every Windows PE gets a baseline runtime + deep-read"]
     reader --> other["Flash → JPEXS · QuickTime → MP4Box/ffprobe ·<br/>VRML → X_ITE · (system DLLs never decompiled)"]
     rays --> rungraph
     jadx --> rungraph
@@ -104,6 +110,15 @@ flowchart TD
   byte signal is a hard override of any human or LLM guess. Conflicts are **surfaced** FITS-style,
   never silently resolved.
 
+- **Orient + anchor-aware scope collapse** (after the preflight checkpoint, before quick-pass/
+  dispatch). A deterministic **bundle portrait** (file tree + the per-executable metadata
+  `binary_parse` already extracted) is judged by an LLM (`domain/phases/orient.py`): it decides the
+  **entry point** (LLM authority — it never overrides a deterministic one) and partitions
+  **work vs commodity** members; genuine ambiguity surfaces as a researcher question (tagged note).
+  The verdict feeds the **anchor-aware opaque collapse**: bundled-runtime subtrees are dropped from
+  the analysis, but the judged work members + entry (`orient_keep_members`) always stay — so a work
+  interleaved with its runtime (a Unity launcher + its authored assembly) is judged, not subtracted.
+
 - **Runtime-module dispatch.** A runtime is an *expert module* (data in `runtime-catalog.yaml`), not
   a passive row. A declared runtime routes straight to its module; undeclared works fall through the
   **layered detection ladder** (ext → magic → container → embedded-string). Crucially this is
@@ -113,12 +128,16 @@ flowchart TD
 
 - **RoutingDeepReader.** Per-runtime decompilers run only on the nodes the graph says matter, routed
   by node role: ProjectorRays/Lingo for Director, JADX/CFR for Java, Ghidra (pyghidra-mcp) for native
-  PE, JPEXS/MP4Box/X_ITE for the rest. System DLLs are never decompiled.
+  PE, JPEXS/MP4Box/X_ITE for the rest. A **managed .NET PE routes to the dotnet reader**
+  (ilspycmd, IL → C#), not Ghidra — the CLR flag in `binary_parse` decides; and **every Windows PE
+  gets a baseline runtime finding + deep-read**. System DLLs are never decompiled.
 
 - **Run graph + the host/guest/network 3-layer.** Findings attach to typed graph nodes (so per-round
   duplication collapses), and the graph projects onto marc's evmc conservation axis — **host**
   (what it runs *on*), **guest** (what the work *is* + how it launches), **network** (what it *reaches
-  out to*, usually dead). The whole report and runbook are organized along these three layers.
+  out to*, usually dead). The whole report and runbook are organized along these three layers. The
+  behaviour map adds **ANNOTATION nodes** (the artist's authored notes — the human hand in the code)
+  and an **interaction map** (input handler → the effect it drives), built in `domain/behavior.py`.
 
 - **The analyst — agentic investigator session loop**
   ([`design/agentic-investigation-design.md`](design/agentic-investigation-design.md)). One
@@ -147,17 +166,24 @@ flowchart TD
   builds the environment and executes the runbook. **Run-and-observe happens there, human in the
   loop**, never here.
 
+- **How the stages actually run.** `run_pipeline` declares the post-preflight sequence as a
+  **`Phase` plan** (each phase names what it reads/writes) and hands it to the tiny
+  `domain/orchestration/` engine: `validate_plan` proves read-before-write at build time,
+  `run_plan` executes sequentially with a cancel checkpoint between phases.
+
 ## Where this lives in the code
 
 | Stage in the diagram | Code |
 |---|---|
 | Intake + human context | `domain/context.py`, `api/`, `web/`, `cli.py`, `jobs/` (Postgres store + runner) |
-| Reconciling classifier / detection | `static/tools/detect_runtime.py`, `domain/model.py` (`Authority`) |
-| Runtime-module dispatch | `runtime/runtime-catalog.yaml` (data, 17 modules) + `runtime/catalog.py` (loader/dispatcher) |
-| RoutingDeepReader | `reason/routing.py` + per-runtime readers (`director/dotnet/flash/unity/java/hypercard/ghidra`), MCP side-cars |
-| Run graph + 3-layer | `domain/runtime_graph.py`, `domain/graph.py`, `domain/model.py` |
-| The analyst | `reason/investigate.py`, `reason/pydanticai.py`, `reason/tiers.py`, `reason/prompts/` |
-| Artifacts + handoff | `domain/kb.py`, `domain/runbook.py`, `domain/pipeline.py` |
+| Reconciling classifier / detection | `runtime/dispatch.py` + `runtime/models.py` (`CatalogModule.matches`), `domain/enums.py` (`Authority`) |
+| Orient + scope collapse | `domain/phases/orient.py` + `domain/scoping/` (portrait, anchors, opaque detector) |
+| Runtime-module dispatch | `runtime/runtime-catalog.yaml` (data, 21 modules) + `runtime/catalog.py` (loader/dispatcher) |
+| RoutingDeepReader | `readers/routing.py` + per-runtime readers (`readers/{director,dotnet,flash,unity,java,hypercard,ghidra}.py`), HTTP side-cars |
+| Run graph + 3-layer | `domain/runtime_graph.py`, `domain/graph/` (build/edges/metrics/projection), `domain/model/` (findings/layers/report) |
+| The analyst | `ai/investigate/` (loop/leads/report/tools), `ai/pydanticai.py`, `ai/tiers.py`, `ai/prompts/` |
+| Phase plan / orchestration | `domain/pipeline.py` (declares the `Phase` plan) + `domain/orchestration/` (`validate_plan`/`run_plan` engine) |
+| Artifacts + handoff | `domain/kb.py`, `domain/runbook.py`, `report/` (artifacts/report_html/svg_render), `composition.py` |
 
 > Ports-and-adapters throughout: the `domain/` core imports no framework. See
 > [`ENGINEERING.md`](ENGINEERING.md).

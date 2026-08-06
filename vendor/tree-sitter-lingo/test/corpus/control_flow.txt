@@ -1,0 +1,139 @@
+================================================================================
+if / else / nested, contains operator
+================================================================================
+
+on new me
+  if voidp(pAssetType) then
+    if pUrl contains "google.com" then
+      pAssetType = #images
+    else
+      pAssetType = #sounds
+    end if
+  end if
+end
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (handler
+    name: (identifier)
+    parameters: (parameters
+      (identifier))
+    body: (if_statement
+      condition: (call
+        function: (identifier)
+        arguments: (argument_list
+          (identifier)))
+      consequence: (if_statement
+        condition: (binary_expression
+          left: (identifier)
+          right: (string))
+        consequence: (assignment
+          left: (identifier)
+          right: (symbol))
+        (else_clause
+          alternative: (assignment
+            left: (identifier)
+            right: (symbol)))))))
+
+================================================================================
+case of with symbol / number / otherwise labels
+================================================================================
+
+on resolve me
+  case pActive of
+    #in:
+      pSprite.blend = pFadeMax
+    (-1):
+      vContinue = 1
+    0:
+      vContinue = 0
+    otherwise:
+      pass
+  end case
+end
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (handler
+    name: (identifier)
+    parameters: (parameters
+      (identifier))
+    body: (case_statement
+      value: (identifier)
+      (case_label
+        label: (case_label_list
+          (symbol)))
+      (assignment
+        left: (property_access
+          object: (identifier)
+          property: (identifier))
+        right: (identifier))
+      (case_label
+        label: (case_label_list
+          (parenthesized_expression
+            (unary_expression
+              (integer)))))
+      (assignment
+        left: (identifier)
+        right: (integer))
+      (case_label
+        label: (case_label_list
+          (integer)))
+      (assignment
+        left: (identifier)
+        right: (integer))
+      (otherwise_label)
+      (command
+        name: (identifier)))))
+
+================================================================================
+repeat with / to, repeat with in, exit repeat
+================================================================================
+
+on scan me
+  repeat with i = 1 to the number of castMembers of castLib cst
+    if pList.count = pNumImages then
+      exit repeat
+    end if
+  end repeat
+  repeat with awin in the windowList
+    put awin
+  end repeat
+end
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (handler
+    name: (identifier)
+    parameters: (parameters
+      (identifier))
+    body: (repeat_statement
+      var: (identifier)
+      from: (integer)
+      to: (of_expression
+        (the_expression
+          property: (the_property
+            (identifier)))
+        (of_expression
+          (identifier)
+          (reference
+            (identifier)
+            from: (identifier))))
+      body: (if_statement
+        condition: (binary_expression
+          left: (property_access
+            object: (identifier)
+            property: (identifier))
+          right: (identifier))
+        consequence: (exit_repeat_statement)))
+    body: (repeat_statement
+      var: (identifier)
+      list: (the_expression
+        property: (the_property
+          (identifier)))
+      body: (put_statement
+        arguments: (command_arguments
+          (identifier))))))

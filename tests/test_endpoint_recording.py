@@ -6,8 +6,7 @@ the model still inlines)."""
 
 from __future__ import annotations
 
-from autopsy.domain.model import IntakeReport, SourceInfo
-from autopsy.reason.investigate import (
+from autopsy.ai.investigate import (
     InvestigationDeps,
     _EndpointOut,
     _InvestigationOutput,
@@ -15,6 +14,7 @@ from autopsy.reason.investigate import (
     _partial_report,
     _to_report,
 )
+from autopsy.domain.model import IntakeReport, SourceInfo
 
 
 def _kb() -> IntakeReport:
@@ -27,7 +27,9 @@ def _urls(report) -> list[str]:
 
 def test_merged_endpoints_dedups_recorded_wins() -> None:
     deps = InvestigationDeps(kb=_kb(), roots=[])
-    deps.recorded_endpoints.append(_EndpointOut(value="http://a.example/", origin="artwork", revival="serve html"))
+    deps.recorded_endpoints.append(
+        _EndpointOut(value="http://a.example/", origin="artwork", revival="serve html")
+    )
     out = _InvestigationOutput(
         endpoints=[
             _EndpointOut(value="http://a.example/", origin="unknown"),  # dup — recorded wins
@@ -54,7 +56,9 @@ def test_to_report_surfaces_recorded_endpoints_with_empty_final_list() -> None:
 def test_partial_report_keeps_recorded_endpoints_on_death() -> None:
     """A truncation death still composes a report carrying the recorded endpoints (with contracts)."""
     deps = InvestigationDeps(kb=_kb(), roots=[])
-    deps.recorded_endpoints.append(_EndpointOut(value="http://art.example/x", origin="artwork", revival="stub json"))
+    deps.recorded_endpoints.append(
+        _EndpointOut(value="http://art.example/x", origin="artwork", revival="stub json")
+    )
     report = _partial_report(deps, "ModelHTTPError: 400 tool_use_failed")
     assert "http://art.example/x" in _urls(report)
     assert report.partial is True

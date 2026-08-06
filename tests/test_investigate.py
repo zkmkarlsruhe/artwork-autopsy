@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from autopsy.ai.investigate import run_investigation
+from autopsy.ai.pydanticai import StubReasoner
 from autopsy.config import Settings
 from autopsy.domain.model import (
     Authority,
@@ -22,8 +24,6 @@ from autopsy.domain.model import (
     Workspace,
     WorkspaceRoot,
 )
-from autopsy.reason.investigate import run_investigation
-from autopsy.reason.pydanticai import StubReasoner
 
 pytest.importorskip("pydantic_ai")
 
@@ -281,7 +281,7 @@ async def test_resolve_archive_budget_caps_specialist_spawns(evidence_ws: Worksp
     """A URL cluster must not let the analyst chain the ~180s wayback specialist until the job
     wall-clock is spent (a work with a cluster of dead academic endpoints: 5 host.example.ac.uk endpoints → hard-fail). Past _MAX_RESOLVE_ARCHIVE
     spawns the tool fast-returns a budget-spent note WITHOUT invoking the spawn."""
-    from autopsy.reason.investigate import _MAX_RESOLVE_ARCHIVE
+    from autopsy.ai.investigate import _MAX_RESOLVE_ARCHIVE
 
     kb = _kb()
     spawned: list[str] = []
@@ -540,7 +540,7 @@ async def test_stub_reasoner_investigate_is_empty_and_complete(tmp_path: Path) -
 def test_surrogate_names_scrubbed_from_prompt_and_labels(tmp_path: Path) -> None:
     """Surrogate-escaped member names (classic-Mac archives: mac-work[mac].sit) killed every
     session at the transport encode. All model-bound text must be strict UTF-8."""
-    from autopsy.reason.investigate import (
+    from autopsy.ai.investigate import (
         InvestigationDeps,
         _rel_label,
         _scrub_text,
@@ -760,8 +760,8 @@ async def test_unpack_notes_merge_into_existing_dest(tmp_path: Path) -> None:
 def test_unreached_members_flagged_as_leads() -> None:
     """Phase 5: members with no path from the entry node surface as residual-sweep leads
     (unvisited != unimportant), and top-ranked nodes give turn-0 orientation."""
+    from autopsy.ai.investigate import _deterministic_leads, _unreached_members
     from autopsy.domain.runtime_graph import EdgeRelation, NodeRole, RunGraph
-    from autopsy.reason.investigate import _deterministic_leads, _unreached_members
 
     kb = _kb()
     g = RunGraph()
@@ -781,8 +781,8 @@ def test_actionable_unknowns_surface_as_leads() -> None:
     """An ACTIONABLE node (a <form action> backend, flagged by the deterministic layer) is surfaced as
     a lead instructing the analyst to characterise it inline — read its bundled source, judge
     load-bearing vs incidental, record a revival contract. The inline-characterise hook."""
+    from autopsy.ai.investigate import _deterministic_leads
     from autopsy.domain.runtime_graph import EdgeRelation, NodeRole, RunGraph
-    from autopsy.reason.investigate import _deterministic_leads
 
     kb = _kb()
     g = RunGraph()
@@ -807,7 +807,7 @@ def test_actionable_unknowns_surface_as_leads() -> None:
 
 
 def test_manifest_round_trips_with_surrogate_names(tmp_path: Path) -> None:
-    from autopsy.artifacts import _model_json, load_manifest, utf8_safe
+    from autopsy.report.artifacts import _model_json, load_manifest, utf8_safe
 
     kb = IntakeReport(job_id="j", source=SourceInfo(key="local", filename="MAC-WORK\udcc4[mac]"))
     p = tmp_path / "manifest.json"
@@ -820,7 +820,7 @@ def test_net_blocks_fair_does_not_let_one_source_starve_others() -> None:
     """Anti-starvation: a noisy source (a .lasm bytecode dump repeating the same http:// literal at
     many offsets) must NOT consume the whole block budget and crowd a sibling data file's endpoint
     out — round-robin gives every source a share; normalized dedup collapses the offset duplicates."""
-    from autopsy.reason.net_probe import find_net_blocks_fair
+    from autopsy.readers.net_probe import find_net_blocks_fair
 
     # a noisy bytecode dump: same site, many offsets — pre-normalization these look distinct
     noisy = "\n".join(f'[{i}] pushcons {i} ...... <"http://"> call' for i in range(50))
@@ -837,7 +837,7 @@ def test_network_indicator_inventory_is_complete_not_sampled(tmp_path: Path) -> 
     indicator, uncapped — a noisy file must never crowd a data file out (that would be an
     unrestorable work). The deterministic layer only counts + mandates; the agent resolves."""
     from autopsy.domain.model import Finding, Layer
-    from autopsy.reason.routing import _net_probe_persisted_output
+    from autopsy.readers.routing import _net_probe_persisted_output
 
     out = tmp_path / "decompiled"
     out.mkdir()
@@ -846,8 +846,13 @@ def test_network_indicator_inventory_is_complete_not_sampled(tmp_path: Path) -> 
     (out / "seed.dir").write_bytes(b"\x00field: http://real.example.jp/home\x00")
     existing = [
         Finding(
-            kind="decompile", layer=Layer.GUEST, summary="d",
-            detail={"outdir": str(out)}, evidence="e", source_tool="t", target_path="x.dcr",
+            kind="decompile",
+            layer=Layer.GUEST,
+            summary="d",
+            detail={"outdir": str(out)},
+            evidence="e",
+            source_tool="t",
+            target_path="x.dcr",
         )
     ]
     f = _net_probe_persisted_output("x.dcr", existing)
@@ -862,7 +867,7 @@ def test_auto_capture_safety_net_records_observed_endpoints(tmp_path: Path) -> N
     """The MUST-capture safety net: an endpoint the agent OBSERVES via read_slice/grep is recorded
     even if the model never calls note_finding (the live failure: devstral did 95 reads, 0 notes).
     A cancel/death then composes a partial that still carries the observed endpoints."""
-    from autopsy.reason.investigate import InvestigationDeps, _auto_capture_endpoints
+    from autopsy.ai.investigate import InvestigationDeps, _auto_capture_endpoints
 
     deps = InvestigationDeps(kb=_kb(), roots=[])
     _auto_capture_endpoints(deps, "seed http://www.example.ac.jp ; noise http:// ; x", "u:cast.dir")
@@ -1045,7 +1050,9 @@ async def test_activity_surfaces_reasoning_and_results(evidence_ws: Workspace) -
             # the analyst narrates + reasons, then greps for network calls
             return ModelResponse(
                 parts=[
-                    ThinkingPart(content="The entry is index.html; I should trace its network calls."),
+                    ThinkingPart(
+                        content="The entry is index.html; I should trace its network calls."
+                    ),
                     TextPart(content="Searching the sources for fetch/getNetText."),
                     ToolCallPart(tool_name="grep_sources", args={"pattern": "fetch|getNetText"}),
                 ]
@@ -1093,14 +1100,20 @@ async def test_think_tool_surfaces_inner_voice(evidence_ws: Workspace) -> None:
                 parts=[
                     ToolCallPart(
                         tool_name="think",
-                        args={"thought": "The .dcr is afterburned; I'll try deep_read then fall back to strings."},
+                        args={
+                            "thought": "The .dcr is afterburned; I'll try deep_read then fall back to strings."
+                        },
                     )
                 ]
             )
         return ModelResponse(parts=[_final(info)])
 
     await run_investigation(
-        kb, evidence_ws, Settings(), model=FunctionModel(script), model_name="scripted",
+        kb,
+        evidence_ws,
+        Settings(),
+        model=FunctionModel(script),
+        model_name="scripted",
         on_activity=activity.append,
     )
     think_lines = [a for a in activity if a.startswith("thinking:")]
@@ -1128,13 +1141,21 @@ async def test_resolve_archive_spawns_specialist_and_records(evidence_ws: Worksp
     script = _one_tool_then_final(
         ToolCallPart(
             tool_name="resolve_archive",
-            args={"endpoint": "http://idd.example", "era": "2002", "response_use": "displayed as HTML"},
+            args={
+                "endpoint": "http://idd.example",
+                "era": "2002",
+                "response_use": "displayed as HTML",
+            },
         ),
         seen,
         {},
     )
     report = await run_investigation(
-        kb, evidence_ws, Settings(), model=FunctionModel(script), model_name="scripted",
+        kb,
+        evidence_ws,
+        Settings(),
+        model=FunctionModel(script),
+        model_name="scripted",
         spawn_wayback=spawn_wayback,
     )
     assert spawned == [("http://idd.example", "2002", "displayed as HTML")]
@@ -1160,8 +1181,8 @@ async def test_resolve_archive_graceful_without_backend(evidence_ws: Workspace) 
 def test_self_eval_notice_fires_per_window_and_escalates() -> None:
     """The within-session self-check fires once per _SELF_EVAL_EVERY window and escalates to
     'FINALIZE NOW' when the window added few findings (re-treading) — the sample-work 45-min-session fix."""
+    from autopsy.ai.investigate import _SELF_EVAL_EVERY, InvestigationDeps, _self_eval_notice
     from autopsy.domain.model import IntakeReport, SourceInfo
-    from autopsy.reason.investigate import _SELF_EVAL_EVERY, InvestigationDeps, _self_eval_notice
 
     kb = IntakeReport(job_id="j", source=SourceInfo(key="local", filename="w.zip"))
     deps = InvestigationDeps(kb=kb, roots=[])
@@ -1191,9 +1212,228 @@ async def test_no_tool_churn_terminates_and_partials(evidence_ws: Workspace) -> 
     kb = _kb()
 
     def churn(messages, info):
-        return ModelResponse(parts=[TextPart("This work reaches many endpoints — which should I pursue?")])
+        return ModelResponse(
+            parts=[TextPart("This work reaches many endpoints — which should I pursue?")]
+        )
 
     report = await run_investigation(
         kb, evidence_ws, Settings(), model=FunctionModel(churn), model_name="churn"
     )
     assert report.partial  # it broke out, did not hang
+
+
+# ---------------------------------------------------------------------------
+# A1 — line-range citation grounding (interval overlap vs lines actually read)
+# ---------------------------------------------------------------------------
+
+
+def test_citation_line_range_overlap(tmp_path: Path) -> None:
+    """A cited ``path:line[-range]`` must overlap a window the analyst actually read — but ONLY once we
+    have positive read evidence for that file. Anchor-only cites and never-read files are unaffected."""
+    from autopsy.ai.investigate import InvestigationDeps, _citation_valid, _resolve_jailed
+
+    root = tmp_path / "unpacked"
+    root.mkdir()
+    (root / "app.js").write_text("\n".join(f"line{i}" for i in range(1, 101)) + "\n")
+    (root / "other.js").write_text("x\n")
+    deps = InvestigationDeps(kb=_kb(), roots=[("unpacked", root.resolve())])
+    ids: set[str] = set()
+
+    # simulate having read lines 1..40 of app.js (as read_slice/grep would record)
+    resolved = _resolve_jailed(deps, "unpacked:app.js")
+    assert resolved is not None
+    deps.reads_seen[str(resolved)] = [(1, 40)]
+
+    # in-window ranges accepted (single line and span)
+    assert _citation_valid(deps, "unpacked:app.js:40", ids)
+    assert _citation_valid(deps, "unpacked:app.js:10-20", ids)
+    assert _citation_valid(deps, "unpacked:app.js:30-60", ids)  # partial overlap still counts
+
+    # out-of-window ranges rejected — a real file, a fabricated locator
+    assert not _citation_valid(deps, "unpacked:app.js:41", ids)
+    assert not _citation_valid(deps, "unpacked:app.js:500-520", ids)
+
+    # anchor-only cite (no line suffix) unaffected — still grounded
+    assert _citation_valid(deps, "unpacked:app.js", ids)
+
+    # a file with NO read evidence: a ranged cite stays valid (backward-compatible)
+    assert _citation_valid(deps, "unpacked:other.js:999", ids)
+
+    # an invented file never grounds, range or not (unchanged hallucination contract)
+    assert not _citation_valid(deps, "unpacked:ghost.js:5", ids)
+
+
+@pytest.mark.asyncio
+async def test_read_slice_records_window_and_out_of_window_cite_dropped(tmp_path: Path) -> None:
+    """End-to-end: read_slice records the slice it returned; a component cite into an UNREAD region of
+    that same real file is dropped as a fabricated locator, while the in-window cite survives."""
+    unpacked = tmp_path / "unpacked"
+    unpacked.mkdir()
+    body = "".join(f"const x{i} = {i}\n" for i in range(1, 61)) + "fetch('http://x.example/api')\n"
+    (unpacked / "app.js").write_text(body)  # 61 lines; the fetch is the last
+    ws = Workspace(roots=[WorkspaceRoot(label="unpacked", path=str(unpacked))])
+    step = [0]
+
+    def script(messages, info):
+        step[0] += 1
+        if (
+            step[0] == 1
+        ):  # read only the head — a small byte cap keeps the window to the first lines
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="read_slice", args={"path": "unpacked:app.js", "max_bytes": 60}
+                    )
+                ]
+            )
+        return ModelResponse(
+            parts=[
+                _final(
+                    info,
+                    components=[
+                        {
+                            "name": "app.js",
+                            "role": "entry",
+                            "evidence": [
+                                "unpacked:app.js:2",
+                                "unpacked:app.js:61",
+                            ],  # :2 read, :61 never read
+                            "connections": [],
+                        }
+                    ],
+                    endpoints=[],
+                )
+            ]
+        )
+
+    report = await run_investigation(
+        _kb(), ws, Settings(), model=FunctionModel(script), model_name="scripted"
+    )
+    hallucinated = report.grounding["citations_hallucinated"]
+    assert "unpacked:app.js:61" in hallucinated  # out-of-window locator into a real file → dropped
+    assert "unpacked:app.js:2" not in hallucinated  # in-window locator → kept
+    assert report.grounding["citations_valid"] >= 1
+
+
+# ---------------------------------------------------------------------------
+# A3 — plan-switch on stall (route to falsification/HITL before force-finalize)
+# ---------------------------------------------------------------------------
+
+
+def _trip_window(deps, i):
+    """Advance to self-check window ``i`` and fire the check (each window adds no new yield → stall)."""
+    from autopsy.ai.investigate import _SELF_EVAL_EVERY, _self_eval_notice
+
+    deps.tool_calls = _SELF_EVAL_EVERY * i
+    return _self_eval_notice(deps)
+
+
+def test_stall_routes_to_hitl_then_finalizes() -> None:
+    """When the loop detector trips, the analyst first asks the human to redirect (plan switch, no
+    finalize); once the bounded reroute budget is spent, a further stall force-finalizes as before."""
+    from autopsy.ai.investigate import InvestigationDeps
+    from autopsy.domain.model import IntakeReport, SourceInfo
+
+    kb = IntakeReport(job_id="j", source=SourceInfo(key="local", filename="w.zip"))
+    asked: list[str] = []
+
+    def ask(q: str) -> str:
+        asked.append(q)
+        return "focus on the serial handshake, not the installer"
+
+    deps = InvestigationDeps(kb=kb, roots=[], ask=ask)
+
+    # three stall windows → the breaker trips and REROUTES to the human (not finalize)
+    _trip_window(deps, 1)
+    _trip_window(deps, 2)
+    notice = _trip_window(deps, 3)
+    assert asked  # the human was consulted
+    assert deps.force_finalize is False  # rerouted, NOT finalized
+    assert deps.stall_windows == 0  # loop detector reset for the new direction
+    assert deps.stall_reroutes == 1
+    assert notice and "redirected" in notice
+    # the redirect rides as guidance + a finding
+    assert any("serial handshake" in n.get("summary", "") for n in deps.notes)
+
+    # a second stall, reroute budget now spent → force-finalize as before
+    _trip_window(deps, 4)
+    _trip_window(deps, 5)
+    _trip_window(deps, 6)
+    assert deps.force_finalize is True
+
+
+def test_stall_prefers_falsification_over_hitl() -> None:
+    """The falsification (Tier-B1) seam takes precedence over the human ask when a backend is present."""
+    from autopsy.ai.investigate import InvestigationDeps
+    from autopsy.domain.model import IntakeReport, SourceInfo
+
+    kb = IntakeReport(job_id="j", source=SourceInfo(key="local", filename="w.zip"))
+    asked: list[str] = []
+    deps = InvestigationDeps(
+        kb=kb,
+        roots=[],
+        falsify=lambda h: f"refuted: {h or 'claim'} not observed at runtime",
+        ask=lambda q: asked.append(q) or "should not be reached",
+    )
+    deps.notes = [{"kind": "note", "summary": "endpoint X is live", "citation": "u:x"}]
+
+    _trip_window(deps, 1)
+    _trip_window(deps, 2)
+    _trip_window(deps, 3)
+    assert deps.force_finalize is False  # the falsification reroute prevented finalize
+    assert asked == []  # human NOT asked — falsification took precedence
+    assert any("falsification: refuted" in n.get("summary", "") for n in deps.notes)
+
+
+def test_stall_finalizes_when_no_reroute_available() -> None:
+    """Headless (no falsify, no ask): behavior is exactly as before — the stall force-finalizes."""
+    from autopsy.ai.investigate import InvestigationDeps
+    from autopsy.domain.model import IntakeReport, SourceInfo
+
+    kb = IntakeReport(job_id="j", source=SourceInfo(key="local", filename="w.zip"))
+    deps = InvestigationDeps(kb=kb, roots=[])
+    _trip_window(deps, 1)
+    _trip_window(deps, 2)
+    _trip_window(deps, 3)
+    assert deps.force_finalize is True
+    assert deps.stall_reroutes == 0
+
+
+@pytest.mark.asyncio
+async def test_think_only_loop_terminates_without_step_cap(evidence_ws: Workspace) -> None:
+    """LOOP-TERMINATION (bug 3): a model churning purely on the no-yield reflective tool ``think``
+    still bumps ``tool_calls`` every turn — pre-fix the idle detector keyed on ``tool_calls`` and so
+    reset every turn, and with the default unlimited request_limit (step_cap=None) the run looped
+    FOREVER. The idle detector now keys on ``progress_calls`` (which think/check_messages do NOT
+    advance), so a think-only loop is recognised as non-progress and force-finalizes to a partial.
+    The wait_for guard turns a regression (infinite loop) into a fast failure instead of a hang."""
+    import asyncio
+
+    kb = _kb()
+    calls = [0]
+
+    def think_forever(messages, info):
+        calls[0] += 1
+        return ModelResponse(
+            parts=[
+                ToolCallPart(tool_name="think", args={"thought": f"still pondering #{calls[0]}"})
+            ]
+        )
+
+    report = await asyncio.wait_for(
+        run_investigation(
+            kb,
+            evidence_ws,
+            Settings(),
+            model=FunctionModel(think_forever),
+            model_name="churn",
+            # NO step_cap → request_limit is unlimited; only the idle/stall detector can end it.
+        ),
+        timeout=30,
+    )
+    assert report.partial is True and report.complete is False
+    assert "loop detected" in report.note  # the churn/loop backstop fired, not a step cap
+    # It stopped well before any absurd count — the idle backstop, not a runaway.
+    from autopsy.ai.investigate import _MAX_IDLE_NODES
+
+    assert calls[0] < _MAX_IDLE_NODES + 20

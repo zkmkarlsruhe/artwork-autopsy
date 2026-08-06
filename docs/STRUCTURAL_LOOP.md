@@ -47,7 +47,9 @@ A directed graph of the artwork's components, accumulated into the `IntakeReport
 3. **rank + plan (think):** the model gets the graph + tree + facts and **ranks nodes by
    importance**, emitting a prioritized read-list (the entry point, the files it reads, central
    data/config) + the plan. Deterministic facts still own ground truth; the model prioritizes.
-4. **deep-read (NEW, targeted "round two"):** for the top-ranked nodes, run DEEP tools:
+4. **deep-read (NEW, targeted "round two"):** drain **every** important not-yet-read node to a
+   fixpoint (relooping for references a read surfaces; `top_n` is only an optional per-round
+   backstop, not a coverage gate — `domain/graph/metrics.py::deep_read_targets`), running DEEP tools:
    - **text/config** (`params208.txt`, READMEs, ini) → full content + **URL/endpoint extraction**
      → `network` nodes/edges. *(Fixes the missed endpoint.)*
    - **binary** (the entry `.exe`) → **Ghidra via pyghidra-mcp** (decompile/strings/imports/
@@ -74,7 +76,7 @@ rvmc handoff and the human driver.
 
 ## Build order
 
-1. **Core structural loop** — RunGraph model + `domain/graph.py` builder + pipeline integration
+1. **Core structural loop** — RunGraph model + `domain/graph/build.py` builder + pipeline integration
    (build-graph phase, deep-read phase calling deep tools by node priority, findings-on-nodes,
    graph-completeness done-gate, graph→manifest synthesis) + the deterministic **text/URL
    deep-read** tool + the **Mermaid diagram** in the KB output. *(Done.)*

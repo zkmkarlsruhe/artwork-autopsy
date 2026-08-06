@@ -155,6 +155,7 @@ def _build_module(entry: dict[str, object]) -> CatalogModule:
         embedded_markers=_embedded_markers(entry.get("embedded_strings")),
         content_markers=tuple(m.lower() for m in _str_list(entry.get("content_markers"))),
         plugin_embeds=_plugin_embeds(entry.get("container")),
+        require_magic=bool(entry.get("require_magic", False)),
     )
 
 

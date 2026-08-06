@@ -6,7 +6,7 @@ adapter; nothing in ``domain/`` moves.
 
 Capability-named, never model/tier-named (charter rule): ``Reasoner`` exposes plan/classify/
 reflect, NEVER ``analysis/fast`` or ``analysis/think``. Tier routing is an adapter concern that
-lives in ``autopsy.reason.tiers``.
+lives in ``autopsy.ai.tiers``.
 
 NOTE: there is deliberately NO ``Queue`` protocol. The queue is a DEPLOYMENT seam, not a port
 (charter): the API enqueues via a thin ``enqueue()`` function and the worker calls
@@ -16,7 +16,8 @@ NOTE: there is deliberately NO ``Queue`` protocol. The queue is a DEPLOYMENT sea
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Protocol, runtime_checkable
+from dataclasses import dataclass
+from typing import Any, Protocol, runtime_checkable
 
 from autopsy.domain.model import (
     Finding,
@@ -26,8 +27,14 @@ from autopsy.domain.model import (
     UnderstandDoc,
     Workspace,
 )
+from autopsy.domain.preflight import PreflightReport
 from autopsy.domain.runtime_graph import RunGraph
-from autopsy.domain.scoping import ScopeCandidate, ScopeVerdict
+from autopsy.domain.scoping import (
+    BundlePortrait,
+    BundleVerdict,
+    ScopeCandidate,
+    ScopeVerdict,
+)
 
 # ---------------------------------------------------------------------------
 # Tool — a deterministic static analyzer (charter rule #2)
@@ -40,7 +47,7 @@ class Tool(Protocol):
 
     Tools are NEVER written as ``@agent.tool`` functions (charter rule #2 — the highest-value
     isolation rule). They return plain pydantic ``Finding`` objects. Only
-    ``autopsy.reason.pydanticai`` may wrap a *subset* of them as agent tools for the LLM loop.
+    ``autopsy.ai.pydanticai`` may wrap a *subset* of them as agent tools for the LLM loop.
 
     A tool is identified by ``name`` and self-registers via ``@register_tool`` in
     ``autopsy.static.registry`` — adding a tool = dropping ONE file, zero shared-file edits.
@@ -88,7 +95,7 @@ class LLM(Protocol):
 class Reasoner(Protocol):
     """The LLM analysis seam — capability-named (classify / investigate), never a tier.
 
-    Implemented by ``autopsy.reason.pydanticai`` (the LLM-framework adapter). The domain pipeline
+    Implemented by ``autopsy.ai.pydanticai`` (the LLM-framework adapter). The domain pipeline
     calls these and is handed *finished* domain objects — all LLM-output parsing happens inside
     the adapter (charter rule #4).
 
@@ -173,6 +180,21 @@ class Reasoner(Protocol):
         an ``ungraded`` finding and the characterisation stands."""
         ...
 
+    async def falsify_contracts(
+        self,
+        kb: IntakeReport,
+        *,
+        on_activity: Callable[[str], None] | None = None,
+    ) -> list[Finding]:
+        """The FALSIFICATION pass (Tier B1): make each revival claim REFUTABLE against an external
+        ORACLE, not just the bundled source. Independently prognose every network revival contract the
+        analyst recorded against the Internet Archive — a ``serve-from-archive`` recovery that assumes a
+        capture the archive never took is REFUTED; a capture the analyst dismissed is a REVISION.
+        Deterministic (a CDX sweep + rules — no LLM). Returns one ``falsification`` finding per contract
+        the oracle could speak to. MUST NOT raise; with no archive backend it returns ``[]`` (the claim
+        stays needs-runtime). The running-VM oracle is a future sibling behind the same seam."""
+        ...
+
     async def scope_subtrees(
         self,
         candidates: list[ScopeCandidate],
@@ -190,6 +212,28 @@ class Reasoner(Protocol):
         an empty return (no LLM / failure) means 'fall back to the deterministic auto flags'."""
         ...
 
+    async def orient_bundle(self, portrait: BundlePortrait, kb: IntakeReport) -> BundleVerdict:
+        """The ORIENTATION judge: from the deterministic bundle portrait (file tree + per-executable
+        metadata) declare the entry point(s) and the WORK-vs-COMMODITY partition — the automated
+        stand-in for the curator declaration the preservation field defers to (design note §5b). One
+        focused FINALIZE-tier shot, no tools; the deterministic layer EXTRACTS the portrait, this
+        seam JUDGES it generically (never a hardcoded runtime list). Returns a PROPOSAL, never a
+        destructive command: the phase keeps the anchor + summarises commodity, and asks the
+        researcher when ``need_researcher``. MUST NOT raise — a failure/no-LLM returns a low-
+        confidence ``need_researcher`` verdict so the pipeline falls back to the deterministic path."""
+        ...
+
+    async def hint_endpoints(self, urls: list[str]) -> dict[str, str]:
+        """ADVISORY per-URL identity hints — a cheap CLASSIFY-tier PRIOR for the analyst, not a verdict.
+
+        Given the mined endpoint URLs, return ``{url: 'category — note'}`` describing what each URL most
+        likely is (a namespace/spec URI, a CDN/library host, an update/telemetry endpoint, a plausible
+        artwork backend …). Seeds the analyst's per-endpoint judgement so the expensive model does not
+        burn tool-calls re-deriving well-known legacy URIs. STRICTLY advisory: it never sets ``origin``,
+        never discounts the network-scope gate, never subtracts. Cheapest tier; MUST NOT raise — a
+        failure returns ``{}`` and the endpoints stay unhinted."""
+        ...
+
 
 # ---------------------------------------------------------------------------
 # Understander — the narrate-over-the-behavior-map seam (understand-layer; LLM today, stub fallback)
@@ -202,7 +246,7 @@ class Understander(Protocol):
 
     Narrates a conservator-facing ``UnderstandDoc`` OVER ``kb.behavior_map`` (understand-layer
     design): the behavior map IS the retrieval context, so narration NEVER touches artwork bytes —
-    parse-never-execute holds. LLM-assisted in the real adapter (``autopsy.reason.understand``), with
+    parse-never-execute holds. LLM-assisted in the real adapter (``autopsy.ai.understand``), with
     a DETERMINISTIC template fallback so ``--no-llm`` still emits ``understand.md``. All LLM-output
     parsing lives in the adapter (charter rule #4); the domain is handed a finished ``UnderstandDoc``.
     """
@@ -320,3 +364,182 @@ class Progress(Protocol):
     ) -> None:
         """Record one progress event. ``done``/``total`` carry member-scan counts when known."""
         ...
+
+
+# ---------------------------------------------------------------------------
+# Limits — the ONE frozen budget object (runtime-architecture-review.md P3/H7)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Limits:
+    """The run-level budgets, as ONE frozen value object instead of loose scalar ``run_pipeline``
+    kwargs. Built at an entry point from ``settings.budgets`` (see ``Limits.from_budgets``); the
+    defaults here are the canonical fallbacks used by tests and any caller that doesn't override.
+
+    Holds BOTH the top-level run budgets (member/graph/network/session) AND the deeper per-phase
+    caps (deep-read/decompile/quick-pass/code-semantics/causal/diminishing/identity-ceiling) that
+    used to live as module constants in ``domain/phases/*`` — so all run tuning lives in one place
+    (runtime-architecture-review.md H7: no caps in two places). The per-phase defaults below are the
+    exact former constant values, so a default run is byte-identical."""
+
+    member_cap: int = 2000  # static-1 all-files pass cap (sampled + logged beyond)
+    static_workers: int = 0  # 0 = auto (min(32, cpu*2))
+    node_budget: int = 1200  # run-graph member-node cap
+    network_budget: int = 15  # mined network-node cap
+    auto_network_cap: int = 10  # >this many endpoints → researcher scoping, no auto-resolve
+    max_sessions: int = 3  # analyst re-seed ceiling
+    ask_interval_s: int | None = None  # researcher circle-check interval (None = never ask)
+    # --- per-phase caps (formerly module constants in domain/phases/*) ---
+    decompile_target_cap: int = 40  # carved runtime casts deep-read UNCONDITIONALLY
+    #: DEFENSIVE runaway backstop for the deep-read FIXPOINT loop — NOT a coverage cap. Each round now
+    #: reads EVERY pending important node and reloops only for the references a read surfaced, so the
+    #: loop converges in a handful of rounds (≈ the reference-chain depth); this just bounds a
+    #: pathological graph that regenerates nodes forever. The read-once dedup already guarantees
+    #: termination. (Was a hard 5-round ceiling + a top-N-per-round slice that starved coverage.)
+    deep_read_rounds: int = 40
+    quick_pass_cap: int = 15  # TEXT members routed to the fast tier per quick pass (cost cap)
+    code_semantics_cap: int = 600  # imperative-source members the code-semantics pass reads per run
+    causal_cap: int = (
+        1200  # source files the causal pass reads per run (bounds a huge decompiled tree)
+    )
+    diminishing_min: int = (
+        5  # headless: min net-new findings/session before a session counts low-yield
+    )
+    diminishing_streak: int = 2  # headless: consecutive low-yield sessions that trip convergence
+    identity_ceil_mult: int = 2  # identity fold-past ceiling as a multiple of the finding cap
+
+    @classmethod
+    def from_budgets(cls, *, budgets: Any, max_sessions: int, ask_interval_s: int | None) -> Limits:
+        """Map a ``config.BudgetSettings`` (+ the investigate loop's ``max_sessions``) to ``Limits``.
+        Kept out of ``domain`` purity's way by taking the settings duck-typed — the entry point owns
+        the config import, the domain only sees this flat value object."""
+        return cls(
+            member_cap=budgets.max_static1_members,
+            static_workers=budgets.max_static_workers,
+            node_budget=budgets.max_graph_nodes,
+            network_budget=budgets.max_network_nodes,
+            auto_network_cap=budgets.max_auto_network_endpoints,
+            max_sessions=max_sessions,
+            ask_interval_s=budgets.ask_interval_s,
+        )
+
+
+# ---------------------------------------------------------------------------
+# SessionHost — the ONE human-in-the-loop + lifecycle port (P3/H4/H5)
+# ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class SessionHost(Protocol):
+    """The single seam carrying every human-in-the-loop + lifecycle interaction the pipeline needs,
+    so ``run_pipeline`` takes ONE ``host`` instead of nine loose callbacks (``cancel``/``ask``/
+    ``guidance``/``recall_scope``/``remember_scope``/``confirm_installer``/``on_preflight``/
+    ``on_terminal`` + ``progress``). Two implementations: a TTY/stdin ``CliSessionHost`` and a
+    Postgres-backed ``StoreSessionHost`` wrapping the ``JobStore``. A new entry path (a future HTTP
+    engine, a test harness) implements ONE port, not nine callbacks. See ``NullSessionHost`` for the
+    headless no-op defaults every method may fall back to (all interaction is optional)."""
+
+    @property
+    def progress(self) -> Progress:
+        """The live telemetry sink (never control flow — see :class:`Progress`)."""
+        ...
+
+    def interactive(self) -> bool:
+        """Whether a researcher channel is wired at all. False → headless: the pipeline never blocks
+        on an ``ask`` and relies on convergence. (True even for a CLI on a non-TTY, where ``ask``
+        simply returns ``None`` per call — matching the historical 'callback present but no answer'.)"""
+        ...
+
+    def preflight_mode(self) -> str:
+        """``"off"`` (no preflight — tests/headless), ``"sync"`` (CLI blocking confirm), or ``"async"``
+        (store-backed persist + pause). Replaces the old ``confirm_installer``/``on_preflight`` is-None
+        gating with one explicit mode."""
+        ...
+
+    def cancelled(self) -> bool:
+        """True if the researcher requested a cooperative stop (→ analyst composes a PARTIAL)."""
+        ...
+
+    def ask(self, question: str) -> str | None:
+        """Put the analyst's question to the researcher and block for an answer; ``None`` = no answer
+        (headless / timed out / non-TTY) → the analyst proceeds and flags an unknown."""
+        ...
+
+    def drain_guidance(self) -> list[str]:
+        """Return + clear any unsolicited researcher notes injected since the last drain."""
+        ...
+
+    def recall_scope(self) -> str | None:
+        """The durable per-job network-scope decision, if the researcher already made one."""
+        ...
+
+    def remember_scope(self, scope: str) -> None:
+        """Persist the researcher's network-scope decision so later attempts reuse it."""
+        ...
+
+    def confirm_installer(self, report: PreflightReport) -> bool:
+        """SYNCHRONOUS preflight gate (CLI): block for a yes/no before the expensive analysis."""
+        ...
+
+    def on_preflight(self, report: PreflightReport) -> None:
+        """ASYNC preflight (job/web): persist the report; the pipeline may then PAUSE for out-of-band
+        confirmation (see :attr:`confirmed`)."""
+        ...
+
+    def on_terminal(self, summary: dict[str, Any]) -> None:
+        """Early-commit the terminal result BEFORE the slow narration/artifact write, so a late
+        SIGKILL keeps the done-partial (store path); a no-op on the CLI."""
+        ...
+
+
+class NullSessionHost:
+    """Headless no-op :class:`SessionHost` — no researcher, no store. Every interaction degrades
+    safely: no cancel, no answer (analyst proceeds + flags unknowns), no scope memory, preflight
+    NOT auto-confirmed. Concrete hosts (CLI, store) subclass and override only what they add."""
+
+    def __init__(self, progress: Progress | None = None) -> None:
+        self._progress = progress or _NullProgress()
+
+    @property
+    def progress(self) -> Progress:
+        return self._progress
+
+    def interactive(self) -> bool:
+        return False
+
+    def preflight_mode(self) -> str:
+        return "off"
+
+    def cancelled(self) -> bool:
+        return False
+
+    def ask(self, question: str) -> str | None:
+        return None
+
+    def drain_guidance(self) -> list[str]:
+        return []
+
+    def recall_scope(self) -> str | None:
+        return None
+
+    def remember_scope(self, scope: str) -> None:
+        return None
+
+    def confirm_installer(self, report: PreflightReport) -> bool:
+        return False
+
+    def on_preflight(self, report: PreflightReport) -> None:
+        return None
+
+    def on_terminal(self, summary: dict[str, Any]) -> None:
+        return None
+
+
+class _NullProgress:
+    """The no-op progress sink backing a :class:`NullSessionHost` (CLI/tests stay engine-free)."""
+
+    def emit(
+        self, phase: str, message: str, *, done: int | None = None, total: int | None = None
+    ) -> None:
+        return None

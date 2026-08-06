@@ -52,20 +52,21 @@ exists (it gains only the framework-free `Progress` Protocol; `psycopg` stays co
 
 ### Framework-isolation rules (these are what actually make swaps non-rippling)
 
-1. **`pydantic_ai` may be imported ONLY inside `reason/`.** Enforced by a lint/grep ban
-   (`pydantic_ai` outside `reason/` fails CI). `RunContext`, `@agent.tool`, `ModelRetry`,
-   `Agent` are framework-specific and must never escape the adapter.
+1. **`pydantic_ai` may be imported ONLY inside `ai/`.** Enforced by a lint/grep ban
+   (`pydantic_ai` outside `ai/` fails CI — `scripts/check_import_ban.py`). `RunContext`,
+   `@agent.tool`, `ModelRetry`, `Agent` are framework-specific and must never escape the adapter.
+   (The LLM-free deep-readers live in `readers/` and are outside the allowed path by design.)
 2. **Static tools are plain callables returning plain pydantic/dataclass results** — called
    in-process by the worker, **never** written as `@agent.tool` functions. Only
-   `reason/pydanticai.py` wraps a subset of them as agent tools. (This is the highest-value
+   `ai/pydanticai.py` wraps a subset of them as agent tools. (This is the highest-value
    rule: it's what keeps a framework swap out of the tool layer.)
 3. **MCP uses PydanticAI's native toolsets** (idiomatic — we don't fight the framework here).
    `mcp/` is just where MCP **server config** lives (which servers + URLs/commands), not a
    pretend isolation layer. Rationale: an agent-framework swap is the *least*-likely churn
    (PydanticAI is Pydantic-team, v1-stable, we're all-pydantic); the real moat — the domain
    core imports no framework — is nearly free, and re-wiring MCP during a hypothetical swap is
-   cheap and lives in `reason/` anyway.
-4. **Domain models stay dumb data.** Parsing of LLM output lives in `reason/`; the domain is
+   cheap and lives in `ai/` anyway.
+4. **Domain models stay dumb data.** Parsing of LLM output lives in `ai/`; the domain is
    handed a finished `Finding`. No `model_validator` that imports an adapter, no tier objects.
 
 ## Config
@@ -79,19 +80,29 @@ validated at startup, **injected** (never read ad-hoc deep in the code). Ship `.
 ```
 src/autopsy/
   config.py            # pydantic-settings: env + config.toml
+  composition.py       # the ONE composition root: builds the wired pipeline from Settings
   domain/              # STABLE core — imports NO framework
-    model.py           #   Finding, Layer(host/guest/network), IntakeReport, manifest, fidelity_risk
-    pipeline.py        #   static core -> analyst-session orchestration (pure; asks for classify/investigate,
-    ports.py           #     never names a model or tier); Protocols: Reasoner, LLM, Tool, Storage, KBSink
+    model/             #   Finding, Layer(host/guest/network), IntakeReport, manifest, fidelity_risk
+    pipeline.py        #   thin orchestrator: declares the Phase plan (each phase names reads/writes)
+    orchestration/     #   the tiny plan engine: validate_plan (read-before-write proof) + run_plan
+    phases/            #   the phase bodies (orient, quick-pass, dispatch, deep-read, codesem, …)
+    scoping/           #   bundle portrait + anchors + opaque-subtree detection (the scope collapse)
+    graph/             #   RunGraph build/edges/metrics/projection
+    ports.py           #   Protocols: Reasoner, LLM, Tool, Storage, KBSink
     kb.py  runbook.py  #   compose the 3-layer (host/guest/network) KB + runbook artifacts (pure transforms;
                        #     bytes are written via the Storage port)
   static/              # deterministic analyzers, one plain-callable file each
     tools/{siegfried,binwalk,exiftool,magika,unpack,pe_entry,...}.py
     registry.py        #   EXPLICIT registration (not entry-points — we control all plugins)
-  reason/              # AI adapters — the ONLY place pydantic_ai is imported
+  ai/                  # the pydantic_ai harness — the ONLY place pydantic_ai is imported
     pydanticai.py      #   implements Reasoner; wraps select static tools as agent tools
     tiers.py           #   fast/think (+vision/code) routing via LiteLLM
+    investigate/       #   the analyst session loop (loop/leads/report/tools)
     prompts/           #   versioned templates (prompts are config, not code)
+  readers/             # LLM-free deep-readers (director, flash, java, dotnet, unity, hypercard,
+                       #   ghidra, codesem/, content_scan, net_probe) + routing.py
+  report/              # report renderers: artifacts.py, report_html.py, svg_render.py
+  runtime/             # runtime-catalog.yaml (data) + catalog.py/dispatch.py (the detector)
   mcp/                 # MCP server config (PydanticAI-native toolsets: ghidra, radare2)
   storage/{local,s3}.py
   jobs/                # Postgres job store (psycopg, seam-owned) + runner (claim -> spawn ->

@@ -31,8 +31,10 @@ import logging
 import lzma
 import os
 import shutil
+import struct
 import subprocess
 import tarfile
+import tempfile
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
@@ -42,10 +44,147 @@ from autopsy.static.registry import register_tool
 
 _log = logging.getLogger(__name__)
 
+# ---------------------------------------------------------------------------
+# Decompression-bomb backstop (applies to EVERY extraction path: stdlib zip/tar,
+# single-member gz/bz2/xz, and the external installer/disk-image extractors).
+# A small archive that expands to a petabyte (42.zip), an inode bomb (millions of
+# tiny entries), or a huge accumulated payload must be REFUSED before it fills the
+# workspace — degrade to a flagged note, never a crash (the tool's charter contract).
+# ---------------------------------------------------------------------------
+#: Total uncompressed bytes across all members. Generous (artwork bundles are large) but bounded.
+_MAX_UNPACK_TOTAL_BYTES = 32 * 1024**3
+#: Entry-count ceiling — guards an inode/entry bomb (millions of empty files).
+_MAX_UNPACK_ENTRIES = 500_000
+#: Uncompressed/compressed ratio ceiling — the classic zip-bomb signature.
+_MAX_UNPACK_RATIO = 500
+#: …but only enforce the ratio once the output is non-trivial, so a small highly-compressible file
+#: (a sparse/zeroed asset) never trips a false positive.
+_UNPACK_RATIO_FLOOR_BYTES = 64 * 1024 * 1024
+#: Copy chunk for the bounded single-member decompressor.
+_UNPACK_COPY_CHUNK = 1024 * 1024
+
+
+class _DecompressionBomb(Exception):
+    """A wrapper whose declared/extracted size, entry count, or ratio blew the unpack caps."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _guard_zip(zf: zipfile.ZipFile) -> None:
+    """Pre-scan a zip's central directory (declared sizes) and refuse a bomb BEFORE extractall."""
+    total = 0
+    comp = 0
+    for entries, zi in enumerate(zf.infolist(), start=1):
+        if entries > _MAX_UNPACK_ENTRIES:
+            raise _DecompressionBomb(f"zip entry count exceeds {_MAX_UNPACK_ENTRIES}")
+        total += zi.file_size
+        comp += zi.compress_size
+        if total > _MAX_UNPACK_TOTAL_BYTES:
+            raise _DecompressionBomb(
+                f"zip uncompressed size {total} exceeds {_MAX_UNPACK_TOTAL_BYTES} bytes"
+            )
+    if total > _UNPACK_RATIO_FLOOR_BYTES and comp > 0 and total / comp > _MAX_UNPACK_RATIO:
+        raise _DecompressionBomb(
+            f"zip compression ratio {total / comp:.0f}x exceeds {_MAX_UNPACK_RATIO}x"
+        )
+
+
+def _guard_tar(tf: tarfile.TarFile) -> None:
+    """Pre-scan a tar's member headers (declared sizes) and refuse a bomb BEFORE extractall."""
+    total = 0
+    for entries, m in enumerate(tf.getmembers(), start=1):
+        if entries > _MAX_UNPACK_ENTRIES:
+            raise _DecompressionBomb(f"tar entry count exceeds {_MAX_UNPACK_ENTRIES}")
+        if m.isfile():
+            total += m.size
+            if total > _MAX_UNPACK_TOTAL_BYTES:
+                raise _DecompressionBomb(
+                    f"tar uncompressed size {total} exceeds {_MAX_UNPACK_TOTAL_BYTES} bytes"
+                )
+
+
+def _bounded_copy(src, out, *, max_bytes: int) -> None:
+    """Copy a decompressed stream with a hard output ceiling (single-member gz/bz2/xz have no
+    trustworthy declared size, so we bound AS WE WRITE and abort the moment the cap is crossed)."""
+    written = 0
+    while chunk := src.read(_UNPACK_COPY_CHUNK):
+        written += len(chunk)
+        if written > max_bytes:
+            raise _DecompressionBomb(f"decompressed stream exceeds {max_bytes} bytes")
+        out.write(chunk)
+
+
+def _verify_tree(root: Path) -> None:
+    """Walk an already-extracted tree (external extractor output) and refuse it if it blew the
+    total-byte or entry-count caps — the post-hoc guard for tools we can't bound mid-run."""
+    total = 0
+    entries = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        entries += len(dirnames) + len(filenames)
+        if entries > _MAX_UNPACK_ENTRIES:
+            raise _DecompressionBomb(f"extracted entry count exceeds {_MAX_UNPACK_ENTRIES}")
+        for fn in filenames:
+            fp = Path(dirpath) / fn
+            if fp.is_symlink():
+                continue
+            try:
+                total += fp.stat().st_size
+            except OSError:
+                continue
+            if total > _MAX_UNPACK_TOTAL_BYTES:
+                raise _DecompressionBomb(
+                    f"extracted size {total} exceeds {_MAX_UNPACK_TOTAL_BYTES} bytes"
+                )
+
+
 #: AppleDouble resource-fork sidecar prefix (DESIGN §9.1 — never flatten these away).
 _APPLEDOUBLE_PREFIX = "._"
 #: Disk-image extensions worth treating as images, not flattening (DESIGN §9.1, partial).
 _DISK_IMAGE_EXTS = (".dmg", ".img", ".hfs", ".iso", ".toast")
+#: AppleDouble / AppleSingle magic (big-endian) — the header that fronts a ``._`` sidecar.
+_APPLEDOUBLE_MAGIC = frozenset({b"\x00\x05\x16\x07", b"\x00\x05\x16\x00"})
+#: AppleDouble entry id for the RESOURCE fork.
+_APPLEDOUBLE_RSRC_ENTRY = 2
+
+
+def _appledouble_rsrc_len(fpath: Path) -> int | None:
+    """Byte length of the RESOURCE fork declared in an AppleDouble/AppleSingle header.
+
+    Returns ``0`` when the ``._`` sidecar carries NO resource fork (a modern-macOS FinderInfo-only
+    artefact), ``>0`` for a genuine classic-Mac resource fork, or ``None`` when the file is not a
+    parseable AppleDouble header (be conservative → the caller treats ``None`` as "not cruft").
+    """
+    try:
+        with open(fpath, "rb") as fh:
+            hdr = fh.read(26)
+            if hdr[:4] not in _APPLEDOUBLE_MAGIC or len(hdr) < 26:
+                return None
+            num = int.from_bytes(hdr[24:26], "big")
+            ents = fh.read(num * 12)
+        for i in range(num):
+            eid, _off, length = struct.unpack_from(">III", ents, i * 12)
+            if eid == _APPLEDOUBLE_RSRC_ENTRY:
+                return length
+        return 0
+    except (OSError, struct.error):
+        return None
+
+
+def _is_macosx_cruft(fpath: Path, rel: str) -> bool:
+    """Whether a fork-carrier is a modern-macOS ZIP artefact rather than classic-Mac evidence.
+
+    macOS's own zip writes AppleDouble ``._`` sidecars under a top-level ``__MACOSX/`` folder that a
+    classic-Mac archive never produces; and a bare ``._`` sidecar whose resource fork is empty is
+    FinderInfo-only cruft. Either → NOT platform evidence. Disk images are always real carriers.
+    """
+    name = Path(rel).name
+    if not name.startswith(_APPLEDOUBLE_PREFIX):
+        return False  # a disk-image carrier (.dmg/.iso/…) is real, never cruft
+    if "__MACOSX" in Path(rel).parts:
+        return True  # the __MACOSX/ folder is emitted only by macOS's zip
+    return _appledouble_rsrc_len(fpath) == 0  # FinderInfo-only sidecar = cruft
 
 
 def _sha256(path: Path) -> str:
@@ -64,10 +203,14 @@ def _extract(archive: Path, dest: Path) -> None:
     """
     if zipfile.is_zipfile(archive):
         with zipfile.ZipFile(archive) as zf:
+            _guard_zip(zf)  # refuse a bomb BEFORE writing any member
             zf.extractall(dest)
         return
     if tarfile.is_tarfile(archive):  # also matches .tar.gz/.tgz/.tar.bz2/.tar.xz
         with tarfile.open(archive) as tf:
+            _guard_tar(
+                tf
+            )  # refuse a bomb BEFORE extractall (filter='data' still refuses traversal)
             tf.extractall(dest, filter="data")
         return
     # Mac archives (StuffIt .sit/.sitx, BinHex .hqx, MacBinary .bin): the stdlib CANNOT open these,
@@ -86,8 +229,24 @@ def _extract(archive: Path, dest: Path) -> None:
         out_name = archive.stem if archive.suffix.lower() in _COMPRESS_SUFFIXES else archive.name
         out_name = out_name or f"{archive.name}.out"
         dest.mkdir(parents=True, exist_ok=True)
-        with opener(archive, "rb") as src, (dest / out_name).open("wb") as out:
-            shutil.copyfileobj(src, out)
+        # Bound the output: a single-member bomb (a few-KB .gz → gigabytes) has no trustworthy
+        # declared size, so cap it relative to the compressed size (ratio) with a sane floor, never
+        # above the absolute total ceiling.
+        try:
+            comp_size = archive.stat().st_size
+        except OSError:
+            comp_size = 0
+        max_out = min(
+            _MAX_UNPACK_TOTAL_BYTES,
+            max(comp_size * _MAX_UNPACK_RATIO, _UNPACK_RATIO_FLOOR_BYTES),
+        )
+        out_path = dest / out_name
+        try:
+            with opener(archive, "rb") as src, out_path.open("wb") as out:
+                _bounded_copy(src, out, max_bytes=max_out)
+        except _DecompressionBomb:
+            out_path.unlink(missing_ok=True)  # drop the partial before propagating
+            raise
         return
     raise ValueError(f"unpack: unsupported archive format for {archive.name!r}")
 
@@ -375,7 +534,28 @@ def _container_extract(archive: Path, dest: Path, route: str) -> None:
     for tools, runner in recipes:
         if all(shutil.which(t) is not None for t in tools):
             dest.mkdir(parents=True, exist_ok=True)
-            runner(archive, dest)
+            # Extract into an isolated staging dir first, VERIFY the tree against the bomb caps, and
+            # only then promote it into ``dest`` — an external CLI (7z/unar/…) can't be bounded
+            # mid-run, so a bomb is caught post-extract and its expanded tree is discarded (never
+            # handed to the pipeline). The staging dir is a sibling of ``dest`` so the promote is a
+            # cheap same-filesystem rename.
+            staging = Path(tempfile.mkdtemp(dir=dest.parent, prefix=f".{archive.name}.x."))
+            try:
+                runner(archive, staging)
+                _verify_tree(staging)
+                for item in staging.iterdir():
+                    # RE-ENTRANT promote: the pipeline re-runs unpack over the same archive each round,
+                    # so ``dest`` may already hold the prior pass's tree. ``shutil.move`` into an existing
+                    # directory NESTS the source inside it (dest/x/x — wrong dest); into an existing file
+                    # it raises. Replace the prior entry first so a second pass overwrites cleanly.
+                    target_path = dest / item.name
+                    if target_path.is_dir() and not target_path.is_symlink():
+                        shutil.rmtree(target_path, ignore_errors=True)
+                    elif target_path.exists() or target_path.is_symlink():
+                        target_path.unlink(missing_ok=True)
+                    shutil.move(str(item), str(target_path))
+            finally:
+                shutil.rmtree(staging, ignore_errors=True)
             return
     wanted = tuple(dict.fromkeys(t for tools, _ in recipes for t in tools))
     raise _ContainerToolMissing(route, wanted)
@@ -434,6 +614,26 @@ def _container_missing_flag(target: str, name: str, exc: _ContainerToolMissing) 
     )
 
 
+def _bomb_flag(target: str, name: str, route: str, reason: str) -> Finding:
+    """A single note for a wrapper refused by the decompression-bomb caps (extraction aborted)."""
+    return Finding(
+        kind="re-deep-read",
+        layer=Layer.HOST,
+        summary=f"{route} {name} not extracted: decompression-bomb guard tripped",
+        detail={
+            "target": name,
+            "status": "flagged",
+            "container": route,
+            "reason": f"refused by unpack size/entry/ratio caps: {reason}",
+            "bomb_guard": True,
+        },
+        evidence=f"unpack: decompression-bomb guard — {reason}",
+        source_tool="unpack (bomb guard)",
+        confidence=Confidence.MEDIUM,
+        target_path=target,
+    )
+
+
 def _container_failed_flag(target: str, name: str, route: str, reason: str) -> Finding:
     """A single low-confidence note for a container whose (present) extractor CLI failed/timed out."""
     return Finding(
@@ -448,6 +648,27 @@ def _container_failed_flag(target: str, name: str, route: str, reason: str) -> F
         },
         evidence=f"unpack: {route} extractor error",
         source_tool="unpack (container seam)",
+        confidence=Confidence.LOW,
+        target_path=target,
+    )
+
+
+def _extract_failed_flag(target: str, name: str, route: str, reason: str) -> Finding:
+    """A single low-confidence note for a stdlib extraction that errored (corrupt/truncated archive,
+    short read, disk-full, EACCES). The partial ``.unpacked`` tree has been discarded — flagged, not
+    silently treated as a complete extraction."""
+    return Finding(
+        kind="re-deep-read",
+        layer=Layer.HOST,
+        summary=f"{name} not extracted: archive read/extraction failed",
+        detail={
+            "target": name,
+            "status": "flagged",
+            "container": route,
+            "reason": f"extraction failed (partial tree discarded): {reason}",
+        },
+        evidence=f"unpack: {route} extraction error",
+        source_tool="unpack (stdlib)",
         confidence=Confidence.LOW,
         target_path=target,
     )
@@ -518,6 +739,15 @@ def unpack(target: str, context: IntakeReport) -> list[Finding]:
             _extract(archive, dest)
         else:
             _container_extract(archive, dest, route)
+    except _DecompressionBomb as exc:
+        # A bomb (huge declared/extracted size, inode flood, or extreme ratio). Discard whatever
+        # partial tree exists so the recursion doesn't treat a half-written .unpacked as complete,
+        # and flag it — never a crash.
+        _log.warning(
+            "unpack: decompression-bomb guard tripped on %s (%s): %s", archive.name, route, exc
+        )
+        shutil.rmtree(dest, ignore_errors=True)
+        return [_bomb_flag(target, archive.name, route, exc.reason)]
     except FileNotFoundError:
         # Mac archive but ``unar`` absent — the classic_mac .sit/.hqx unpack gap. Flag, don't crash.
         _log.warning(
@@ -552,10 +782,19 @@ def unpack(target: str, context: IntakeReport) -> list[Finding]:
                 "corrupt or unsupported Mac archive — manual expansion needed",
             )
         ]
+    except (zipfile.BadZipFile, tarfile.TarError, EOFError, OSError) as exc:
+        # An extraction-TIME failure from the stdlib path (corrupt/truncated zip-tar, short read,
+        # disk-full, EACCES) — previously UNCAUGHT: it crashed the static pass, or left a HALF-written
+        # ``.unpacked`` that the graph builder / a later pass treats as a COMPLETE extraction. Discard the
+        # partial tree (like the bomb guard) and degrade to a flagged note. (FileNotFoundError — the
+        # unar-absent case — is an OSError subclass but handled by its own clause above, which wins.)
+        _log.warning("unpack: extraction failed on %s (%s): %s", archive.name, route, exc)
+        shutil.rmtree(dest, ignore_errors=True)
+        return [_extract_failed_flag(target, archive.name, route, str(exc))]
 
     findings: list[Finding] = []
     member_count = 0
-    fork_carriers: list[str] = []
+    fork_carriers: list[tuple[str, bool]] = []  # (rel, is_macosx_cruft)
 
     for root, _dirs, files in os.walk(dest):
         for fname in files:
@@ -563,7 +802,7 @@ def unpack(target: str, context: IntakeReport) -> list[Finding]:
             fpath = Path(root) / fname
             rel = fpath.relative_to(dest).as_posix()
             if fname.startswith(_APPLEDOUBLE_PREFIX) or fpath.suffix.lower() in _DISK_IMAGE_EXTS:
-                fork_carriers.append(rel)
+                fork_carriers.append((rel, _is_macosx_cruft(fpath, rel)))
 
     _log.info(
         "unpack: %s (%s) → %d member(s), %d fork-carrier(s)",
@@ -596,14 +835,27 @@ def unpack(target: str, context: IntakeReport) -> list[Finding]:
         )
     )
 
-    for carrier in fork_carriers:
+    for carrier, is_cruft in fork_carriers:
+        kind = (
+            "macosx-zip-cruft (FinderInfo-only ._ sidecar)"
+            if is_cruft
+            else "resource-fork / disk-image carrier"
+        )
+        evidence = (
+            "modern-macOS ZIP artefact (__MACOSX/ or empty-resource-fork ._ sidecar) — recorded, "
+            "NOT classic-Mac platform evidence"
+            if is_cruft
+            else "AppleDouble sidecar or disk-image extension — do not flatten (DESIGN §9.1)"
+        )
         findings.append(
             Finding(
                 kind="fork-carrier",
                 layer=Layer.HOST,
-                summary=f"resource-fork / disk-image carrier: {carrier}",
-                detail={"path": carrier},
-                evidence="AppleDouble sidecar or disk-image extension — do not flatten (DESIGN §9.1)",
+                summary=f"{kind}: {carrier}",
+                # ``macosx_cruft`` lets the classic-Mac platform heuristic (graph._classic_mac_evidence)
+                # skip modern-zip sidecars instead of forcing a mac-os-9 base VM on a non-Mac work.
+                detail={"path": carrier, "macosx_cruft": is_cruft},
+                evidence=evidence,
                 source_tool=src_tool,
                 target_path=carrier,
             )

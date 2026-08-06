@@ -29,8 +29,11 @@ tika_url = "http://localhost:9998"
 # jhove_url = "http://localhost:9997"
 # pyghidra_mcp_url = "http://localhost:8765"   # Ghidra (native PE/ELF/Mach-O); adapter appends /mcp/
 # radare2_mcp_url = "http://localhost:8766"
-# java_deep_read_container = "artwork-autopsy-java-deep-read"       # JADX + jdeps (Java/.jar)
-# director_deep_read_container = "artwork-autopsy-director-deep-read"  # ProjectorRays (Director/.dir)
+# Runtime deep-read side-cars — OpenAPI HTTP (POST artifact, get decompiled tree; no docker exec).
+# director_deep_read_url = "http://director-deep-read:8000"  # ProjectorRays (Director/.dir)
+# flash_deep_read_url    = "http://flash-deep-read:8000"     # JPEXS FFDec (.swf)
+# dotnet_deep_read_url   = "http://dotnet-deep-read:8000"    # ilspycmd (.NET IL → C#)
+# java_deep_read_url     = "http://java-deep-read:8000"      # jdeps + CFR/Vineflower/Procyon/jadx
 
 [budgets]
 max_rounds = 3

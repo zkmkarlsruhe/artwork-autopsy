@@ -110,6 +110,10 @@ def supervise(
     owner = claimed.get("claimed_by")
     if owner:
         child_env["AUTOPSY_CLAIM_OWNER"] = str(owner)
+        # Also forward the ATTEMPT: the child gates its store transitions on the full claim identity
+        # (owner + attempt), so a prior orphaned attempt under the same runner id can't overwrite the
+        # row this attempt now owns.
+        child_env["AUTOPSY_CLAIM_ATTEMPT"] = str(claimed["attempt"])
     proc = subprocess.Popen(  # our own CLI, no shell, fixed argv
         child_argv(job_id),
         stderr=subprocess.PIPE,

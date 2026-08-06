@@ -29,7 +29,11 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from autopsy.domain.model import Confidence, Layer
+# Enums from the TRUE leaf (autopsy.domain.enums), NOT the ``domain.model`` package: importing the
+# package runs its __init__ (-> model.report -> behavior_map), which, when behavior_map is the first
+# module imported in this cluster, re-enters a half-built package and fails. The leaf has empty
+# parents, so this is import-order-independent.
+from autopsy.domain.enums import Confidence, Layer
 
 # ---------------------------------------------------------------------------
 # Node + edge vocabulary (understand-layer design)
@@ -48,6 +52,9 @@ class BehaviorNodeKind(StrEnum):
     EXTERNAL_SERVICE = "external-service"  # a named external service/backend behind an endpoint
     RUNTIME_DEPENDENCY = "runtime-dependency"  # a runtime/interpreter/lib the work needs to run
     STATE_STORE = "state-store"  # a config/params/data member the work reads or writes
+    ANNOTATION = (
+        "annotation"  # the ARTIST's own note/description about a component (art-historian layer)
+    )
 
 
 class BehaviorRelation(StrEnum):
@@ -58,8 +65,12 @@ class BehaviorRelation(StrEnum):
     RENDERS = "renders"  # a component renders a media-asset / output
     DEPENDS_ON = "depends-on"  # a component depends on a runtime-dependency
     TALKS_TO = "talks-to"  # a component talks to a network-endpoint / external-service
+    BUNDLES = "bundles"  # the WORK ships this member in its archive — CONTAINMENT (a fact, not a
+    # behavioural claim): used only when no evidence-backed behavioural edge exists, so a
+    # bundled-but-runtime-loaded asset is honestly attached without a false "renders" claim.
     TRIGGERED_BY = "triggered-by"  # a behavior is triggered by an input/event
     WRITES = "writes"  # a component writes a state-store
+    DESCRIBES = "describes"  # an annotation (the artist's note) describes a component/behavior
 
 
 class Provenance(BaseModel):
@@ -152,6 +163,7 @@ _KIND_RANK: dict[BehaviorNodeKind, int] = {
     BehaviorNodeKind.NETWORK_ENDPOINT: 4,
     BehaviorNodeKind.MEDIA_ASSET: 3,
     BehaviorNodeKind.STATE_STORE: 2,
+    BehaviorNodeKind.ANNOTATION: 1,  # lowest — an annotation never overrides a real member's kind
 }
 
 

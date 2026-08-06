@@ -1,0 +1,107 @@
+/* artwork-autopsy interactive graph viewer — self-contained styling (skeleton). */
+:root {
+  --fg-bg: #0b1020;
+  --fg-panel: #121a2e;
+  --fg-panel-2: #0f1626;
+  --fg-ink: #e6ebf5;
+  --fg-muted: #8b97b0;
+  --fg-line: #24304a;
+  --fg-accent: #ffd166;
+}
+* { box-sizing: border-box; }
+body.fg-body {
+  margin: 0; background: var(--fg-bg); color: var(--fg-ink);
+  font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+.fg-shell { display: grid; grid-template-columns: 280px 1fr 300px; height: 100vh; }
+.fg-shell > * { min-width: 0; min-height: 0; }
+
+.fg-side {
+  background: var(--fg-panel); border-right: 1px solid var(--fg-line);
+  overflow-y: auto; padding: 14px;
+}
+.fg-side.right { border-right: none; border-left: 1px solid var(--fg-line); }
+.fg-title { font-size: 15px; font-weight: 650; margin: 0 0 2px; }
+.fg-sub { color: var(--fg-muted); margin: 0 0 14px; font-size: 12px; }
+.fg-count { color: var(--fg-accent); font-variant-numeric: tabular-nums; }
+
+.fg-group { margin-bottom: 16px; }
+.fg-group-title {
+  text-transform: uppercase; letter-spacing: .06em; font-size: 10.5px;
+  color: var(--fg-muted); margin-bottom: 6px;
+}
+.fg-chip {
+  display: inline-block; margin: 0 4px 4px 0; padding: 2px 8px; cursor: pointer;
+  border: 1px solid var(--fg-line); border-radius: 999px; background: transparent;
+  color: var(--fg-muted); font-size: 11.5px; opacity: .45; transition: opacity .1s;
+}
+.fg-chip.on { opacity: 1; }
+.fg-empty { color: var(--fg-muted); }
+
+.fg-btn, .fg-chip { font-family: inherit; }
+.fg-btn {
+  display: inline-block; margin: 0 4px 6px 0; padding: 4px 10px; cursor: pointer;
+  border: 1px solid var(--fg-line); border-radius: 6px; background: var(--fg-panel-2);
+  color: var(--fg-ink); font-size: 12px;
+}
+.fg-btn:hover { border-color: var(--fg-accent); }
+.fg-btn.on { border-color: var(--fg-accent); color: var(--fg-accent); }
+
+.fg-center { position: relative; }
+#fg-host, .fg-canvas { position: absolute; inset: 0; }
+.fg-status {
+  position: absolute; left: 12px; bottom: 12px; z-index: 5;
+  background: rgba(10,14,26,.82); border: 1px solid var(--fg-line);
+  padding: 4px 10px; border-radius: 6px; color: var(--fg-accent);
+  max-width: 70%; pointer-events: none;
+}
+.fg-help {
+  position: absolute; right: 12px; top: 12px; z-index: 5; color: var(--fg-muted);
+  background: rgba(10,14,26,.82); border: 1px solid var(--fg-line);
+  padding: 6px 10px; border-radius: 6px; font-size: 11.5px; max-width: 260px;
+}
+
+#fg-detail h4 { margin: 4px 0; font-size: 13.5px; }
+#fg-detail code { color: var(--fg-muted); word-break: break-all; font-size: 11px; }
+#fg-detail dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; margin: 10px 0 0; }
+#fg-detail dt { color: var(--fg-muted); }
+#fg-detail dd { margin: 0; word-break: break-word; }
+
+#fg-detail .fg-kindtag { font-weight: 600; margin: 2px 0 10px; }
+#fg-detail .fg-outs { margin: 4px 0 0; padding-left: 16px; }
+#fg-detail .fg-outs li { margin: 2px 0; color: var(--fg-muted); }
+#fg-detail .fg-outs b { color: var(--fg-ink); }
+
+/* ---- node-editor (Drawflow) surface ---- */
+#fg-host { overflow: hidden; }
+.flow-canvas { position: absolute; inset: 0; background:
+  radial-gradient(circle at 1px 1px, rgba(120,140,180,.10) 1px, transparent 0) 0 0 / 22px 22px, var(--fg-bg); }
+.drawflow, .parent-drawflow { width: 100%; height: 100%; }
+
+/* the box itself */
+.flow-df-node .drawflow-node,
+.flow-df-node { background: transparent !important; border: 0 !important; padding: 0 !important;
+  box-shadow: none !important; width: 210px !important; }
+.flow-node { width: 210px; border: 1.5px solid #64748b; border-radius: 9px;
+  background: var(--fg-panel); overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,.35); }
+.flow-node__hd { display: flex; align-items: center; gap: 6px; padding: 4px 8px;
+  color: #0b1020; font-weight: 650; font-size: 11px; letter-spacing: .02em; }
+.flow-node__ic { font-size: 12px; }
+.flow-node__kind { flex: 1; text-transform: uppercase; }
+.flow-node__more { border: 0; border-radius: 5px; cursor: pointer; font-weight: 700;
+  background: rgba(11,16,32,.28); color: #0b1020; padding: 0 7px; font-size: 12px; line-height: 18px; }
+.flow-node__more.open { background: rgba(11,16,32,.18); }
+.flow-node__ttl { padding: 7px 9px; font-size: 12.5px; color: var(--fg-ink);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Drawflow ports: small, muted (view-only, not for wiring by hand) */
+.flow-df-node .input, .flow-df-node .output {
+  width: 9px; height: 9px; background: #223; border: 2px solid #64748b; }
+.drawflow .connection .main-path { stroke: #55617e; stroke-width: 2px; }
+.drawflow .connection .main-path:hover { stroke: var(--fg-accent); }
+
+/* edge labels: divs inside precanvas (inherit its transform), centred on the wire midpoint */
+.flow-elabel { position: absolute; transform: translate(-50%, -50%); white-space: nowrap;
+  pointer-events: none; z-index: 6; background: rgba(11,16,32,.92);
+  border: 1px solid var(--fg-line); color: #c3d0e8;
+  font-size: 11px; padding: 1px 6px; border-radius: 5px; }

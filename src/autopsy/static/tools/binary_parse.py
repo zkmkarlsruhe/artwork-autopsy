@@ -5,15 +5,15 @@ as ``dependency`` ``Finding`` objects that feed the **guest-layer dependency gra
 ``layers.guest.dependency_graph``). ``layer = Layer.GUEST`` — a binary's libraries are the
 guest-layer "what must be present to launch" question (DESIGN §1B).
 
-PARSE, NEVER EXECUTE (DESIGN §2.2 / §4): we read the PE/ELF structure with ``pefile`` (declared
-dep) and, when importable, ``LIEF``. We NEVER run the artwork, its installers, or ``ldd`` (which
-invokes the loader). Dependencies come from the import tables / ``DT_NEEDED`` entries only.
+PARSE, NEVER EXECUTE (DESIGN §2.2 / §4): we read the PE/ELF/Mach-O structure with ``LIEF`` (declared
+dep). We NEVER run the artwork, its installers, or ``ldd`` (which invokes the loader). Dependencies
+come from the import tables / ``DT_NEEDED`` entries only.
 
-  - PE   (``pefile``, always available): imported DLLs + functions, exported names, linker version
-           + ``Subsystem`` / ``is_dotnet`` hints.
-  - ELF/Mach-O/other (``LIEF``, optional): linked libraries (``DT_NEEDED`` sonames), imported +
-           exported symbols. If LIEF is not installed, ELF parsing is skipped gracefully (the
-           ``entry_point`` tool still reads ``e_entry`` from the raw header without LIEF).
+  - PE   (``LIEF``): imported DLLs + functions, exported names, linker version + ``Subsystem`` /
+           ``is_dotnet`` (CLR data-directory 14) hints.
+  - ELF/Mach-O/other (``LIEF``): linked libraries (``DT_NEEDED`` sonames), imported + exported
+           symbols. If LIEF is not installed, parsing is skipped gracefully (the ``entry_point``
+           tool still reads ``e_entry`` from the raw ELF header without LIEF).
 
 The dependency Findings carry the depending member as ``detail['from']`` and the required libs as
 ``detail['needs']`` — exactly the shape ``Dependency`` (the guest-layer graph edge) consumes.
@@ -21,6 +21,7 @@ The dependency Findings carry the depending member as ``detail['from']`` and the
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 
 from autopsy.domain.model import (
@@ -43,50 +44,96 @@ _MACHO_MAGICS = (
 
 
 # ---------------------------------------------------------------------------
-# PE — pefile (declared dependency; always parsed)
+# PE — LIEF (declared dependency; always parsed)
 # ---------------------------------------------------------------------------
+
+#: VERSIONINFO string-table keys worth surfacing — the human-readable identity of a PE (a self-
+#: describing "Unity playback engine" / "Unity Crash Handler" / vendor name). The commodity-vs-work
+#: judge reads these as the strongest signal: a stock runtime DLL names its vendor (Unity/Mono/
+#: Newtonsoft), an authored assembly does not.
+_VERSION_KEYS = (
+    "CompanyName",
+    "ProductName",
+    "FileDescription",
+    "OriginalFilename",
+    "LegalCopyright",
+)
+
+
+def _version_strings(pe: object) -> dict[str, str]:
+    """VERSIONINFO string values by a version-agnostic UTF-16LE scan of the ``.rsrc`` section (LIEF
+    1.0 dropped the old ``resources_manager.version`` API — it returns an empty list). Bounded to the
+    resource section content already parsed by LIEF (no extra file read). Parse-never-execute."""
+    try:
+        section = pe.get_section(".rsrc")  # type: ignore[attr-defined]
+        data = bytes(section.content) if section is not None else b""
+    except Exception:
+        return {}
+    out: dict[str, str] = {}
+    for key in _VERSION_KEYS:
+        kb = key.encode("utf-16-le")
+        i = data.find(kb)
+        while i >= 0 and i % 2:  # UTF-16LE alignment: a match at an ODD byte offset is coincidental
+            i = data.find(kb, i + 1)
+        if i < 0:
+            continue
+        j = i + len(kb)
+        # Skip the key's null terminator + at most one WORD of 32-bit alignment padding — NOT
+        # unbounded: an EMPTY value (wValueLength=0) would otherwise skip into the next String struct
+        # and read the FOLLOWING field's key as this value.
+        pad = 0
+        while j < len(data) - 2 and data[j : j + 2] == b"\x00\x00" and pad < 2:
+            j += 2
+            pad += 1
+        end = j
+        while end < len(data) - 2 and data[end : end + 2] != b"\x00\x00":
+            end += 2
+        val = data[j:end].decode("utf-16-le", "ignore").strip()
+        if val and val.isprintable() and len(val) < 200 and val not in _VERSION_KEYS:
+            out[key] = val
+    return out
 
 
 def _parse_pe(path: Path, rel: str) -> list[Finding]:
-    """Imports / exports / linker + subsystem hints for a PE binary (parse-only)."""
+    """Imports / exports / linker + subsystem hints for a PE binary (parse-only, via LIEF)."""
     try:
-        import pefile  # declared dependency
+        import lief  # declared dependency
     except ImportError:
         return []
+    lief.logging.disable()  # LIEF's per-parse stderr warnings are noise here
     try:
-        pe = pefile.PE(str(path), fast_load=False)
-    except (pefile.PEFormatError, OSError):
+        pe = lief.PE.parse(str(path))
+    except Exception:  # LIEF raises a variety of parse errors on a malformed PE
+        return []
+    if pe is None:
         return []
 
     findings: list[Finding] = []
+    # Import table: {DLL name -> [named imported functions]} (ordinal-only imports carry no name).
+    imports: dict[str, list[str]] = {}
+    for entry in getattr(pe, "imports", []) or []:
+        dll = str(getattr(entry, "name", "") or "")
+        funcs = [str(imp.name) for imp in getattr(entry, "entries", []) or [] if imp.name]
+        imports[dll] = funcs
+
+    exports = [str(fn.name) for fn in getattr(pe, "exported_functions", []) or [] if fn.name]
+
+    opt = getattr(pe, "optional_header", None)
+    subsystem = int(opt.subsystem) if opt is not None else None
+    linker = f"{opt.major_linker_version}.{opt.minor_linker_version}" if opt is not None else None
+    # COM descriptor / CLR runtime header (data directory index 14) present → a managed .NET PE.
+    dirs = list(getattr(pe, "data_directories", []) or [])
+    is_dotnet = bool(len(dirs) > 14 and getattr(dirs[14], "rva", 0))
+    machine = int(pe.header.machine) if getattr(pe, "header", None) is not None else None
+    is_dll = False
+    if getattr(pe, "header", None) is not None:
+        with contextlib.suppress(Exception):
+            is_dll = bool(pe.header.has_characteristic(lief.PE.Header.CHARACTERISTICS.DLL))
+    version = _version_strings(pe)
     try:
-        imports: dict[str, list[str]] = {}
-        for entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []) or []:
-            dll = (entry.dll or b"").decode("ascii", errors="replace")
-            funcs = [
-                imp.name.decode("ascii", errors="replace")
-                for imp in entry.imports
-                if imp.name is not None
-            ]
-            imports[dll] = funcs
-
-        exports = [
-            exp.name.decode("ascii", errors="replace")
-            for exp in getattr(getattr(pe, "DIRECTORY_ENTRY_EXPORT", None), "symbols", []) or []
-            if getattr(exp, "name", None)
-        ]
-
-        opt = getattr(pe, "OPTIONAL_HEADER", None)
-        subsystem = opt.Subsystem if opt is not None else None
-        linker = f"{opt.MajorLinkerVersion}.{opt.MinorLinkerVersion}" if opt is not None else None
-        is_dotnet = bool(
-            opt is not None
-            and len(opt.DATA_DIRECTORY) > 14
-            and opt.DATA_DIRECTORY[14].VirtualAddress  # COM descriptor dir = .NET
-        )
-        machine = getattr(getattr(pe, "FILE_HEADER", None), "Machine", None)
-    finally:
-        pe.close()
+        size = path.stat().st_size
+    except OSError:
+        size = None
 
     if imports:
         findings.append(
@@ -101,7 +148,7 @@ def _parse_pe(path: Path, rel: str) -> list[Finding]:
                     "format": "pe",
                 },
                 evidence=f"PE import table: {', '.join(sorted(imports))}",
-                source_tool="pefile",
+                source_tool="lief",
                 confidence=Confidence.HIGH,
                 target_path=rel,
             )
@@ -114,7 +161,7 @@ def _parse_pe(path: Path, rel: str) -> list[Finding]:
                 summary=f"{rel}: exports {len(exports)} symbol(s)",
                 detail={"from": rel, "exports": sorted(exports), "format": "pe"},
                 evidence=f"PE export table ({len(exports)} symbols)",
-                source_tool="pefile",
+                source_tool="lief",
                 confidence=Confidence.HIGH,
                 target_path=rel,
             )
@@ -131,9 +178,12 @@ def _parse_pe(path: Path, rel: str) -> list[Finding]:
                 "subsystem": subsystem,
                 "machine": machine,
                 "is_dotnet": is_dotnet,
+                "is_dll": is_dll,
+                "size": size,
+                "version": version,  # VERSIONINFO string table (may be {}); the identity signal
             },
             evidence=f"PE OPTIONAL_HEADER: linker={linker}, subsystem={subsystem}, dotnet={is_dotnet}",
-            source_tool="pefile",
+            source_tool="lief",
             confidence=Confidence.HIGH,
             target_path=rel,
         )
@@ -236,8 +286,8 @@ def _classify(path: Path) -> str | None:
 def binary_parse(target: str, context: IntakeReport) -> list[Finding]:
     """Parse ``target`` (an executable) and return its dependency / export / toolchain Findings.
 
-    NEVER executes anything (DESIGN §2.2). PE via ``pefile`` (always); ELF/Mach-O via ``LIEF`` when
-    importable (skipped gracefully otherwise). Returns ``[]`` for a non-binary or unparseable file.
+    NEVER executes anything (DESIGN §2.2). PE and ELF/Mach-O both via ``LIEF`` when importable
+    (skipped gracefully otherwise). Returns ``[]`` for a non-binary or unparseable file.
     """
     path = Path(target)
     if not path.is_file():

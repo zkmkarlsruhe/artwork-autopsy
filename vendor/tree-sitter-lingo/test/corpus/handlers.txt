@@ -1,0 +1,72 @@
+================================================================================
+handler with me + comma args
+================================================================================
+
+on new me, tURL, tNumImages
+  pUrl = tURL
+end
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (handler
+    name: (identifier)
+    parameters: (parameters
+      (identifier)
+      (identifier)
+      (identifier))
+    body: (assignment
+      left: (identifier)
+      right: (identifier))))
+
+================================================================================
+handler no args, end with name, comment
+================================================================================
+
+on startMovie
+  -- boot the piece
+  go to frame 1
+end startMovie
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (handler
+    name: (identifier)
+    body: (go_statement
+      target: (reference
+        (identifier)
+        from: (integer)))
+    end_name: (identifier)))
+
+================================================================================
+event handlers are triggers
+================================================================================
+
+on mouseUp me
+  gotoNetPage "http://example.com/x.html"
+end
+
+on exitFrame me
+  go to the frame
+end
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (handler
+    name: (identifier)
+    parameters: (parameters
+      (identifier))
+    body: (command
+      name: (identifier)
+      arguments: (command_arguments
+        (string))))
+  (handler
+    name: (identifier)
+    parameters: (parameters
+      (identifier))
+    body: (go_statement
+      target: (the_expression
+        property: (the_property
+          (identifier))))))

@@ -1,0 +1,112 @@
+# artwork-autopsy — ZKM fleet deploy (SOURCE OF TRUTH; CI copies this into the gitops repo and pins
+# each image tag to the built CALVER, then Portainer redeploys). pg-orchestrator: db + api + runner
+# + 5 OpenAPI deep-read side-cars. The runner reaches every side-car over HTTP (POST an artifact, get
+# the decompiled tree back) — NO docker exec, NO shared mount, NO docker.sock. Env-specific values
+# (LLM key, drives root) come from the gitops repo's .env, which CI never touches.
+name: vmctl-autopsy
+
+services:
+  db:
+    image: harbor.zkm.de/dockerhub-cache/library/postgres:17-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
+    environment:
+      POSTGRES_USER: autopsy
+      POSTGRES_PASSWORD: autopsy
+      POSTGRES_DB: autopsy
+    volumes:
+      - autopsy-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U autopsy -d autopsy"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    networks: [autopsy]
+    restart: unless-stopped
+
+  api:
+    image: harbor.zkm.de/mutech/artwork-autopsy:latest
+    command: uvicorn autopsy.api:create_app --factory --host 0.0.0.0 --port 8000
+    env_file: .env
+    environment:
+      AUTOPSY_JOBSTORE__DATABASE_URL: postgresql://autopsy:autopsy@db:5432/autopsy
+      # Drive backend: one per-artwork drive per job under /drives (the vmctl artwork-drive
+      # integration — rvmc's /analysis/start POSTs /jobs/drive here).
+      AUTOPSY_STORAGE__BACKEND: drive
+      AUTOPSY_STORAGE__ROOT: /drives
+      AUTOPSY_LLM__BASE_URL: http://litellm:4000/v1
+      AUTOPSY_LLM__API_KEY: ${AUTOPSY_LLM_KEY:-sk-nokey}
+      AUTOPSY_WEB_UI__ENABLED: "true"
+      AUTOPSY_LOG_LEVEL: ${AUTOPSY_LOG_LEVEL:-warning}
+    # Publish the API on the host loopback so the host-side rvmc reaches it at its configured
+    # RVMC_AUTOPSY_URL=http://127.0.0.1:8100 (the /analysis/start -> /jobs/drive dispatch).
+    ports:
+      - "127.0.0.1:8100:8000"
+    volumes:
+      - autopsy-state:/state
+      - ${AUTOPSY_DRIVES_ROOT}:/drives
+    depends_on:
+      db: {condition: service_healthy}
+    networks: [autopsy, vmctl-ingress]
+    restart: unless-stopped
+
+  runner:
+    image: harbor.zkm.de/mutech/artwork-autopsy:latest
+    command: autopsy runner
+    env_file: .env
+    environment:
+      AUTOPSY_JOBSTORE__DATABASE_URL: postgresql://autopsy:autopsy@db:5432/autopsy
+      AUTOPSY_STORAGE__BACKEND: drive
+      AUTOPSY_STORAGE__ROOT: /drives
+      AUTOPSY_LLM__BASE_URL: http://litellm:4000/v1
+      AUTOPSY_LLM__API_KEY: ${AUTOPSY_LLM_KEY:-sk-nokey}
+      AUTOPSY_LOG_LEVEL: ${AUTOPSY_LOG_LEVEL:-warning}
+      # RE deep-read side-cars — OpenAPI HTTP (POST the artifact, get the decompiled tree back). No
+      # docker exec, no shared mount: the runner POSTs bytes and writes the returned tree under /drives.
+      AUTOPSY_SIDECARS__DIRECTOR_DEEP_READ_URL: http://director-deep-read:8000
+      AUTOPSY_SIDECARS__FLASH_DEEP_READ_URL: http://flash-deep-read:8000
+      AUTOPSY_SIDECARS__DOTNET_DEEP_READ_URL: http://dotnet-deep-read:8000
+      AUTOPSY_SIDECARS__JAVA_DEEP_READ_URL: http://java-deep-read:8000
+      AUTOPSY_SIDECARS__UNITY_DEEP_READ_URL: http://unity-deep-read:8000
+    volumes:
+      - autopsy-state:/state
+      - ${AUTOPSY_DRIVES_ROOT}:/drives
+    depends_on:
+      db: {condition: service_healthy}
+    networks: [autopsy, vmctl-ingress]
+    restart: unless-stopped
+
+  # --- OpenAPI deep-read side-cars (stateless; POST an artifact, get the decompiled tree as a tar) --
+  # Each fronts its decompiler with docker/sidecar_server.py (uvicorn on :8000). No volumes, no
+  # docker.sock — the runner reaches them by service name over the `autopsy` network.
+  director-deep-read:  # ProjectorRays — Director/Shockwave Lingo (.dir/.dcr/.dxr)
+    image: harbor.zkm.de/mutech/artwork-autopsy-director-deep-read:latest
+    networks: [autopsy]
+    restart: unless-stopped
+
+  flash-deep-read:  # JPEXS FFDec — ActionScript (.swf)
+    image: harbor.zkm.de/mutech/artwork-autopsy-flash-deep-read:latest
+    networks: [autopsy]
+    restart: unless-stopped
+
+  dotnet-deep-read:  # ilspycmd — IL -> C# (.NET managed PE)
+    image: harbor.zkm.de/mutech/artwork-autopsy-dotnet-deep-read:latest
+    networks: [autopsy]
+    restart: unless-stopped
+
+  java-deep-read:  # jdeps + CFR/Vineflower/Procyon/jadx/Krakatau (.jar/.class)
+    image: harbor.zkm.de/mutech/artwork-autopsy-java-deep-read:latest
+    networks: [autopsy]
+    restart: unless-stopped
+
+  unity-deep-read:  # AssetRipper — Unity bundle asset/script export (tar-input)
+    image: harbor.zkm.de/mutech/artwork-autopsy-unity-deep-read:latest
+    networks: [autopsy]
+    restart: unless-stopped
+
+volumes:
+  autopsy-pgdata:
+  autopsy-state:
+
+networks:
+  autopsy:
+  vmctl-ingress:
+    external: true

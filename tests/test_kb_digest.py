@@ -3,12 +3,12 @@ bundle's KB is tens of MB and blew the model TPM/context limit on the fast tier)
 
 from __future__ import annotations
 
-from autopsy.domain.model import Finding, IntakeReport, Layer, SourceInfo
-from autopsy.reason.pydanticai import (
+from autopsy.ai.pydanticai import (
     _CLASSIFY_DIGEST_CHARS,
     _MAX_DIGEST_CHARS,
     _bounded_digest,
 )
+from autopsy.domain.model import Finding, IntakeReport, Layer, SourceInfo
 
 
 def _bloated_kb() -> IntakeReport:

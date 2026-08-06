@@ -28,6 +28,45 @@ from autopsy.domain.model import (
 from autopsy.domain.runtime_graph import EdgeRelation, NodeRole, RunGraph
 
 
+def test_add_reads_edges_token_decomposition_matches_boundary_semantics() -> None:
+    """The reads pass scans each blob ONCE into filename tokens and looks them up in a pre-built
+    basename index (O(members x text), not the old O(members^2 x text) per-member re.search that
+    stalled surface-browser's 2154-member bundle). This pins the boundary semantics the token
+    decomposition must reproduce exactly."""
+    from autopsy.domain.graph import _add_reads_edges, _build_reads_basename_index
+
+    members = [
+        "app/play.exe",
+        "app/params208.txt",
+        "app/config.txt",
+        "movie/front.dir",  # scene doc -> NAVIGATES, not READS
+        "app/other.dat",
+        "app/play.exe.bak",  # shares basename prefix but its own basename differs
+    ]
+    index = _build_reads_basename_index(members)
+    g = RunGraph()
+    for m in members:
+        g.upsert(m, NodeRole.ASSET)
+
+    blob = (
+        "loads params208.txt at boot; reads config.txt.bak for overrides; "
+        "boot movie is front.dir. xparams208.txt is unrelated. play.exe self-ref ignored."
+    )
+    _add_reads_edges(g, "app/play.exe", blob, index)
+    reads = {e.dst for e in g.edges if e.relation is EdgeRelation.READS}
+    navs = {e.dst for e in g.edges if e.relation is EdgeRelation.NAVIGATES}
+
+    assert "app/params208.txt" in reads  # plain whole-token filename reference
+    assert "app/config.txt" in reads  # dot-prefix: 'config.txt' inside token 'config.txt.bak'
+    assert "movie/front.dir" in navs  # scene doc routed to NAVIGATES
+    assert "app/other.dat" not in reads  # never mentioned
+    assert "app/play.exe.bak" not in reads  # its basename ('play.exe.bak') never appears as a token
+    # the source's own basename ('play.exe') is skipped, not self-linked
+    assert "app/play.exe" not in reads and "app/play.exe" not in navs
+    # exactly one edge per resolved target (dedup across repeated mentions)
+    assert len([e for e in g.edges if e.dst == "app/params208.txt"]) == 1
+
+
 def test_is_cruft_member_filters_os_junk_and_own_outputs_but_keeps_real_members() -> None:
     """Cruft/own-output are dropped from the member scan; a bundle's real files (incl. its OWN
     manifest.json) are kept — the fix for the report.html/:Zone.Identifier graph contamination."""
@@ -59,6 +98,28 @@ def _synthetic_tree(tmp_path: Path) -> Path:
     # The config: full text holds the endpoint (a connects edge target).
     (app / "params208.txt").write_text("http://192.168.122.1/?query=\n0\n19.0\n")
     return tmp_path
+
+
+def test_builder_stamps_content_digest_identical_and_different(tmp_path: Path) -> None:
+    """Every member node carries a sha256 of its bytes: byte-identical copies share a digest,
+    same-name-but-different-bytes files do not (the input to the report graph's dedup)."""
+    unpacked = tmp_path / "a.zip.unpacked"
+    (unpacked / "dirA").mkdir(parents=True)
+    (unpacked / "dirB").mkdir(parents=True)
+    (unpacked / "dirC").mkdir(parents=True)
+    # dirA/patch.txt and dirB/patch.txt are byte-identical copies; dirC/patch.txt differs.
+    (unpacked / "dirA" / "patch.txt").write_text("same bytes")
+    (unpacked / "dirB" / "patch.txt").write_text("same bytes")
+    (unpacked / "dirC" / "patch.txt").write_text("DIFFERENT bytes")
+    graph = build_run_graph(_kb(), tmp_path)
+
+    a = graph.get("dirA/patch.txt")
+    b = graph.get("dirB/patch.txt")
+    c = graph.get("dirC/patch.txt")
+    assert a is not None and b is not None and c is not None
+    assert a.digest and len(a.digest) == 64  # sha256 hex
+    assert a.digest == b.digest  # identical copies -> same digest (fold)
+    assert a.digest != c.digest  # different bytes -> different digest (keep as versions)
 
 
 def test_builder_links_exe_reads_config_and_surfaces_endpoint(tmp_path: Path) -> None:
@@ -148,7 +209,9 @@ def test_page_graph_from_frameset_tree(tmp_path: Path) -> None:
     assert "gone.html" in (idxn.detail.get("missing_local_refs") or [])
     assert idxn.incomplete
     # page edges are DECLARED facts (tier 1), not tier-3 basename guesses.
-    page_edges = [e for e in graph.edges if e.relation in (EdgeRelation.INCLUDES, EdgeRelation.LINKS)]
+    page_edges = [
+        e for e in graph.edges if e.relation in (EdgeRelation.INCLUDES, EdgeRelation.LINKS)
+    ]
     assert page_edges and all(e.confidence_tier == 1 for e in page_edges)
     # the EXTERNAL <a href> is NOT a page edge (it surfaces as a network node instead).
     assert not any(d.startswith("http") for _, d in inc | links)
@@ -219,7 +282,9 @@ def test_file_reference_findings_become_reads_edges(tmp_path: Path) -> None:
     )
     graph = build_run_graph(kb, tmp_path)
     reads = [e for e in graph.edges if e.relation is EdgeRelation.READS]
-    edge = next((e for e in reads if e.src == "movie/start.dir" and e.dst == "movie/extra.cst"), None)
+    edge = next(
+        (e for e in reads if e.src == "movie/start.dir" and e.dst == "movie/extra.cst"), None
+    )
     assert edge is not None, reads
     assert edge.confidence_tier == 1  # a declared decompiled reference, not a heuristic byte-match
     # the folded edge pulls the external cast into the launch closure — it is NOT an orphan.
@@ -248,21 +313,27 @@ def test_file_reference_to_a_scene_movie_folds_into_navigates(tmp_path: Path) ->
             kind="file-reference",
             layer=Layer.GUEST,
             summary="start.dir go to movie level2.dxr + reads art.cst",
-            detail={"from": "movie/start.dir", "references": ["level2.dxr", "art.cst"], "via": "lingo"},
+            detail={
+                "from": "movie/start.dir",
+                "references": ["level2.dxr", "art.cst"],
+                "via": "lingo",
+            },
             evidence="ProjectorRays Lingo",
             source_tool="director",
         )
     )
     graph = build_run_graph(kb, tmp_path)
     nav = next(
-        (e for e in graph.edges
-         if e.relation is EdgeRelation.NAVIGATES and e.dst == "movie/level2.dxr"), None
+        (
+            e
+            for e in graph.edges
+            if e.relation is EdgeRelation.NAVIGATES and e.dst == "movie/level2.dxr"
+        ),
+        None,
     )
     assert nav is not None and nav.src == "movie/start.dir", [e.relation for e in graph.edges]
     # the cast is a leaf asset → READS, not NAVIGATES
-    assert any(
-        e.relation is EdgeRelation.READS and e.dst == "movie/art.cst" for e in graph.edges
-    )
+    assert any(e.relation is EdgeRelation.READS and e.dst == "movie/art.cst" for e in graph.edges)
     # the navigated-to movie enters the launch closure (reachability walks NAVIGATES forward)
     assert graph.get("movie/level2.dxr").detail.get("reachable_from_entry") is True
 
@@ -286,11 +357,40 @@ def test_remark_reachability_deorphans_after_an_overlay_edge() -> None:
     assert g.get("sample.mov").detail.get("reachable_from_entry") is True
 
 
+def test_remark_reachability_classifies_overlay_added_endpoints() -> None:
+    """The analyst overlay adds network nodes (endpoints traced from members) with no endpoint_class.
+    remark_reachability must classify them by referrer — else the report lists scraped-content URLs
+    (ad tags / image refs in cached scraped pages) as dependencies. A URL referred to ONLY from a
+    cached data file (.html) is data-scraped; one referred to from a SOURCE member (.php) is
+    code-declared. Regression: 77/92 endpoints were left 'unclassified' on the Breaking-the-News run."""
+    from autopsy.domain.graph import remark_reachability
+    from autopsy.domain.runtime_graph import EdgeRelation, NodeRole, RunGraph
+
+    g = RunGraph()
+    # classification keys off the REFERRER's extension (.php=source, .html=data), not its node role.
+    g.upsert("bundle/backend/xml.php", NodeRole.DATA)
+    g.upsert("bundle/backend/cache/n-tv.de/843791.html", NodeRole.PAGE)  # cached scraped page
+    g.upsert("http://www.loogie.net", NodeRole.NETWORK)  # a real dep — declared in source
+    g.upsert("http://ad.doubleclick.net/clk", NodeRole.NETWORK)  # ad tag inside a cached page
+    # overlay edges: source .php -> loogie ; cached .html -> doubleclick
+    g.link("bundle/backend/xml.php", "http://www.loogie.net", EdgeRelation.CONNECTS)
+    g.link(
+        "bundle/backend/cache/n-tv.de/843791.html",
+        "http://ad.doubleclick.net/clk",
+        EdgeRelation.CONNECTS,
+    )
+    remark_reachability(g)
+    assert g.get("http://www.loogie.net").detail.get("endpoint_class") == "code-declared"
+    assert g.get("http://ad.doubleclick.net/clk").detail.get("endpoint_class") == "data-scraped"
+    # no network node is left unclassified
+    assert all(n.detail.get("endpoint_class") for n in g.nodes if n.role is NodeRole.NETWORK)
+
+
 def test_bytescan_crossref_to_a_scene_movie_is_navigates(tmp_path: Path) -> None:
     """The byte-scan cross-reference path (no decompile) also routes by target kind: a Director
     projector whose strings name its boot movie ``front.dir`` gets a NAVIGATES edge, while a named
     data file stays READS. This is the second ref source — a Director boot chain is typed even when
-    ProjectorRays never ran (the Subfusion blind-test gap)."""
+    ProjectorRays never ran (the decompiler-blind-test gap)."""
     unpacked = tmp_path / "a.zip.unpacked"
     unpacked.mkdir(parents=True)
     (unpacked / "play.exe").write_bytes(b"MZ projector loads front.dir then reads config.dat here")
@@ -298,16 +398,17 @@ def test_bytescan_crossref_to_a_scene_movie_is_navigates(tmp_path: Path) -> None
     (unpacked / "config.dat").write_bytes(b"settings")  # a data file → READS
     kb = _kb()
     kb.entry_point = EntryPoint(
-        path="play.exe", kind="director", authority=Authority.DETERMINISTIC, evidence="RIFX projector"
+        path="play.exe",
+        kind="director",
+        authority=Authority.DETERMINISTIC,
+        evidence="RIFX projector",
     )
     graph = build_run_graph(kb, tmp_path)
     assert any(
         e.relation is EdgeRelation.NAVIGATES and e.src == "play.exe" and e.dst == "front.dir"
         for e in graph.edges
     ), [(e.src, e.relation.value, e.dst) for e in graph.edges]
-    assert any(
-        e.relation is EdgeRelation.READS and e.dst == "config.dat" for e in graph.edges
-    )
+    assert any(e.relation is EdgeRelation.READS and e.dst == "config.dat" for e in graph.edges)
 
 
 def test_dotnet_assemblyref_folds_into_imports_with_bcl_resolved(tmp_path: Path) -> None:
@@ -360,7 +461,7 @@ def test_vrml_scene_graph_inline_anchor_texture(tmp_path: Path) -> None:
         "Group { children [\n"
         '  Inline { url "parts/room.wrl" }\n'
         '  Anchor { url "next.wrl" }\n'
-        "  Shape { appearance Appearance { texture ImageTexture { url \"tex/wall.jpg\" } } }\n"
+        '  Shape { appearance Appearance { texture ImageTexture { url "tex/wall.jpg" } } }\n'
         '  Inline { url ["remote.wrl" "http://x.example/fallback.wrl"] }\n'
         '  Anchor { url "http://x.example/site" }\n'
         "] }\n"
@@ -409,8 +510,8 @@ def test_entry_point_reconciles_to_member_id(tmp_path: Path) -> None:
     """The entry_point path can be rooted differently from the member ids (a bundle wrapping content
     in a top-level dir → entry='index.html' vs member='site/index.html'). build_run_graph must MATCH
     the entry to the real member so it carries its edges — else the entry node is a phantom and
-    reachability roots at nothing. Regression: eden.garden resolved index.html but still orphaned 93/110
-    until the entry node was reconciled to the actual member."""
+    reachability roots at nothing. Regression: a Flash net-art work resolved index.html but still orphaned most
+    members until the entry node was reconciled to the actual member."""
     unpacked = tmp_path / "a.zip.unpacked"
     site = unpacked / "site"
     site.mkdir(parents=True)
@@ -434,7 +535,7 @@ def test_entry_point_reconciles_to_member_id(tmp_path: Path) -> None:
 def test_form_action_flags_bundled_backend_as_actionable(tmp_path: Path) -> None:
     """A <form action=X> submitting to a BUNDLED backend script becomes a SUBMITS edge, and the target
     is flagged ACTIONABLE + source-bundled — the hook the inline analyst reads to characterize what the
-    backend does. Regression for eden.garden's <form action=gettext.pl>: the dead Perl backend (whose
+    backend does. Regression for a Flash net-art work's <form action=gettext.pl>: the dead Perl backend (whose
     source the dead server handed back) was orphan; now it's connected and flagged for reasoning."""
     unpacked = tmp_path / "a.zip.unpacked"
     site = unpacked / "site"
@@ -511,7 +612,7 @@ def test_backend_call_in_js_flagged_actionable(tmp_path: Path) -> None:
 
 def test_plugin_invocation_flagged_actionable(tmp_path: Path) -> None:
     """Type E: a plugin content target — <param URL=X.pwc>, DoCmd('load pkg=X.pwc'), LoadMovie('X.swf')
-    → actionable='plugin-invocation'. The JS->Pulse3D/Flash spine no static tag scan sees (eden)."""
+    → actionable='plugin-invocation'. The JS->Pulse3D/Flash spine no static tag scan sees (Flash net-art case)."""
     unpacked = tmp_path / "a.zip.unpacked"
     site = unpacked / "site"
     site.mkdir(parents=True)
@@ -643,8 +744,8 @@ def test_synthesis_projection_populates_layers() -> None:
     assert kb.work_kind
 
 
-def test_detect_runtime_findings_projected_into_guest_runtime() -> None:
-    """FIX 1: format/extension runtimes (Director, Java, QuickTime) named by detect_runtime are
+def test_runtime_dispatch_findings_projected_into_guest_runtime() -> None:
+    """FIX 1: format/extension runtimes (Director, Java, QuickTime) named by the runtime dispatch are
     folded into ``layers.guest.runtime`` even though they never link to a PE import."""
     kb = _kb()
     kb.entry_point = EntryPoint(
@@ -661,8 +762,8 @@ def test_detect_runtime_findings_projected_into_guest_runtime() -> None:
                 layer=Layer.GUEST,
                 summary=f"required runtime: {label}",
                 detail={"runtime": label, "basis": "magic bytes", "status": "open"},
-                evidence="detect_runtime",
-                source_tool="detect_runtime (python)",
+                evidence="runtime-dispatch",
+                source_tool="runtime-dispatch (catalog)",
             )
         )
     kb.run_graph = build_run_graph(kb, None)

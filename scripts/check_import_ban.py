@@ -27,7 +27,7 @@ SRC = ROOT / "src" / "autopsy"
 #: Everything NOT listed here is unrestricted (stdlib, pydantic, the domain's own modules, …).
 SEAMS: dict[str, tuple[str, ...]] = {
     # the LLM agent loop — the exemplar seam (charter rule #1)
-    "pydantic_ai": ("reason/",),
+    "pydantic_ai": ("ai/",),
     # the queue engine — the client lib, the redis driver it owns, and the retired engine's guard
     "taskiq": ("queue.py",),
     "taskiq_redis": ("queue.py",),
@@ -39,9 +39,14 @@ SEAMS: dict[str, tuple[str, ...]] = {
     # object storage (local / S3 / drive behind the Storage port)
     "boto3": ("storage/",),
     "botocore": ("storage/",),
-    # side-car HTTP: the JHOVE/Tika client, plus the MCP transport's Host-rewrite client (the
-    # DNS-rebinding workaround for a localhost-frozen MCP side-car — see autopsy.mcp.local_host_client)
-    "httpx": ("static/tools/_sidecar_http.py", "mcp/__init__.py"),
+    # side-car HTTP: the JHOVE/Tika JSON client, the MCP transport's Host-rewrite client (the
+    # DNS-rebinding workaround for a localhost-frozen MCP side-car — see autopsy.mcp.local_host_client),
+    # and the deep-read transport client (async, tar-returning — replaces the docker-exec seam)
+    "httpx": (
+        "static/tools/_sidecar_http.py",
+        "mcp/__init__.py",
+        "readers/_sidecar_client.py",
+    ),
     # the web framework — the REST API + HTMX UI adapters only
     "fastapi": ("api/", "web/"),
 }
@@ -76,8 +81,12 @@ def main() -> int:
                 violations.append(f"{lib}  in  src/autopsy/{rel}  (allowed only in: {allowed})")
 
     if violations:
-        print("IMPORT-BAN VIOLATION (charter framework-isolation): a seam-owned library was imported")
-        print("outside the adapter that owns it. Move it behind the seam (or, if this is a deliberate")
+        print(
+            "IMPORT-BAN VIOLATION (charter framework-isolation): a seam-owned library was imported"
+        )
+        print(
+            "outside the adapter that owns it. Move it behind the seam (or, if this is a deliberate"
+        )
         print("new owner, widen SEAMS in scripts/check_import_ban.py + the ruff ban in pyproject):")
         for v in sorted(violations):
             print(f"  - {v}")

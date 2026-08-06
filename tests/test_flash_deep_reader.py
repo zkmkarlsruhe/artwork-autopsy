@@ -8,6 +8,7 @@ ActionScript-source parser is tested against a captured shape.
 
 from __future__ import annotations
 
+import shutil
 import struct
 import zlib
 from pathlib import Path
@@ -15,7 +16,9 @@ from pathlib import Path
 import pytest
 
 from autopsy.domain.model import IntakeReport, SourceInfo
-from autopsy.reason.flash import (
+from autopsy.readers import flash as flash_mod
+from autopsy.readers._sidecar_client import SidecarResult
+from autopsy.readers.flash import (
     FlashDeepReader,
     _actionscript_to_findings,
     _net_probe_findings,
@@ -25,6 +28,12 @@ from autopsy.reason.flash import (
 
 def _kb() -> IntakeReport:
     return IntakeReport(job_id="j", source=SourceInfo(key="local", filename="a.swf"))
+
+
+def _clear(p: Path) -> None:
+    """Emulate the side-car client's clear-outdir contract in a monkeypatched ``decompile``."""
+    shutil.rmtree(p, ignore_errors=True)
+    Path(p).mkdir(parents=True, exist_ok=True)
 
 
 def _swf_body(*, tag_code: int, tag_payload: bytes) -> bytes:
@@ -101,7 +110,7 @@ async def test_degrades_when_no_sidecar(tmp_path: Path) -> None:
     """No side-car → the header/tag scan still runs; FFDec degrades to a flagged note."""
     f = tmp_path / "work.swf"
     _make_fws(f, tag_code=82, tag_payload=_DEAD_URL)
-    reader = FlashDeepReader(container=None)
+    reader = FlashDeepReader(url=None)
     assert reader.available is False
     out = await reader.deep_read_binary(str(f), _kb())
     assert not reader.available
@@ -183,7 +192,7 @@ def test_swf_header_scan_emits_net_probe_finding_from_body_strings(tmp_path: Pat
 # Side-car flow — the persisted ActionScript export (analysis/flash/<artifact>/export/)
 # ---------------------------------------------------------------------------
 
-from autopsy.reason._analysis_root import analysis_root  # noqa: E402
+from autopsy.readers._analysis_root import analysis_root  # noqa: E402
 
 
 @pytest.mark.asyncio
@@ -196,30 +205,22 @@ async def test_sidecar_export_persists_actionscript(
     target = tmp_path / "work.swf"
     _make_fws(target, tag_code=82, tag_payload=b"")
     outdir = analysis_root(str(target), "flash") / "export"
-    seen_argv: list[list[str]] = []
 
-    async def fake_exec(self, argv, *, check=True):
-        seen_argv.append(list(argv))
-        if argv[0] == "mkdir":
-            Path(argv[-1]).mkdir(parents=True, exist_ok=True)
-            return ""
-        if argv[0] == "ffdec":
-            out = Path(argv[3])
-            (out / "frame_1").mkdir(parents=True, exist_ok=True)
-            (out / "frame_1" / "DoAction.as").write_text(
-                'getURL("http://dead.example.net/page.html");\n'
-            )
-            return ""
-        raise AssertionError(f"unexpected argv: {argv}")
+    async def fake_decompile(url, target, runtime, *, outdir, timeout, options=None):
+        _clear(outdir)
+        (Path(outdir) / "frame_1").mkdir(parents=True, exist_ok=True)
+        (Path(outdir) / "frame_1" / "DoAction.as").write_text(
+            'getURL("http://dead.example.net/page.html");\n'
+        )
+        return SidecarResult(outdir=Path(outdir), status="ok")
 
-    monkeypatch.setattr(FlashDeepReader, "_exec", fake_exec)
+    monkeypatch.setattr(flash_mod, "decompile", fake_decompile)
     monkeypatch.setattr(FlashDeepReader, "available", property(lambda self: True))
-    reader = FlashDeepReader(container="sidecar")
+    reader = FlashDeepReader(url="http://sidecar:8000")
     out = await reader.deep_read_binary(str(target), _kb())
 
     dec = next(f for f in out if f.kind == "decompile")
     assert dec.detail["outdir"] == str(outdir)  # HOST path on the drive
-    assert "ffdec-" not in dec.detail["outdir"]  # the old container-/tmp naming is gone
     assert dec.detail["status"] == "ok" and dec.detail["as_files"] == 1
     assert (outdir / "frame_1" / "DoAction.as").is_file()  # SURVIVES for the analyst
     assert any(
@@ -228,8 +229,6 @@ async def test_sidecar_export_persists_actionscript(
         and f.detail.get("url") == "http://dead.example.net/page.html"
         for f in out
     )
-    # export ran as ARGV with the persisted outdir (never sh -c)
-    assert ["ffdec", "-export", "script", str(outdir), str(target)] in seen_argv
 
 
 @pytest.mark.asyncio
@@ -243,32 +242,14 @@ async def test_sidecar_rerun_clears_stale_export(
     outdir.mkdir(parents=True)
     (outdir / "Stale.as").write_text('getURL("http://stale.example/x");\n')
 
-    async def fake_exec(self, argv, *, check=True):
-        if argv[0] == "mkdir":
-            Path(argv[-1]).mkdir(parents=True, exist_ok=True)
-        return ""  # ffdec produces NOTHING this run
+    async def fake_decompile(url, target, runtime, *, outdir, timeout, options=None):
+        _clear(outdir)  # the client clears stale output before writing — a rerun inherits nothing
+        return SidecarResult(outdir=Path(outdir), status="empty")
 
-    monkeypatch.setattr(FlashDeepReader, "_exec", fake_exec)
+    monkeypatch.setattr(flash_mod, "decompile", fake_decompile)
     monkeypatch.setattr(FlashDeepReader, "available", property(lambda self: True))
-    reader = FlashDeepReader(container="sidecar")
+    reader = FlashDeepReader(url="http://sidecar:8000")
     out = await reader.deep_read_binary(str(target), _kb())
     dec = next(f for f in out if f.kind == "decompile")
     assert dec.detail["status"] == "empty" and dec.detail["as_files"] == 0
     assert not (outdir / "Stale.as").exists()
-
-
-@pytest.mark.asyncio
-async def test_exec_runs_as_worker_user(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The side-car exec passes the worker's uid:gid so the export tree is worker-owned."""
-    import os
-
-    users: list[str | None] = []
-
-    async def fake_container_exec(container, argv, *, timeout, check=True, user=None):
-        users.append(user)
-        return ""
-
-    monkeypatch.setattr("autopsy.reason.flash.container_exec", fake_container_exec)
-    reader = FlashDeepReader(container="c")
-    await reader._exec(["true"], check=False)
-    assert users == [f"{os.getuid()}:{os.getgid()}"]

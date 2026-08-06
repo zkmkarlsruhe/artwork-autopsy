@@ -19,6 +19,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 
+from autopsy.domain.member_id import MemberIndex
 from autopsy.domain.runtime_graph import EdgeRelation, NodeRole, RunGraph
 
 
@@ -60,20 +61,6 @@ def normalize_local_ref(src_member: str, ref: str) -> str | None:
     return norm or None
 
 
-def match_member(
-    name: str, basename_index: dict[str, list[str]], member_set: set[str]
-) -> str | None:
-    """Resolve a bare name / path to a real member id, if one exists (exact, else basename match)."""
-    norm = name.replace("\\", "/")
-    if norm in member_set:
-        return norm
-    base = Path(norm).name.lower()
-    candidates = basename_index.get(base)
-    if candidates:
-        return sorted(candidates, key=lambda c: (len(c.split("/")), c))[0]
-    return None
-
-
 def _record_missing_refs(graph: RunGraph, src: str, missing: list[str]) -> None:
     """Record unresolved LOCAL references on the referrer node (a broken part of the work; the analyst
     judges whether it matters). Deduped, append-only, and sets the node ``incomplete`` reason."""
@@ -93,11 +80,11 @@ def resolve_and_link(
     graph: RunGraph,
     src: str,
     refs: Iterable[RefEdge],
-    member_set: set[str],
+    index: MemberIndex,
     *,
     src_role: NodeRole | None = None,
     target_role: Callable[[str], NodeRole | None] | None = None,
-    basename_index: dict[str, list[str]] | None = None,
+    basename_fallback: bool = False,
     flag_missing: bool = True,
 ) -> None:
     """Ground each :class:`RefEdge` against the bundle and add a typed edge — the shared engine.
@@ -106,10 +93,11 @@ def resolve_and_link(
     a ``PAGE`` even with zero refs). Each ref is resolved via :func:`normalize_local_ref` (external →
     skipped); a resolved path that is a member links a tier-``e.tier`` edge and marks the target
     important, applying ``target_role(target)`` if the client wants to promote it (e.g. an HTML target
-    → ``PAGE``). When ``basename_index`` is given, a path miss falls back to a bare-name match
-    (decompiled strings are often bare filenames). A resolved-LOCAL-but-not-a-member ref is recorded
-    as missing only when ``flag_missing`` (True for high-confidence declared tags; False for the noisy
-    decompiled-string fold, where an unresolved name is left to the LLM)."""
+    → ``PAGE``). When ``basename_fallback`` is set, a path miss falls back to the canonical resolver's
+    bare-name match (:meth:`MemberIndex.resolve`; decompiled strings are often bare filenames) — OFF by
+    default so a declared ``<frame src>`` resolves by PATH only, never by a coincidental basename. A
+    resolved-LOCAL-but-not-a-member ref is recorded as missing only when ``flag_missing`` (True for
+    high-confidence declared tags; False for the noisy decompiled-string fold, left to the LLM)."""
     if src_role is not None:
         graph.upsert(src, src_role, label=Path(src).name)
     missing: list[str] = []
@@ -117,10 +105,10 @@ def resolve_and_link(
         local = normalize_local_ref(src, edge.ref)
         if local is None:
             continue  # external / anchor / pseudo-URL — the network pass owns it
-        if local in member_set:
+        if local in index.member_set:
             target: str | None = local
-        elif basename_index is not None:
-            target = match_member(edge.ref, basename_index, member_set)
+        elif basename_fallback:
+            target = index.resolve(edge.ref)
         else:
             target = None
         if target is None:
@@ -140,4 +128,4 @@ def resolve_and_link(
         _record_missing_refs(graph, src, missing)
 
 
-__all__ = ["RefEdge", "match_member", "normalize_local_ref", "resolve_and_link"]
+__all__ = ["RefEdge", "normalize_local_ref", "resolve_and_link"]

@@ -1,8 +1,8 @@
 """Fixture-based tests for the parse-only ``binary_parse`` tool.
 
 Verifies it produces guest-layer dependency Findings from import tables WITHOUT executing anything
-(DESIGN §2.2 / §4). PE tests skip gracefully if ``pefile`` is absent; ELF/Mach-O tests skip if
-``LIEF`` is not importable (it is an optional dependency).
+(DESIGN §2.2 / §4). All parsing goes through ``LIEF``; every test skips gracefully when ``LIEF`` is
+not importable.
 """
 
 from __future__ import annotations
@@ -42,19 +42,15 @@ def test_missing_file_returns_nothing(tmp_path: Path, kb: IntakeReport) -> None:
 
 def test_pe_imports_become_dependency_findings(tmp_path: Path, kb: IntakeReport) -> None:
     """A PE with an import table yields a guest-layer dependency Finding (DESIGN §6.1)."""
-    pefile = pytest.importorskip("pefile")
+    lief = pytest.importorskip("lief")
     fixture = _pe_with_import()
     try:
-        parsed = pefile.PE(data=fixture)
-        parsed.parse_data_directories()
-        dlls = {
-            (e.dll or b"").decode() for e in getattr(parsed, "DIRECTORY_ENTRY_IMPORT", []) or []
-        }
-        parsed.close()
+        parsed = lief.PE.parse(list(fixture))
+        dlls = {str(e.name) for e in getattr(parsed, "imports", []) or []} if parsed else set()
     except Exception:  # pragma: no cover - environment-dependent
         pytest.skip("could not construct a parseable PE-with-imports in this environment")
     if not dlls:
-        pytest.skip("constructed PE had no parseable import table in this pefile version")
+        pytest.skip("constructed PE had no parseable import table in this LIEF version")
 
     bin_path = tmp_path / "helper.dll"
     bin_path.write_bytes(fixture)
@@ -66,17 +62,18 @@ def test_pe_imports_become_dependency_findings(tmp_path: Path, kb: IntakeReport)
     assert dep.layer is Layer.GUEST
     assert dep.detail["from"] == "helper.dll"
     assert dep.detail["needs"]  # the imported DLL name(s)
-    assert dep.source_tool == "pefile"
+    assert dep.source_tool == "lief"
 
     # A toolchain hint is always emitted for a parseable PE.
     assert any(f.kind == "toolchain" for f in findings)
 
 
 def test_pe_toolchain_hint(tmp_path: Path, kb: IntakeReport) -> None:
-    pefile = pytest.importorskip("pefile")
+    lief = pytest.importorskip("lief")
     fixture = _minimal_pe()
     try:
-        pefile.PE(data=fixture).close()
+        if lief.PE.parse(list(fixture)) is None:
+            raise ValueError("unparseable")
     except Exception:  # pragma: no cover
         pytest.skip("minimal PE not parseable in this environment")
     bin_path = tmp_path / "PLAY.exe"

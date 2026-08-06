@@ -1,0 +1,175 @@
+# artwork-autopsy — poetry gates (lock-solve + import-ban + ruff + mypy + pytest), then build the
+# analysis image with kaniko (datever) and pin it into the deploy repo
+# MuTech/fleet/gitops/vmctl.docker/vmctl-autopsy (db + api + runner all run this image).
+# Portainer git-polls that repo (+ webhook) and redeploys on the pin commit.
+variables:
+  IMAGE: $CI_REGISTRY/mutech/artwork-autopsy
+  GITOPS_REPO: git.zkm.de/MuTech/fleet/gitops/vmctl.docker/vmctl-autopsy.git
+
+stages:
+  - check
+  - build
+  - deploy
+
+check:
+  stage: check
+  image: $CI_REGISTRY/dockerhub-cache/library/python:3.14-slim
+  before_script:
+    # build-essential: the vendored tree-sitter-lingo grammar (vendor/tree-sitter-lingo) is a C
+    # extension poetry compiles at install time — the slim image has no compiler, so poetry install
+    # fails on it without gcc/make. (Surfaced only when the branch landed on main: the check job's
+    # rules are main-or-MR only, so plain branch pushes never ran it.)
+    - apt-get update -qq && apt-get install -y --no-install-recommends git curl build-essential >/dev/null
+    - pip install --no-cache-dir --quiet poetry==2.4.1
+    # The 'drive' storage backend is an optional vmctl-core path-dep (../vmctl-core). Clone the
+    # sibling so the drive-backed tests actually run rather than being skipped (artwork-autopsy is
+    # on vmctl-core's CI job-token allowlist).
+    - git clone -q "https://gitlab-ci-token:${CI_JOB_TOKEN}@git.zkm.de/MuTech/conservation/vmctl/vmctl-core.git" "$CI_PROJECT_DIR/../vmctl-core"
+  script:
+    # dependency-solve gate — a pyproject bump that leaves poetry.lock stale fails HERE, not at deploy
+    - poetry check --lock
+    - poetry install --no-interaction --extras drive
+    # framework-isolation seams + the existing gates
+    - poetry run python scripts/check_import_ban.py
+    - poetry run ruff check src tests
+    - poetry run mypy src/autopsy/domain src/autopsy/ai src/autopsy/readers
+    - poetry run pytest
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+# Vendor the shared vmctl-core schema as an artifact for build:image (the kaniko image has no git,
+# so the clone can't happen in the build job itself). autopsy has vmctl-core on its CI job-token
+# allowlist. Runtime images COPY it in to install the 'drive' storage backend dep.
+prepare:vmctl-core:
+  stage: build
+  image: $CI_REGISTRY/dockerhub-cache/library/python:3.14-slim
+  needs: []
+  before_script:
+    - apt-get update -qq && apt-get install -y --no-install-recommends git >/dev/null
+  script:
+    - git clone -q --depth 1 "https://gitlab-ci-token:${CI_JOB_TOKEN}@git.zkm.de/MuTech/conservation/vmctl/vmctl-core.git" vmctl-core
+    - rm -rf vmctl-core/.git
+  artifacts:
+    paths: [vmctl-core]
+    expire_in: 1h
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+build:image:
+  stage: build
+  image:
+    name: $CI_REGISTRY/mutech/kaniko-executor:debug
+    entrypoint: [""]
+  # Pull the vendored vmctl-core (cloned by prepare:vmctl-core) into the kaniko context so the
+  # Dockerfile can COPY it and install the 'drive' storage backend dep. `needs` also keeps the
+  # check quality-gate as a prerequisite.
+  needs: ["check", "prepare:vmctl-core"]
+  before_script:
+    - export CALVER="$(date +%Y.%m.%d).$CI_PIPELINE_IID"
+    - echo "CALVER=$CALVER" > build.env
+    - mkdir -p /kaniko/.docker
+    - |
+      cat > /kaniko/.docker/config.json <<EOF
+      {"auths":{"$CI_REGISTRY":{"auth":"$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_TOKEN" | base64 -w0)"}}}
+      EOF
+  script:
+    - >
+      /kaniko/executor
+      --context $CI_PROJECT_DIR
+      --dockerfile $CI_PROJECT_DIR/docker/Dockerfile
+      --destination $IMAGE:$CALVER
+      --destination $IMAGE:$CI_COMMIT_SHORT_SHA
+  artifacts:
+    reports:
+      dotenv: build.env
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+# Build the 5 OpenAPI deep-read side-car images (ProjectorRays/Director, FFDec/Flash, ilspycmd/.NET,
+# jdeps+decompilers/Java, AssetRipper/Unity) → harbor, tagged with the SAME CALVER as the app image.
+# Each fronts its tool with docker/sidecar_server.py (POST an artifact, get the decompiled tree back);
+# the runner reaches them over HTTP (no docker exec, no shared mount). Matrix = one build per runtime.
+build:sidecars:
+  stage: build
+  image:
+    name: $CI_REGISTRY/mutech/kaniko-executor:debug
+    entrypoint: [""]
+  needs: ["check"]
+  parallel:
+    matrix:
+      - RUNTIME: [director, flash, dotnet, java, unity]
+  before_script:
+    - export CALVER="$(date +%Y.%m.%d).$CI_PIPELINE_IID"
+    - mkdir -p /kaniko/.docker
+    - |
+      cat > /kaniko/.docker/config.json <<EOF
+      {"auths":{"$CI_REGISTRY":{"auth":"$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_TOKEN" | base64 -w0)"}}}
+      EOF
+  script:
+    # context = project root so the Dockerfile's `COPY docker/sidecar_server.py` resolves. No
+    # vmctl-core needed (the side-car server does not import autopsy).
+    - >
+      /kaniko/executor
+      --context $CI_PROJECT_DIR
+      --dockerfile $CI_PROJECT_DIR/docker/${RUNTIME}-deep-read.Dockerfile
+      --destination ${IMAGE}-${RUNTIME}-deep-read:$CALVER
+      --destination ${IMAGE}-${RUNTIME}-deep-read:$CI_COMMIT_SHORT_SHA
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+deploy:gitops:
+  stage: deploy
+  needs: ["build:image", "build:sidecars"]
+  image: $CI_REGISTRY/dockerhub-cache/library/alpine:3.22
+  before_script:
+    - apk add --no-cache git
+  script:
+    - git config --global user.email "artwork-autopsy-ci@mutech.zkm.de"
+    - git config --global user.name "artwork-autopsy-ci"
+    - git clone --depth 1 "https://oauth2:${GITOPS_TOKEN}@${GITOPS_REPO}" gitops
+    # The REPO owns the fleet compose (docker/fleet-compose.yml — db + api + runner + 5 side-cars).
+    # Copy it in and pin every image tag to this pipeline's CALVER, so a single merge deploys the
+    # whole fleet (app + all side-cars) with matching versions — no hand-editing the gitops repo.
+    # The gitops repo keeps its own .env (LLM key, drives root) which this never touches.
+    - cp "$CI_PROJECT_DIR/docker/fleet-compose.yml" gitops/docker-compose.yml
+    - cd gitops
+    # pin the app image (api + runner) — the ``${IMAGE}:`` anchor (colon right after IMAGE) does NOT
+    # match ``${IMAGE}-<rt>-deep-read:``, so the side-car pins below are independent.
+    - sed -i "s#${IMAGE}:[^[:space:]\"]*#${IMAGE}:${CALVER}#" docker-compose.yml
+    # pin each side-car image to the same CALVER (built by build:sidecars this pipeline)
+    - |
+      for rt in director flash dotnet java unity; do
+        sed -i "s#${IMAGE}-${rt}-deep-read:[^[:space:]\"]*#${IMAGE}-${rt}-deep-read:${CALVER}#" docker-compose.yml
+      done
+    - git add docker-compose.yml
+    - |
+      if git diff --cached --quiet; then
+        echo "pin already at ${CALVER}, nothing to commit"
+      else
+        git commit -m "deploy artwork-autopsy ${CALVER} (artwork-autopsy@${CI_COMMIT_SHORT_SHA})"
+        git push origin HEAD:main
+        echo "pinned gitops -> ${IMAGE}:${CALVER}"
+      fi
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# On main (after prior stages pass): tell the vmctl superproject to bump its pointer
+# to this commit, so the superproject auto-tracks this repo's main. Uses the built-in
+# .post stage (runs last, only on prior-stage success). Needs SUPERPROJECT_TRIGGER_TOKEN.
+update-superproject:
+  stage: .post
+  image: curlimages/curl:latest
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - >
+      curl --fail --silent --show-error --request POST
+      --form "token=${SUPERPROJECT_TRIGGER_TOKEN}"
+      --form "ref=main"
+      --form "variables[SUBMODULE]=artwork-autopsy"
+      --form "variables[SHA]=${CI_COMMIT_SHA}"
+      "https://git.zkm.de/api/v4/projects/1357/trigger/pipeline"

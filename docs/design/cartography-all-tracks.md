@@ -2,6 +2,7 @@
 
 **Status:** design · **Date:** 2026-07-23 · **Companion:** `runtime-modules-design.md`,
 `../whitepaper/cartographer-prior-art.md`
+*(Paths updated after the `reason/` split: deep-readers now live in `readers/`, the LLM harness in `ai/`.)*
 
 The run-graph cartographer builds a grounded, typed directed graph of an unknown artwork and lets the
 LLM overlay runtime flow. The **web page-graph** (shipped: `frame/script/link → INCLUDES/LINKS`,
@@ -12,8 +13,8 @@ instance. This plan generalizes it to every runtime track.
 
 The per-track reference extraction is **mostly already done and thrown away.** Six deep-readers emit
 `kind="file-reference"` findings with a uniform shape `detail={from, references, via}` —
-`reason/director.py` (external casts + Lingo literal refs), `reason/java.py` (classpath),
-`reason/ghidra.py`, `reason/content_scan.py`, `static/tools/deep_text.py`, `reason/java_fingerprint.py`
+`readers/director.py` (external casts + Lingo literal refs), `readers/java.py` (classpath),
+`readers/ghidra.py`, `readers/content_scan.py`, `static/tools/deep_text.py`, `static/tools/java_fingerprint.py`
 — but **`build_run_graph` has no consumer for `file-reference`** (it folds only `dependency`→imports
 and `tree`→contains). Every recovered reference is currently either lost or left for the LLM to
 re-derive non-deterministically. Independently confirmed by three of four track reviews.
@@ -55,7 +56,7 @@ stay coarse.** Only additions:
 - **`NodeRole.SCENE`** (optional) — the authoring analogue of `PAGE`; else `ASSET` still carries
   reachability. Broaden `PAGE`'s docstring to "HTML **or scene** document" so VRML scene roots reuse it.
 - Wire `INCLUDES/LINKS/NAVIGATES` into the cartographer's `map_flow` `_REL_BY_NAME`
-  (`reason/graph_refine.py`) — today it accepts only the original five — so the analyst can *overlay*
+  (`ai/graph_refine.py`) — today it accepts only the original five — so the analyst can *overlay*
   (refine) authoring/scene navigation it traces in decompiled `.ls`/`.as`, not re-derive it.
 
 ## Scope discipline — file granularity only

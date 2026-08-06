@@ -19,6 +19,10 @@ from autopsy.domain.model import (
     ToolSuggestion,
     VerifyCheck,
 )
+from autopsy.domain.phases.gates import (
+    endpoint_discount_reason,
+    runtime_provisioning_hosts,
+)
 from autopsy.domain.url_hygiene import endpoint_host
 
 _LAYER_ORDER = (Layer.HOST, Layer.GUEST, Layer.NETWORK)
@@ -67,9 +71,16 @@ def _dead_endpoint_hosts(kb: IntakeReport) -> dict[str, list[str]]:
     The runbook's network layer acts per HOST (one serve-from-archive proxy per dead host covers all
     its URLs), so a work reaching dozens of dead URLs across a few hosts yields a handful of moves,
     not a per-URL wall. Order preserved so the first-seen URL is the shown example (deterministic)."""
+    # Commodity infra + runtime provisioning (OS/player update, PKI, namespace, the runtime fetching
+    # its own components) is NOT the artwork's traffic — an exhibition never proxies Windows Update or a
+    # StuffIt download, so these get no serve-from-archive move. Same discount predicate the report +
+    # scope gate + understand doc use (single source of truth).
+    runtime_hosts = runtime_provisioning_hosts(kb)
     groups: dict[str, list[str]] = {}
     for endpoint in kb.layers.network.endpoints:
         if endpoint.status == "live":
+            continue
+        if endpoint_discount_reason(endpoint, runtime_hosts=runtime_hosts):
             continue
         host = endpoint_host(endpoint.url)
         urls = groups.setdefault(host, [])

@@ -95,7 +95,9 @@ def test_modern_web_re_runner_pins_chromium(kb: IntakeReport) -> None:
     """re_runner pins a Chromium build; fidelity_notes flag the auto-update + MV2→MV3 time-bombs."""
     modules, _ = load_catalog()
     mw = next(m for m in modules if m.id == "modern_web")
-    assert mw.base_vm == "modern-browser"  # modern OS + pinned Chromium — NOT the period any-browser
+    assert (
+        mw.base_vm == "modern-browser"
+    )  # modern OS + pinned Chromium — NOT the period any-browser
     engine = mw.suggested_engine.lower()
     assert "chromium" in engine or "chrome" in engine
     risks = " ".join(str(r.get("risk", "")) for r in mw.fidelity_notes).lower()
@@ -132,8 +134,8 @@ def test_pulse3d_falls_back_to_content_scan(tmp_path) -> None:
     import asyncio
 
     from autopsy.domain.model import Finding, Layer
-    from autopsy.reason.ghidra import NullDeepReader
-    from autopsy.reason.routing import build_routing_deep_reader
+    from autopsy.readers.ghidra import NullDeepReader
+    from autopsy.readers.routing import build_routing_deep_reader
 
     pwc = tmp_path / "garden.pwc"
     pwc.write_bytes(b"Pulse3D scene\x00http://pulse.example.com/world\x00")

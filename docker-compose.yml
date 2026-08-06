@@ -11,10 +11,10 @@
 #
 # Profiles:
 #   (default)   db + api + runner                 — the pg orchestrator, no deep-read side-cars
-#   re          + director + java + pyghidra-mcp   — reverse-engineering deep-read side-cars
+#   re          + director + java + flash + dotnet + pyghidra-mcp  — reverse-engineering deep-read side-cars
 #   sidecars    + tika + jhove                     — JVM characterization side-cars
 #   s3          + minio                            — S3-compatible object storage
-# e.g.  docker compose --profile re up --build     (Director/Lingo, Java, Ghidra deep-read)
+# e.g.  docker compose --profile re up --build     (Director/Lingo, Java, Flash, .NET, Ghidra deep-read)
 
 name: artwork-autopsy
 
@@ -27,6 +27,10 @@ services:
       POSTGRES_USER: autopsy
       POSTGRES_PASSWORD: autopsy
       POSTGRES_DB: autopsy
+      # House timezone — keep every service on Berlin so logs + job timestamps read the same across
+      # the fleet, the bench host, and the maintainers' laptops (no UTC-vs-CEST cross-read confusion).
+      TZ: Europe/Berlin
+      PGTZ: Europe/Berlin
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -45,6 +49,7 @@ services:
     ports:
       - "8099:8000"
     environment:
+      TZ: Europe/Berlin  # house timezone (match db + host; consistent log/job timestamps)
       AUTOPSY_JOBSTORE__DATABASE_URL: postgresql://autopsy:autopsy@db:5432/autopsy
       AUTOPSY_STORAGE__ROOT: /state
       AUTOPSY_WEB_UI__ENABLED: "true"
@@ -65,6 +70,7 @@ services:
     command: autopsy runner
     env_file: .env
     environment:
+      TZ: Europe/Berlin  # house timezone (match db + host; consistent log/job timestamps)
       AUTOPSY_JOBSTORE__DATABASE_URL: postgresql://autopsy:autopsy@db:5432/autopsy
       AUTOPSY_STORAGE__ROOT: /state
       AUTOPSY_SIDECARS__TIKA_URL: http://tika:9998
@@ -73,15 +79,16 @@ services:
       # wayback-mcp — the shared Internet Archive side-car the wayback specialist drives to resolve
       # a dead artwork endpoint's original response (ground truth for revival).
       AUTOPSY_SIDECARS__WAYBACK_MCP_URL: http://wayback-mcp:8000
-      # Java/Director deep-read side-cars are driven via `docker exec` (no MCP) from the run-job
-      # child, so the runner needs the container NAMES + the docker socket mounted below.
-      AUTOPSY_SIDECARS__JAVA_DEEP_READ_CONTAINER: artwork-autopsy-java-deep-read
-      AUTOPSY_SIDECARS__DIRECTOR_DEEP_READ_CONTAINER: artwork-autopsy-director-deep-read
+      # All decompiler side-cars are OpenAPI HTTP now — no docker exec, no shared mount, no socket.
+      AUTOPSY_SIDECARS__DIRECTOR_DEEP_READ_URL: http://director-deep-read:8000
+      AUTOPSY_SIDECARS__FLASH_DEEP_READ_URL: http://flash-deep-read:8000
+      AUTOPSY_SIDECARS__DOTNET_DEEP_READ_URL: http://dotnet-deep-read:8000
+      AUTOPSY_SIDECARS__JAVA_DEEP_READ_URL: http://java-deep-read:8000
+      AUTOPSY_SIDECARS__UNITY_DEEP_READ_URL: http://unity-deep-read:8000
     volumes:
       - state:/state
-      # The run-job child shells into the Java/Director side-cars via `docker exec` — mount the host
-      # docker socket so it can reach them by container_name on the same daemon.
-      - /var/run/docker.sock:/var/run/docker.sock
+      # (docker.sock removed — ALL deep-read side-cars are OpenAPI HTTP now; no reader shells into a
+      # container. The docker-exec seam (_sidecar_exec.py) is deleted.)
     depends_on:
       db:
         condition: service_healthy
@@ -89,31 +96,62 @@ services:
   # --- reverse-engineering deep-read side-cars (profile `re`) -------------------------------------
 
   director-deep-read:
-    # ProjectorRays (C++/Boost) — decompiles Director/Shockwave casts, incl. AFTERBURNED (compressed)
-    # .dcr where a raw-byte scan can't reach the Lingo (a classic-Mac Director projector's seed URL lives here).
-    # The child shells in via `docker exec`; ProjectorRays WRITES its decompiled Lingo to
-    # analysis_root under /state — so /state is mounted RW here (a :ro mount silently blocks the
-    # decompile output the analyst then greps for the URL). Output is chowned to the runner uid.
+    # ProjectorRays (C++/Boost) behind the OpenAPI side-car server — decompiles Director/Shockwave
+    # casts, incl. AFTERBURNED (compressed) .dcr where a raw-byte scan can't reach the Lingo. The
+    # reader POSTs the artifact to :8000/decompile and gets the Lingo tree back as a tar — NO shared
+    # /state mount, NO docker exec (so a bare-CLI caller works identically to the fleet).
     build:
       context: .
       dockerfile: docker/director-deep-read.Dockerfile
-    image: artwork-autopsy-director-deep-read:0.1.0
-    container_name: artwork-autopsy-director-deep-read
+    image: artwork-autopsy-director-deep-read:0.2.0
     profiles: ["re"]
-    volumes:
-      - state:/state
-    # Idles (CMD tail -f /dev/null); the reader drives it on demand.
+    expose:
+      - "8000"
+    # Serves the OpenAPI decompile API (CMD uvicorn); stateless — no volumes.
 
   java-deep-read:
-    # JADX + JDK jdeps/javap. Same docker-exec-over-/state pattern; writes decompiled sources → RW.
+    # jdeps + CFR/Vineflower/Procyon/jadx/Krakatau behind the OpenAPI server. POST a jar to
+    # :8000/decompile → the whole chain runs there → the decompiled trees come back as a tar. No mount.
     build:
       context: .
       dockerfile: docker/java-deep-read.Dockerfile
-    image: artwork-autopsy-java-deep-read:0.1.0
-    container_name: artwork-autopsy-java-deep-read
+    image: artwork-autopsy-java-deep-read:0.2.0
     profiles: ["re"]
-    volumes:
-      - state:/state
+    expose:
+      - "8000"
+
+  flash-deep-read:
+    # JPEXS FFDec (JVM) behind the OpenAPI server — decompiles a .swf tag stream back to
+    # ActionScript (AS2/AS3). POST the swf to :8000/decompile, get the .as tree as a tar. No mount.
+    build:
+      context: .
+      dockerfile: docker/flash-deep-read.Dockerfile
+    image: artwork-autopsy-flash-deep-read:0.2.0
+    profiles: ["re"]
+    expose:
+      - "8000"
+
+  dotnet-deep-read:
+    # ILSpy (ilspycmd) behind the OpenAPI server — decompiles a .NET/IL assembly back to C#.
+    # POST the assembly to :8000/decompile, get the .cs tree as a tar. No mount, no docker exec.
+    build:
+      context: .
+      dockerfile: docker/dotnet-deep-read.Dockerfile
+    image: artwork-autopsy-dotnet-deep-read:0.2.0
+    profiles: ["re"]
+    expose:
+      - "8000"
+
+  unity-deep-read:
+    # AssetRipper behind the OpenAPI server — exports a Unity bundle's assets/scripts. The client
+    # tars the bundle root, POSTs it, the server expands + exports and returns the tree. No mount.
+    build:
+      context: .
+      dockerfile: docker/unity-deep-read.Dockerfile
+    image: artwork-autopsy-unity-deep-read:0.2.0
+    profiles: ["re"]
+    expose:
+      - "8000"
 
   pyghidra-mcp:
     # Headless Ghidra + JVM over MCP (streamable-http on :8000, path /mcp/). Reached via HTTP (no

@@ -17,7 +17,7 @@ repos:
     hooks:
       # Framework-isolation rule #1 (charter): pydantic_ai only inside reason/.
       - id: import-ban-pydantic-ai
-        name: ban pydantic_ai outside reason/
+        name: ban pydantic_ai outside ai/
         entry: python scripts/check_import_ban.py
         language: system
         pass_filenames: false

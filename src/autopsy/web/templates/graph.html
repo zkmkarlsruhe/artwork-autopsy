@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{{ title }} — graph viewer</title>
+  <!-- Vendored locally (no CDN — the box may be air-gapped): static/vendor/. -->
+  <link rel="stylesheet" href="/static/vendor/drawflow.min.css" />
+  <script src="/static/vendor/drawflow.min.js"></script>
+  <script src="/static/vendor/elk.bundled.js"></script>
+  <link rel="stylesheet" href="/static/graph_viewer.css?v={{ css_v }}" />
+</head>
+<body class="fg-body">
+  <div class="fg-shell" id="fg-root">
+    <!-- LEFT: filters + density controls (built from the data's own vocab). -->
+    <aside class="fg-side">
+      <h1 class="fg-title">graph viewer</h1>
+      <p class="fg-sub">
+        job <code>{{ job_id }}</code><br />
+        <span class="fg-count" id="fg-count">loading…</span>
+      </p>
+      <div id="fg-controls"><!-- chips injected by graph_viewer.js --></div>
+    </aside>
+
+    <!-- CENTER: the canvas. -->
+    <main class="fg-center">
+      <div id="fg-host"></div>
+      <div class="fg-help">
+        the flow starts at the entry and reads left&nbsp;→&nbsp;right · drag = pan ·
+        scroll = zoom · <b>+N</b> on a box = open what it touches · click a box for detail
+      </div>
+      <div class="fg-status" id="fg-status"></div>
+    </main>
+
+    <!-- RIGHT: selected-node detail. -->
+    <aside class="fg-side right">
+      <div class="fg-group-title">Selection</div>
+      <div id="fg-detail"><span class="fg-empty">click a node…</span></div>
+    </aside>
+  </div>
+
+  <script src="/static/graph_viewer.js"></script>
+  <script>
+    // Data endpoint is a sibling of this page (see web/__init__ routes). Real KB
+    // data when the job has artifacts on disk; synthetic sample otherwise.
+    window.mountAutopsyGraph("#fg-root", "{{ graph_json_url }}");
+  </script>
+</body>
+</html>

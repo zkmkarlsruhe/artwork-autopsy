@@ -5,6 +5,7 @@ file-reference clients rely on: resolve relative refs, skip external, promote ro
 from __future__ import annotations
 
 from autopsy.domain.cartography import RefEdge, normalize_local_ref, resolve_and_link
+from autopsy.domain.member_id import MemberIndex
 from autopsy.domain.runtime_graph import EdgeRelation, NodeRole, RunGraph
 
 
@@ -14,7 +15,13 @@ def test_normalize_local_ref_resolves_relative_and_skips_external() -> None:
     assert normalize_local_ref(src, "../top.html") == "top.html"
     assert normalize_local_ref(src, "/root.css") == "root.css"  # root-absolute → bundle-root
     assert normalize_local_ref(src, "a.html?v=2#frag") == "site/a.html"  # query/fragment stripped
-    for external in ("http://x.example/e.gif", "//cdn/x.js", "#anchor", "mailto:a@b", "javascript:1"):
+    for external in (
+        "http://x.example/e.gif",
+        "//cdn/x.js",
+        "#anchor",
+        "mailto:a@b",
+        "javascript:1",
+    ):
         assert normalize_local_ref(src, external) is None
 
 
@@ -22,7 +29,7 @@ def test_resolve_and_link_links_resolved_skips_external_flags_missing() -> None:
     g = RunGraph()
     for m in ("site/index.html", "site/sub/view.html", "site/logo.gif"):
         g.upsert(m, NodeRole.DATA, label=m.rsplit("/", 1)[-1])
-    member_set = {n.id for n in g.nodes}
+    index = MemberIndex(n.id for n in g.nodes)
     refs = [
         RefEdge(relation=EdgeRelation.INCLUDES, ref="sub/view.html", evidence="frame"),
         RefEdge(relation=EdgeRelation.INCLUDES, ref="logo.gif", evidence="img"),
@@ -33,7 +40,7 @@ def test_resolve_and_link_links_resolved_skips_external_flags_missing() -> None:
         g,
         "site/index.html",
         refs,
-        member_set,
+        index,
         src_role=NodeRole.PAGE,
         target_role=lambda t: NodeRole.PAGE if t.endswith(".html") else None,
     )
@@ -52,21 +59,21 @@ def test_resolve_and_link_links_resolved_skips_external_flags_missing() -> None:
 
 
 def test_resolve_and_link_basename_fallback_and_no_flag_missing() -> None:
-    """The file-reference client shape: bare decompiled names resolve via basename_index, and an
+    """The file-reference client shape: bare decompiled names resolve via the basename fallback, and an
     unresolved name is NOT flagged missing (that noise is left to the LLM)."""
     g = RunGraph()
     g.upsert("movie/start.dir", NodeRole.ASSET, label="start.dir")
     g.upsert("cast/extra.cst", NodeRole.ASSET, label="extra.cst")
-    member_set = {n.id for n in g.nodes}
-    basename_index = {"extra.cst": ["cast/extra.cst"], "start.dir": ["movie/start.dir"]}
+    index = MemberIndex(n.id for n in g.nodes)
     refs = [
         RefEdge(relation=EdgeRelation.READS, ref="extra.cst", evidence="cast"),  # bare → basename
         RefEdge(relation=EdgeRelation.READS, ref="ghost.dat", evidence="miss"),  # unresolved
     ]
-    resolve_and_link(
-        g, "movie/start.dir", refs, member_set, basename_index=basename_index, flag_missing=False
-    )
+    resolve_and_link(g, "movie/start.dir", refs, index, basename_fallback=True, flag_missing=False)
     reads = {(e.src, e.dst) for e in g.edges if e.relation is EdgeRelation.READS}
-    assert ("movie/start.dir", "cast/extra.cst") in reads  # bare name resolved via basename fallback
+    assert (
+        "movie/start.dir",
+        "cast/extra.cst",
+    ) in reads  # bare name resolved via basename fallback
     assert g.get("cast/extra.cst").important
     assert not g.get("movie/start.dir").detail.get("missing_local_refs")  # flag_missing=False

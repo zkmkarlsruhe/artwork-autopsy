@@ -20,9 +20,13 @@ from autopsy.domain.model import (
 )
 from autopsy.domain.runtime_graph import NodeRole
 from autopsy.domain.scoping import (
+    commodity_signal,
+    coordinate_matches_work,
     detect_opaque_subtrees,
+    is_authored_anchor,
     is_library_artifact_name,
     is_under_opaque,
+    sole_bundle_root,
 )
 
 # ── the detector ─────────────────────────────────────────────────────────────────────────────
@@ -113,6 +117,29 @@ def test_dense_subtree_flagged_non_auto() -> None:
     assert dense and dense[0].root == "deps" and dense[0].auto is False
 
 
+def test_dense_subtree_with_artwork_source_is_not_a_candidate() -> None:
+    """Regression (job-2690bf6326a8): a dense dir carrying the artwork's OWN analyzable source
+    (php/sh the code-semantics probe reads) is CODE, not a vendored dep, so it must NOT be offered
+    for collapse — else the LLM specialist non-deterministically collapsed the PHP backend and
+    starved code-semantics of the dispatcher/RFI/scrape (0 findings vs 173 on an identical bundle).
+    Here a backend dir of 15 .php/.sh source files + 290 cached scraped assets stays a candidate-free
+    tree, while a genuine vendored tree of the same size still collapses."""
+    src = [f"work/backend/btn/handler{i}.php" for i in range(12)] + [
+        "work/backend/btn/getImages.sh", "work/backend/btn/getMp3.sh", "work/backend/btn/xml.php"
+    ]
+    backend = src + [f"work/backend/btn/cache/scrape{i}.html" for i in range(290)]
+    subs = detect_opaque_subtrees(["work/index.html", *backend])
+    # The invariant: NO artwork source file is swallowed by a collapsed subtree. (A pure-asset
+    # cache/ subdir may still collapse — that's fine; the .php/.sh in btn/ stay analyzable.)
+    for f in src:
+        assert not any(f.startswith(s.root + "/") for s in subs), f
+    assert not any(s.root in ("work/backend", "work/backend/btn") for s in subs)
+    # control: same size but NO artwork source (pure binaries) still collapses as dense
+    vend = ["work/index.html"] + [f"work/blob/f{i}.bin" for i in range(305)]
+    subs2 = detect_opaque_subtrees(vend)
+    assert any(s.root == "work/blob" and s.kind == "dense-subtree" for s in subs2)
+
+
 def test_small_ordinary_tree_has_no_opaque_subtrees() -> None:
     assert detect_opaque_subtrees(["a/x.dir", "a/y.cst", "a/z.txt"]) == []
 
@@ -143,6 +170,124 @@ def test_is_library_artifact_name_keeps_engines_and_unversioned() -> None:
         "game.exe",
     ):
         assert not is_library_artifact_name(name), name
+
+
+def test_commodity_signal_flags_versioned_library_anywhere() -> None:
+    """A version-named library artifact is commodity by its NAME, in a lib dir OR loose at the root —
+    the generic published-artifact signal, never a hardcoded 'byte-buddy is commodity'."""
+    for member in (
+        "SurfaceBrowser-1.0/lib/byte-buddy-1.15.11.jar",
+        "byte-buddy-1.15.11.jar",  # loose at the bundle root — still commodity
+        "app/lib/antlr-2.7.7.jar",
+    ):
+        v = commodity_signal(member)
+        assert v is not None and v.signal == "library-artifact", member
+
+
+def test_commodity_signal_spares_authored_and_engines() -> None:
+    """An artist's hand-named unversioned artifact, a real engine label, and plain source trip NOTHING
+    (so an authored component is never subtracted)."""
+    for member in ("Work.jar", "bin/SurfaceBrowser", "Java", "src/main.py", "index.html"):
+        assert commodity_signal(member) is None, member
+
+
+def test_commodity_signal_vendored_subtree_and_generated() -> None:
+    """A member under an auto-opaque vendored subtree is commodity; so is a machine-generated file."""
+    subs = detect_opaque_subtrees(["w/main.js", "w/node_modules/left-pad/index.js"])
+    m = "w/node_modules/left-pad/index.js"
+    v = commodity_signal(m, under_opaque=is_under_opaque(m, subs))
+    assert v is not None and v.signal == "vendored-runtime"
+    gen = commodity_signal("w/vendor/jquery.min.js")
+    assert gen is not None and gen.signal == "generated"
+
+
+def test_commodity_signal_content_primary_maven_coordinate() -> None:
+    """CONTENT beats filename: a jar that SELF-DECLARES a Maven coordinate is CONFIDENT commodity even
+    with a version-named filename (guava/byte-buddy), regardless of the authored-anchor name hint."""
+    v = commodity_signal("lib/guava-33.4.0-jre.jar", maven_coordinate="com.google.guava/guava")
+    assert v.confidence == "confident" and "Maven coordinate" in v.reason
+    # even if the NAME matched the work, a non-work coordinate reaching here is a third-party lib.
+    v2 = commodity_signal(
+        "SB-1.2.jar", maven_coordinate="com.other/thing", authored_anchor=True
+    )
+    assert v2.confidence == "confident"
+
+
+def test_commodity_signal_content_primary_vendor_manifest() -> None:
+    """A bare-but-branded jar (vendor/bundle/module manifest, no Maven coord) is CONFIDENT commodity."""
+    v = commodity_signal("lib/somelib-1.0.jar", vendor_manifest=True)
+    assert v.confidence == "confident" and "vendor manifest" in v.reason
+
+
+def test_commodity_signal_vendor_manifest_respects_authored_anchor() -> None:
+    """A vendor/build manifest on a jar whose NAME matches the work is AMBIGUOUS, not confident: every
+    gradle/maven-built jar carries a build-tool ``Created-By`` (the artist's own included), so without a
+    Maven coordinate it can't confidently be subtracted. Regression for the gradle artist-jar bug."""
+    v = commodity_signal("lib/SurfaceBrowser-1.25.jar", vendor_manifest=True, authored_anchor=True)
+    assert v.confidence == "ambiguous" and "matches the work" in v.reason
+    # a non-anchor branded jar is still CONFIDENT commodity (unchanged).
+    assert commodity_signal("lib/somelib-1.0.jar", vendor_manifest=True).confidence == "confident"
+
+
+def test_commodity_signal_name_fallback_bare_jar() -> None:
+    """A BARE jar (no coordinate, no vendor manifest) falls to the NAME rule: version-named + name !=
+    work → CONFIDENT (antlr, too old for Maven); name == work → AMBIGUOUS (researcher)."""
+    antlr = commodity_signal("lib/antlr-2.7.7.jar")  # bare, non-anchor
+    assert antlr.confidence == "confident" and "bare version-named" in antlr.reason
+    art = commodity_signal("SurfaceBrowser-1.2.jar", authored_anchor=True)  # bare, name matches work
+    assert art.confidence == "ambiguous" and "plausible authored anchor" in art.reason
+    # non-jar confident structural signals unchanged.
+    subs = detect_opaque_subtrees(["w/main.js", "w/node_modules/x/i.js"])
+    m = "w/node_modules/x/i.js"
+    assert commodity_signal(m, under_opaque=is_under_opaque(m, subs)).confidence == "confident"
+    assert commodity_signal("w/vendor/x.min.js").confidence == "confident"
+
+
+def test_coordinate_matches_work() -> None:
+    """A jar whose Maven coordinate's artifactId names the work is the artist's OWN published jar."""
+    assert coordinate_matches_work("com.artist/surfacebrowser", "SurfaceBrowser-1.25")
+    assert not coordinate_matches_work("com.google.guava/guava", "SurfaceBrowser-1.25")
+    assert not coordinate_matches_work(None, "SurfaceBrowser-1.25")
+    assert not coordinate_matches_work("com.artist/surfacebrowser", "")  # no single bundle root
+
+
+def test_is_authored_anchor_matches_bundle_coordinate() -> None:
+    root = sole_bundle_root(
+        ["SurfaceBrowser-1.25/lib/SurfaceBrowser-1.25.jar", "SurfaceBrowser-1.25/lib/antlr-2.7.7.jar"]
+    )
+    assert root == "SurfaceBrowser-1.25"
+    assert is_authored_anchor("SurfaceBrowser-1.25/lib/SurfaceBrowser-1.25.jar", root)
+    assert not is_authored_anchor("SurfaceBrowser-1.25/lib/antlr-2.7.7.jar", root)
+    assert not is_authored_anchor("app/lib/byte-buddy-1.15.11.jar", "")  # no single bundle root
+
+
+def test_sole_bundle_root_ignores_non_file_nodes() -> None:
+    """jpackage regression: the run-graph mixes real bundle FILE paths (all under one ``<Name>/`` wrapper)
+    with SEMANTIC/reference nodes — system-library imports, the archive node, a ``network-endpoint`` URL.
+    Those are not bundle directories and must not fracture the top set, else the wrapper is lost and the
+    artist's own ``<Name>.jar`` is confidently subtracted instead of surfaced to the researcher."""
+    members = [
+        "SurfaceBrowser-1.250129.0/bin/SurfaceBrowser.bat",
+        "SurfaceBrowser-1.250129.0/lib/SurfaceBrowser-1.250129.0.jar",
+        "SurfaceBrowser-1.250129.0/lib/byte-buddy-1.15.11.jar",
+        "KERNEL32.dll",  # system import ref (no "/")
+        "libc.so.6",  # system import ref (no "/")
+        "sb-single.zip",  # the archive node (no "/")
+        "https://example.com/api",  # network endpoint (URL)
+    ]
+    root = sole_bundle_root(members)
+    assert root == "SurfaceBrowser-1.250129.0"
+    assert is_authored_anchor("SurfaceBrowser-1.250129.0/lib/SurfaceBrowser-1.250129.0.jar", root)
+
+
+def test_commodity_signal_prevalence_hash_is_authoritative() -> None:
+    """A whole-file SHA-256 in the goldens-seeded known-set is commodity regardless of NAME/location —
+    the content-prevalence signal (the doctrine's canonical authored-vs-commodity test)."""
+    known = frozenset({"a" * 64})
+    # an artwork-looking, unversioned name still resolves commodity when its bytes are catalogued
+    v = commodity_signal("mywork/renderer.jar", sha256="A" * 64, known_hashes=known)
+    assert v is not None and v.signal == "prevalence-hash"
+    assert commodity_signal("mywork/renderer.jar", sha256="b" * 64, known_hashes=known) is None
 
 
 def test_nested_detections_collapse_to_outermost_root() -> None:

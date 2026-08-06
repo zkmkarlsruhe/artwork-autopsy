@@ -112,11 +112,15 @@ is understood.** Facts accumulate on the graph; the LLM judges, it never extract
    fast quick-pass orients. Scale caps keep a multi-thousand-member bundle from exploding
    (capped-and-logged, never silently truncated). Output: a structured bag of facts, tagged
    host/guest/network.
-3. **Run-graph** — the facts become a first-class graph: typed nodes (entry/binary/runtime/data/
-   config/network) + edges (imports/reads/contains/connects). Targeted **deep-read** (per-runtime
-   decompilers, Ghidra via pyghidra-mcp on own-binary nodes) persists recovered sources onto the
-   drive. Findings attach to nodes — no per-round duplication.
-4. **Analyst session loop** — one pydantic-ai investigator (a dedicated **AGENT** tier) is seeded
+3. **Orient** — a deterministic bundle portrait (tree + executable metadata) is judged by an LLM:
+   it decides the entry point and partitions work from bundled-runtime commodity, then an
+   anchor-aware collapse drops the commodity bulk while keeping the judged work members visible.
+4. **Run-graph** — the facts become a first-class graph: typed nodes (entry/binary/runtime/data/
+   config/network) + edges (imports/reads/contains/connects). **Deep-read** drains every important
+   unread node to a fixpoint (per-runtime decompilers, Ghidra via pyghidra-mcp on own-binary
+   nodes) and persists recovered sources onto the drive. Findings attach to nodes — no per-round
+   duplication.
+5. **Analyst session loop** — one pydantic-ai investigator (a dedicated **AGENT** tier) is seeded
    with the deterministic leads and maps the artwork itself, using navigation / graph / extraction
    tools. It runs **until solved or coherent** (no step or token caps by default — a work with 300
    endpoints reviews all 300), bounded only by cooperative cancel and its own coherence judgment;
@@ -125,7 +129,7 @@ is understood.** Facts accumulate on the graph; the LLM judges, it never extract
    can answer the analyst's questions or push guidance mid-run — the circle-check that steers it
    past dead ends toward the real work. Dead backends get a **wayback prognosis** (capture / serve
    -from-archive proposal).
-5. **Synthesis + report** — the graph projects to an `IntakeReport` and the three artifacts:
+6. **Synthesis + report** — the graph projects to an `IntakeReport` and the three artifacts:
    verdict, file tree, entry point, runtime/dependency picture, revival runbook, suggested base-VM
    + tool set. A proposal, never auto-applied.
 
@@ -152,7 +156,7 @@ is understood.** Facts accumulate on the graph; the LLM judges, it never extract
 ## Status
 
 The standalone chassis, the Postgres job orchestrator, the deterministic static core, the
-run-graph, the runtime-module framework (17 modules), the per-runtime deep readers, and the
+run-graph, the runtime-module framework (21 modules), the per-runtime deep readers, and the
 agentic analyst (with human-in-the-loop chat) are built. The web / net.art composition module and
 the corpus A/B validation of the analyst are in progress. See the
 [**Roadmap**](ROADMAP.md) for shipped / in-progress / backfill, and the git-derived
@@ -165,7 +169,7 @@ contribution — and in the common case it's just **data**: one entry in
 [`src/autopsy/runtime/runtime-catalog.yaml`](src/autopsy/runtime/runtime-catalog.yaml) describing how to detect a runtime, which
 era → base-VM it implies, the ordered conservation recipe, the engines that re-run it, its
 identity-defining fidelity risks, and its dead servers. Optionally you add a **deep-reader**
-(`src/autopsy/reason/<runtime>.py`) and a **side-car Dockerfile** when a real decompiler can recover
+(`src/autopsy/readers/<runtime>.py`) and a **side-car Dockerfile** when a real decompiler can recover
 behaviour from the runtime's container.
 
 The model is **polyrepo, modules contributed in-repo via PR** — add the files, open one pull request,

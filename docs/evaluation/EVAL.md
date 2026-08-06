@@ -12,7 +12,7 @@
 | cyf-web-java | partial | interactive-multimedia | index.html | med | web/Java, 3 eps | PASS |
 | cyf-windows-java-gui | partial | runtime-dependent-application | windows-java-gui.exe | med | Windows GUI + Java | PASS |
 | native-GL-exe (gh) | partial | runtime-dependent-application | native-gl-fullscreen.exe | med | Win32 PE + OpenGL | PASS |
-| gh_Subfusion | partial | runtime-dependent-application | subfusion.exe | med | Director/Shockwave, 23 eps | PASS |
+| gh_director_game | partial | runtime-dependent-application | app.exe | med | Director/Shockwave, 23 eps | PASS |
 | mac-director | partial | interactive-multimedia | MACDIRECTOR_[mac] | med | Classic Mac + Director, 5 eps | PASS |
 | cyf-mac-director | partial | interactive-multimedia | MACDIRECTOR_[mac] | med | Classic Mac + Director, 4 eps | PASS |
 | cyf-wrapped-director | partial | runtime-dependent-application | SWDNLD.EXE | med | picked the bundled Shockwave INSTALLER stub | FAIL (installer-trap) |

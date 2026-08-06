@@ -169,3 +169,17 @@ def test_ip_with_explicit_port_kept_over_version_guard() -> None:
     assert clean_url("http://194.81.91.114:1626") == "http://194.81.91.114:1626"
     # …but a bare dotted-quad with no port + version shape stays rejected
     assert clean_url("http://5.12.01.701/") is None
+
+
+def test_bracketed_garbage_never_raises() -> None:
+    """A raw scan glues code syntax into a URL-shaped token; stdlib urlsplit raises
+    ValueError("Invalid IPv6 URL") on a bracket in the authority, which crashed the whole
+    build-graph phase (run: eden-garden, "build-graph: FAILED (Invalid IPv6 URL)").
+    Unparseable -> not a plausible endpoint -> None, never an exception."""
+    from autopsy.domain.url_hygiene import safe_urlsplit
+
+    assert clean_url("http://good[13]host/x") is None
+    assert clean_url("http://[not-an-ipv6/index.html") is None
+    assert safe_urlsplit("//goodUrls[13]") is None
+    # a REAL bracketed IPv6 literal still parses
+    assert safe_urlsplit("http://[::1]:8080/x") is not None

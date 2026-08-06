@@ -19,11 +19,48 @@
     </p>
   </header>
 
+  {# At a glance — the ~10-second researcher read, assembled deterministically from the manifest
+     (autopsy.domain.summary). Leads with what the work IS, then how it runs / behaves / what it
+     reaches, and closes on the honest uncertainty statement + verdict. #}
+  {% if summary %}
+  <section class="summary">
+    <h3>At a glance</h3>
+    {% if summary.headline %}
+    <p class="headline">{{ summary.headline }}{% if summary.work_kind %} <span class="muted">({{ summary.work_kind }})</span>{% endif %}</p>
+    {% endif %}
+    <ul>
+      {% set need = summary.runtimes | join(", ") %}
+      {% if need or summary.host %}<li><strong>Runs on:</strong> {{ [need, summary.host] | select | join(" on ") }}</li>{% endif %}
+      {% if summary.behaviours %}<li><strong>What it does:</strong> {{ summary.behaviours | join("; ") }}</li>{% endif %}
+      {% if summary.endpoints %}<li><strong>Contacts online:</strong>
+        {% for url, st in summary.endpoints %}<code>{{ url }}</code> ({{ st }}){% if not loop.last %}, {% endif %}{% endfor %}
+        {% if summary.endpoints_overflow %} (+{{ summary.endpoints_overflow }} more){% endif %}</li>{% endif %}
+      {% if summary.peripherals %}<li><strong>Physical hardware:</strong> {{ summary.peripherals | join(", ") }}</li>{% endif %}
+      {% if summary.dependencies %}<li><strong>Extra files it needs (bundled with it):</strong> {{ summary.dependencies }}</li>{% endif %}
+    </ul>
+    <div class="uncertainty">
+      <strong>What is uncertain</strong>
+      <p>Confidence <strong>{{ summary.confidence or "?" }}</strong> &middot; analysis
+        {{ "complete" if summary.complete else ("PARTIAL (composed from notes)" if summary.partial else "incomplete") }}{% if summary.citations_valid is not none %}, {{ summary.citations_valid }} pieces of evidence checked{% endif %}.</p>
+      {% if summary.hallucinated %}
+      <p>{{ summary.hallucinated | length }} claim(s) the tool itself flagged as not backed by evidence &mdash; treat as unverified:
+        {% for h in summary.hallucinated %}<code>{{ h }}</code>{% if not loop.last %}; {% endif %}{% endfor %}</p>
+      {% endif %}
+      {% if summary.unknowns %}
+      <p>Open questions:</p>
+      <ul>{% for u in summary.unknowns %}<li>{{ u }}</li>{% endfor %}{% if summary.unknowns_overflow %}<li class="muted">(+{{ summary.unknowns_overflow }} more)</li>{% endif %}</ul>
+      {% endif %}
+    </div>
+    {% if summary.verdict %}<p class="verdict"><strong>Verdict:</strong> {{ summary.verdict }}</p>{% endif %}
+  </section>
+  {% endif %}
+
   {# Investigation — the agentic analyst's deliverable: what the work IS, its crucial parts, and
      every network endpoint judged generically. This is the headline of the new pipeline. #}
   {% if inv.what_it_is or inv.components %}
   <section class="investigation">
     <h3>Investigation <span class="muted">(analyst)</span></h3>
+    <p class="section-help">What the analysis concluded this work is, the parts that make it run, and every place on the internet it tries to reach &mdash; each claim pointing to the evidence behind it, with anything still uncertain flagged.</p>
     {% if inv.what_it_is %}<p>{{ inv.what_it_is }}</p>{% endif %}
     {% if inv.runtime %}<p><strong>Runtime:</strong> {{ inv.runtime }}</p>{% endif %}
     <p class="badges">
@@ -69,24 +106,62 @@
     {% endif %}
   </section>
 
-  {# Behavior map — the SEMANTIC "how it works together" picture a researcher reads first.
-     Rendered client-side by mermaid (index.html drives it on htmx:afterSwap). The structural
-     run graph rides in a <details> below it. #}
-  {% if behavior_diagram or run_diagram %}
+  {# How it works together — two PRE-RENDERED (server-side Graphviz) pictures, each with a plain-
+     language reading for a non-coder and a visual colour/shape/line legend. No client-side layout. #}
+  {% if behavior_svg or run_svg %}
   <section class="diagrams">
     <h3>How it works together</h3>
-    {% if behavior_diagram %}
+    <p class="section-help">Two pictures of the same work: what it <strong>does</strong> (its behaviour), and how its files <strong>fit together</strong> (its structure). Each comes with a plain-language description and a short guide to reading it &mdash; no technical background needed.</p>
+    {% if behavior_svg %}
     <figure class="diagram">
-      <figcaption>Behavior map — components, behaviours, assets, endpoints (<code>!</code> = observed running, <code>?</code> = conflict).</figcaption>
-      <div class="mermaid">{{ behavior_diagram }}</div>
+      <figcaption>What the work does &mdash; a map of its behaviour.</figcaption>
+      {% if behavior_reading %}<p class="graph-reading">{{ behavior_reading }}</p>{% endif %}
+      <div class="graph-wrap">{{ behavior_svg|safe }}</div>
+      <details class="graph-key" open>
+        <summary>How to read this graph</summary>
+        {{ behavior_legend|safe }}
+        <p class="muted">Each shape is one part of the work; an arrow points from a part to what it uses. An <code>!</code> means we saw the work do this while it ran; a <code>?</code> means the evidence disagreed. The full technical detail is in the tables further down.</p>
+      </details>
     </figure>
     {% endif %}
-    {% if run_diagram %}
+    {% if behaviours %}
+    <details class="behaviours" open>
+      <summary>Behaviours (capabilities)</summary>
+      <p class="section-help">Each thing the work actually does, matched to the part of it responsible. <strong>observed</strong> says whether we saw it happen while the work ran, or worked it out from reading the files.</p>
+      <table>
+        <thead><tr><th>component</th><th>behaviour</th><th>observed</th></tr></thead>
+        <tbody>
+        {% for comp, text, observed in behaviours %}
+          <tr><td>{{ comp or "—" }}</td><td>{{ text }}</td><td>{{ "runtime" if observed else "static" }}</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </details>
+    {% endif %}
+    {% if run_svg %}
     <details class="diagram-run">
-      <summary>Structural run graph</summary>
+      <summary>How the files fit together (structure)</summary>
       <figure class="diagram">
-        <div class="mermaid">{{ run_diagram }}</div>
+        <figcaption>How the files fit together &mdash; the work's internal structure.</figcaption>
+        {% if run_reading %}<p class="graph-reading">{{ run_reading }}</p>{% endif %}
+        <div class="graph-wrap">{{ run_svg|safe }}</div>
+        <details class="graph-key" open>
+          <summary>How to read this graph</summary>
+          {{ run_legend|safe }}
+          <p class="muted">Each box is a file inside the work; an arrow points from a file to the other files it needs. A bold outline and a <code>*</code> mark a file worth a close look. Files in the same folder are grouped in a labelled box, and many near-identical data files are folded into one &ldquo;N data files&rdquo; box. Byte-identical copies of a file (the same file kept in several folders) are merged into one box marked &ldquo;N identical copies&rdquo;; files that share a name but differ in content are kept separate and marked &ldquo;different version&rdquo;.</p>
+        </details>
       </figure>
+      {% if run_folded %}
+      <details class="folded-copies">
+        <summary>Identical copies merged in the graph ({{ run_folded | length }})</summary>
+        <p class="section-help">These files are byte-for-byte identical copies kept in several folders. The graph shows each set as one box to avoid clutter; every location is listed here.</p>
+        <ul>
+          {% for name, folders in run_folded %}
+          <li><code>{{ name }}</code> &mdash; the same file in {{ folders | length }} folders: {% for f in folders %}<code>{{ f }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</li>
+          {% endfor %}
+        </ul>
+      </details>
+      {% endif %}
     </details>
     {% endif %}
   </section>
@@ -94,6 +169,7 @@
 
   {# The 3 conservation layers (DESIGN §1B). #}
   <section class="layers">
+    <p class="section-help">The work described in three layers: the <strong>machine</strong> it expects (operating system, screen, attached hardware), the <strong>application</strong> itself (the software it runs inside and the other files it needs), and what it reaches out to on the <strong>internet</strong>.</p>
     <article class="layer host">
       <h3>Host / machine</h3>
       <ul>
@@ -111,7 +187,7 @@
         <li>Entry point: <code>{{ guest.entry_point or "?" }}</code></li>
       </ul>
       {% if guest.dependency_graph %}
-      <p class="muted">Dependencies:</p>
+      <p class="muted">Other files it needs (dependencies) &mdash; <strong>closed</strong> means the needed file is present in the bundle, <strong>open</strong> means it is missing and must be found:</p>
       <ul class="deps">
         {% for dep in guest.dependency_graph %}
         <li><code>{{ dep["from"] }}</code> needs {{ dep.needs | join(", ") }} — {{ dep.status }}</li>
@@ -122,6 +198,7 @@
 
     <article class="layer network">
       <h3>Network / service</h3>
+      <p class="section-help">Addresses on the internet the work tries to contact, each tagged with whether it belongs to the artwork or is background noise, whether it still works today, and how a future exhibition would keep it working.</p>
       {% if network.endpoints %}
       <ul>
         {% for e in network.endpoints %}
@@ -138,6 +215,7 @@
   {# Fidelity risks — identity-defining experiential properties (DESIGN §6.1 Part B #1). #}
   <section class="fidelity">
     <h3>Fidelity risks</h3>
+    <p class="section-help">The parts of the experience most at risk of being lost or altered when the work is moved to new hardware &mdash; the things a faithful re-exhibition must get right.</p>
     {% if manifest.fidelity_risks %}
     <ul>
       {% for fr in manifest.fidelity_risks %}

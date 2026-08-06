@@ -59,7 +59,7 @@ a *typed opinion*; the **reconciler** (§1.3) picks a winner and records the res
 | L5 | **Container introspect** | **Tika** `/rmeta` (already planned, DESIGN §4) | recursive ID of *nested* members + true type inside OLE2/ZIP | one tool that walks the tree; resolves container→true-type ([h]) |
 | L6 | **Fingerprint** | **NEW `fingerprint` tool** (exact hash table + TLSH) | KNOWN artwork/tool identity, not just format-class | ScummVM/NSRL model — identity beats format when a build is catalogued (§3) |
 
-`detect_runtime` (already present) stays as the **format→runtime mapping** consumer downstream of
+the runtime catalog dispatch stays as the **format→runtime mapping** consumer downstream of
 L1–L3 (it reads the reconciled class, not raw magika). It is policy, not identification.
 
 ### 1.2 Precedence — the authority ladder
@@ -181,7 +181,7 @@ Design notes:
   `application/x-director` PUID can't express ([r]).
 - **Authorware** gets at least an ext-anchored `authorware` class (low confidence, `basis=extension`)
   so it stops being `unknown`; the runbook can then flag "needs Authorware runtime / RunA7R" via the
-  existing `detect_runtime` table (which already lists `.a7r/.a7p/.aam`).
+  existing runtime catalog (which already lists `.a7r/.a7p/.aam`).
 - **Feed these upstream too.** Where ZKM has clean samples, a conservator can later *submit* the
   Director cast / Authorware signatures to **PRONOM Research Week** and add a freedesktop MIME-info
   entry, so the gap closes in the canon — but the local `legacy_sigs` pack is the immediate fix and
@@ -355,7 +355,7 @@ Net effect: magika stays the **fast pre-filter** it's good at (cheap triage over
 strong on scripts/macros), but it can no longer (a) decide text-vs-binary routing for legacy formats
 it mis-IDs, nor (b) sit in the guest layer dressed as a runtime/dependency fact. The dependency graph
 and runtime story are built only from **binary_parse dependency findings** + **reconciled
-format_class** + **detect_runtime** — never from a raw content-type ML guess.
+format_class** + **the runtime dispatch** — never from a raw content-type ML guess.
 
 ---
 

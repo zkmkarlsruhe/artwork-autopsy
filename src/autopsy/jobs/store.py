@@ -144,7 +144,8 @@ class JobStore:
                   timeout_s = EXCLUDED.timeout_s,
                   submitted_at = now(),
                   claimed_by = NULL, claimed_at = NULL, heartbeat_at = NULL,
-                  finished_at = NULL, error = NULL, result = NULL
+                  finished_at = NULL, error = NULL, result = NULL,
+                  cancel_requested = false
                 WHERE jobs.status = ANY(%(terminal)s)
                 RETURNING job_id
                 """,
@@ -258,12 +259,43 @@ class JobStore:
                 (job_id,),
             )
 
-    def mark_running(self, job_id: str) -> None:
-        """The child process announces it is alive and analyzing (claimed -> running)."""
+    @staticmethod
+    def _claim_guard(
+        owner: str | None, attempt: int | None
+    ) -> tuple[str, dict[str, Any]]:
+        """Build the ``AND claimed_by = … AND attempt = …`` predicate for a child-side transition.
+
+        A child owns its row via a CLAIM IDENTITY (``claimed_by`` + ``attempt``, both set atomically
+        by :meth:`claim`/:meth:`claim_specific`). Gating every child-side write on it means an
+        ORPHANED child whose job was requeued and re-claimed by another worker — or by the same
+        runner on a later attempt — cannot overwrite the live claim's row (the double-execution bug).
+        Both parts are optional so in-process/test callers that don't thread a claim through keep the
+        unconditional by-id behaviour.
+        """
+        guard = ""
+        params: dict[str, Any] = {}
+        if owner is not None:
+            guard += " AND claimed_by = %(owner)s"
+            params["owner"] = owner
+        if attempt is not None:
+            guard += " AND attempt = %(attempt)s"
+            params["attempt"] = attempt
+        return guard, params
+
+    def mark_running(
+        self, job_id: str, *, owner: str | None = None, attempt: int | None = None
+    ) -> None:
+        """The child process announces it is alive and analyzing (claimed -> running).
+
+        Gated on the caller's claim identity (see :meth:`_claim_guard`) so a stale orphan can't
+        resurrect a row a live worker now owns.
+        """
+        guard, params = self._claim_guard(owner, attempt)
         with self._pool.connection() as conn:
             conn.execute(
-                "UPDATE jobs SET status = 'running', heartbeat_at = now() WHERE job_id = %s",
-                (job_id,),
+                "UPDATE jobs SET status = 'running', heartbeat_at = now() "
+                "WHERE job_id = %(job_id)s" + guard,
+                {"job_id": job_id, **params},
             )
 
     def finish(
@@ -273,30 +305,54 @@ class JobStore:
         *,
         result: dict[str, Any] | None = None,
         error: str | None = None,
+        owner: str | None = None,
+        attempt: int | None = None,
     ) -> None:
-        """Terminal transition (done / done-partial / failed) with the result SUMMARY (not artifacts)."""
+        """Terminal transition (done / done-partial / failed) with the result SUMMARY (not artifacts).
+
+        Gated on the caller's claim identity (see :meth:`_claim_guard`) so an orphaned child cannot
+        overwrite the terminal verdict of a worker that superseded it.
+        """
         if status not in _TERMINAL:
             raise ValueError(f"not a terminal status: {status!r}")
+        guard, params = self._claim_guard(owner, attempt)
         with self._pool.connection() as conn:
             conn.execute(
-                """
-                UPDATE jobs SET status = %s, result = %s, error = %s, finished_at = now()
-                WHERE job_id = %s
-                """,
-                (status, Json(result) if result is not None else None, error, job_id),
+                "UPDATE jobs SET status = %(status)s, result = %(result)s, error = %(error)s, "
+                "finished_at = now() WHERE job_id = %(job_id)s" + guard,
+                {
+                    "status": status,
+                    "result": Json(result) if result is not None else None,
+                    "error": error,
+                    "job_id": job_id,
+                    **params,
+                },
             )
 
-    def mark_awaiting(self, job_id: str, *, result: dict[str, Any] | None = None) -> None:
+    def mark_awaiting(
+        self,
+        job_id: str,
+        *,
+        result: dict[str, Any] | None = None,
+        owner: str | None = None,
+        attempt: int | None = None,
+    ) -> None:
         """STEP 1.5 PAUSE: the child ran preflight, found a possible bundled runtime, and is holding
         for the researcher. Non-terminal, non-claimable — the row rests until :meth:`resume` (confirm)
-        requeues it or the API cancels it. Keeps the preflight summary in ``result`` for the UI."""
+        requeues it or the API cancels it. Keeps the preflight summary in ``result`` for the UI.
+
+        Gated on the caller's claim identity (see :meth:`_claim_guard`).
+        """
+        guard, params = self._claim_guard(owner, attempt)
         with self._pool.connection() as conn:
             conn.execute(
-                """
-                UPDATE jobs SET status = 'awaiting-confirmation', result = %s, heartbeat_at = NULL
-                WHERE job_id = %s
-                """,
-                (Json(result) if result is not None else None, job_id),
+                "UPDATE jobs SET status = 'awaiting-confirmation', result = %(result)s, "
+                "heartbeat_at = NULL WHERE job_id = %(job_id)s" + guard,
+                {
+                    "result": Json(result) if result is not None else None,
+                    "job_id": job_id,
+                    **params,
+                },
             )
 
     def resume(self, job_id: str) -> bool:
@@ -307,7 +363,8 @@ class JobStore:
             row = conn.execute(
                 """
                 UPDATE jobs SET status = 'queued',
-                  claimed_by = NULL, claimed_at = NULL, heartbeat_at = NULL, finished_at = NULL
+                  claimed_by = NULL, claimed_at = NULL, heartbeat_at = NULL, finished_at = NULL,
+                  cancel_requested = false
                 WHERE job_id = %s AND status = 'awaiting-confirmation'
                 RETURNING job_id
                 """,
@@ -510,6 +567,26 @@ class JobStore:
                 (job_id, sender, kind, body, ref_id),
             ).fetchone()
             return int(row[0]) if row else 0
+
+    def record_scope_decision(self, job_id: str, scope: str) -> None:
+        """Persist the researcher's network-scope decision DURABLY as a sticky (never-consumed) message
+        keyed to the job, so a later attempt or analyst session REUSES it instead of re-asking the same
+        question. The newest decision wins. Best-effort — the caller guards IO (chat must never fail a run)."""
+        self.post_message(job_id, "researcher", "scope-decision", scope[:4000])
+
+    def scope_decision(self, job_id: str) -> str | None:
+        """The researcher's most recent durable network-scope decision, or None. Does NOT consume it —
+        it must survive every attempt/session so the gate never re-asks a question already answered."""
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT body FROM job_messages
+                WHERE job_id = %s AND sender = 'researcher' AND kind = 'scope-decision' AND body <> ''
+                ORDER BY id DESC LIMIT 1
+                """,
+                (job_id,),
+            ).fetchone()
+            return str(row[0]) if row else None
 
     def messages(self, job_id: str, *, after_id: int = 0, limit: int = 500) -> list[dict[str, Any]]:
         """The whole chat log oldest-first (incremental with ``after_id``) — the web renders this."""

@@ -43,7 +43,7 @@ def _members(root: Path) -> list[tuple[str, str]]:
 
 def test_catalog_loads_18_modules_plus_fallback() -> None:
     modules, fallback = load_catalog()
-    assert len(modules) == 18, "the catalog must define exactly the 18 runtime modules"
+    assert len(modules) == 21, "the catalog must define exactly the 21 runtime modules"
     ids = {m.id for m in modules}
     for expected in (
         "director",
@@ -58,12 +58,15 @@ def test_catalog_loads_18_modules_plus_fallback() -> None:
         "hypercard",
         "web_html",
         "dos",
+        "console_rom",
+        "script_interpreter",
         "scummvm_engine",
         "modern_web",
         "pulse3d",
         "firefox_extension",
         "safari_extension",
         "unity",
+        "max_msp",
     ):
         assert expected in ids
     assert fallback.id == "_fallback"
@@ -123,6 +126,41 @@ def test_module_matches_is_protocol_shaped() -> None:
     m = director.matches("/tmp/front.dir", head, None)
     assert m is not None and m.confidence is Confidence.HIGH
     assert m.layer_fired == "container"
+
+
+# ---------------------------------------------------------------------------
+# require_magic — a magic-defined runtime never decides on an ambiguous extension alone
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["RESEARCHER-NOTES.md", "dump.bin"])
+def test_console_rom_ignores_ambiguous_extension_alone(name: str) -> None:
+    """``.md`` (Sega Mega Drive AND Markdown) / ``.bin`` (raw ROM AND any blob) must NOT decide the
+    console-ROM runtime on the extension alone — the module is ``require_magic``. Regression for a
+    real bundle whose ``RESEARCHER-NOTES.md`` was reported as 'requires an emulator'."""
+    modules, _ = load_catalog()
+    console = next(m for m in modules if m.id == "console_rom")
+    assert console.require_magic is True
+    head = b"# Researcher notes\n\nplain markdown, definitely not a cartridge.\n"
+    assert console.matches(f"/tmp/{name}", head, None) is None
+
+
+def test_console_rom_still_matches_real_ines_magic() -> None:
+    """A genuine iNES ROM (``NES\\x1a`` @0) still fires — the magic layer is its real decision."""
+    modules, _ = load_catalog()
+    console = next(m for m in modules if m.id == "console_rom")
+    m = console.matches("/tmp/game.nes", b"NES\x1a\x02\x01" + b"\x00" * 250, None)
+    assert m is not None and m.confidence is Confidence.HIGH and m.layer_fired == "magic"
+
+
+def test_console_rom_still_matches_real_sega_magic() -> None:
+    """A real ``.md`` Sega Mega Drive ROM is caught by its ``SEGA`` @0x100 header — the magic
+    corroborates the otherwise-ambiguous extension."""
+    modules, _ = load_catalog()
+    console = next(m for m in modules if m.id == "console_rom")
+    head = b"\x00" * 256 + b"SEGA GENESIS    " + b"\x00" * 240
+    m = console.matches("/tmp/sonic.md", head, None)
+    assert m is not None and m.confidence is Confidence.HIGH and m.layer_fired == "magic"
 
 
 # ---------------------------------------------------------------------------
@@ -292,7 +330,7 @@ def test_js_injected_embed_composes_via_web_probe(kb: IntakeReport, tmp_path: Pa
     )
     # The Flash <embed> exists only as a string a .js writes at runtime — never in the HTML.
     (tmp_path / "art.js").write_text(
-        "document.write('<embed type=\"application/x-shockwave-flash\" src=\"intro.swf\">');"
+        'document.write(\'<embed type="application/x-shockwave-flash" src="intro.swf">\');'
     )
     # web_probe (static phase 1) runs before dispatch and lands its findings in the KB.
     kb.findings.extend(web_probe(str(tmp_path / "art.js"), kb))
@@ -425,6 +463,43 @@ def test_mz_family_dos(kb: IntakeReport, tmp_path: Path) -> None:
     (tmp_path / "game.exe").write_bytes(bytes(buf))
     comp = dispatch(_members(tmp_path), kb)
     assert comp.module_ids == ["dos"]
+
+
+def test_mz_family_requires_mz_magic(kb: IntakeReport, tmp_path: Path) -> None:
+    """A non-MZ member must NEVER match the MZ family (native_pe/dotnet/dos).
+
+    Regression: ``native_pe``'s catalog NE/LE/PE signatures carry an ``at: e_lfanew`` qualifier
+    that ``MagicSig`` does not model, so ``_magic_layer`` evaluated them at offset 0. An iNES ROM
+    begins with ``NES\\x1a`` = ``4E 45 53 1A`` → its first two bytes ``4E 45`` (``"NE"``) collided
+    with the 16-bit-NE signature and false-fired ``native_pe`` (wrong Win-XP base VM). The MZ family
+    is now gated on a real ``MZ`` header before the generic magic layer runs.
+    """
+    (tmp_path / "mario.nes").write_bytes(b"NES\x1a" + b"\x00" * 64)  # iNES header
+    comp = dispatch(_members(tmp_path), kb)
+    assert not ({"native_pe", "dotnet", "dos"} & set(comp.module_ids)), comp.module_ids
+
+
+def test_console_rom_ines(kb: IntakeReport, tmp_path: Path) -> None:
+    """An iNES ROM dispatches to console_rom on the Linux/emulator host — never native_pe."""
+    (tmp_path / "mario.nes").write_bytes(b"NES\x1a" + b"\x00" * 64)
+    comp = dispatch(_members(tmp_path), kb)
+    assert comp.module_ids == ["console_rom"]
+    assert comp.base_vm == "linux-debian"
+
+
+def test_script_interpreter_shebang(kb: IntakeReport, tmp_path: Path) -> None:
+    """A shebang'd Perl script → script_interpreter / linux-debian (was _fallback / unknown)."""
+    (tmp_path / "forkbomb").write_text("#!/usr/bin/perl\nfork while fork;\n")
+    comp = dispatch(_members(tmp_path), kb)
+    assert "script_interpreter" in comp.module_ids
+    assert comp.base_vm == "linux-debian"
+
+
+def test_script_interpreter_by_extension(kb: IntakeReport, tmp_path: Path) -> None:
+    """A bare interpreter-extension source (no shebang) still fires via the extension layer."""
+    (tmp_path / "gen.py").write_text("import sys\nprint('art')\n")
+    comp = dispatch(_members(tmp_path), kb)
+    assert "script_interpreter" in comp.module_ids
 
 
 # ---------------------------------------------------------------------------

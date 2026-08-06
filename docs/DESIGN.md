@@ -530,7 +530,7 @@ mirrors **FITS**: many tools → one normalized model → conflicts **surfaced, 
 | `validate` | **JHOVE** (per file, JSON handler) | 3 | `{format, version, status(well-formed/valid), profiles[], messages[]}` — once-per-file to dodge the multi-file JSON bug (https://github.com/openpreserve/jhove) |
 | `binary_parse` | **pefile** + **LIEF** (parse-only) | 1, 3 | `{format, machine, imports[](dll→funcs / DT_NEEDED sonames), exports[], sections[], is_dotnet, subsystem}` — deps WITHOUT executing (`readelf -d`, never `ldd`) (https://lief.re · https://github.com/erocarrera/pefile) |
 | `entry_point` | header/manifest parse (**authoritative**) | 1 | PE `AddressOfEntryPoint`/subsystem, ELF `e_entry`, JAR `Main-Class`, `autorun.inf open=`, `package.json` main, `.desktop Exec=` → the entry point the LLM may **not** override |
-| `detect_runtime` | magic-byte + manifest rules | 1, 3 | runtime/interpreter signals: shebang, .NET (COM dir 15 / `BSJB`), Java (`CAFEBABE`), SWF (`[FC]WS`+version → Ruffle), Director (`XFIR`/`RIFX` → DirPlayer), dep manifests + lockfiles |
+| runtime dispatch (`runtime/dispatch.py`, catalog-driven) | ext + magic + container + embedded-string ladder over `runtime-catalog.yaml` | dispatch phase | runtime/interpreter signals: shebang, .NET (`BSJB`), Java (`CAFEBABE`), SWF (`[FC]WS` → Ruffle), Director (`XFIR`/`RIFX` → DirPlayer), console/ROM magic, dep manifests |
 | `decompile` *(MCP)* | **pyghidra-mcp / radare2-mcp / binwalk** (`MODELS.md §2`) | 3 | decompiled functions, strings, structure for **packed/obfuscated** binaries — read intent without executing |
 | `scan_strings` | strings + regex scan | 3 | embedded URLs / absolute paths / launch refs → **portability**, **dead-link / Wayback** and **network-dependency** notes (preservation concerns, not threat IOCs) |
 | `resolve_toolbox` *(fleet)* | rvmc tools-box catalog query | 5 | candidate `Tool`s ranked via `handles_mime`/`handles_ext`/`os_compat`/`relations` + their `tool_card` (research 65 — `vmctl_core/tools.py`) |
@@ -799,7 +799,7 @@ immediate payoff) before the untrusted-artwork pipeline depth.
 | Phase | Deliverable | Notes |
 |---|---|---|
 | **P0 — standalone skeleton** | compose stack (api · worker · redis), `POST /jobs` → enqueue → worker, `GET /jobs/{id}`; **local-disk** storage; LiteLLM seam (bundled or external); **PydanticAI** loop scaffold; minimal web UI w/ `web_ui.enabled` switch | Service runs + is testable with **no rvmc**. The chassis everything else slots into. |
-| **P1 — DETERMINISTIC static core (no LLM)** | Phase 1 tools: `unpack`(**fork-aware**), `identify`(Siegfried), `extract_meta`(Tika), `media_info`, `exif`, `binary_parse`, **`entry_point`** (authoritative), `detect_runtime`; normalized KB + file tree + host/guest/network tagging; static-only KB artifact | Demo-able: drop archive → format/tree KB. Pure preservation tool, valuable with zero AI. The deterministic ground truth everything else builds on. |
+| **P1 — DETERMINISTIC static core (no LLM)** | Phase 1 tools: `unpack`(**fork-aware**), `identify`(Siegfried), `extract_meta`(Tika), `media_info`, `exif`, `binary_parse`, **`entry_point`** (authoritative); runtime detection via the catalog dispatch phase; normalized KB + file tree + host/guest/network tagging; static-only KB artifact | Demo-able: drop archive → format/tree KB. Pure preservation tool, valuable with zero AI. The deterministic ground truth everything else builds on. |
 | **P2 — ENRICHMENT consumer** | `POST /enrich`; Phase 1 + one `analysis/think` pass → `EnrichmentProposal`; (fleet) write-back as `draft` `history[]` events | **Build before artwork intake.** Known catalog binaries; immediate payoff filling the AI-resolvable registry (research 65). |
 | **P3 — the AI pipeline → three artifacts** | Phases 2–5: thinking pass (entry-point intent-disambiguation, **deterministic owns it**), plan-driven Phase 3 (+RE-MCP decompile), **gated** reflection loop (replan + circuit-breaker), `analysis/fast`+`analysis/think`, the approach playbook (§3A) as priors, all guardrails, `validate`(JHOVE)+`scan_strings`; emit **KB + Runbook + Suggestions** incl. `fidelity_risk` | The artwork intake loop. First end-to-end "drop archive → three artifacts". |
 | **P4 — S3 + fleet embedding** | optional S3 storage (MinIO/Cubbit) w/ disk fallback; fleet LiteLLM target; rvmc client: `resolve_toolbox`, **KB→OWUI RAG load**, runbook into project, "Create project from this analysis"; web UI disabled in fleet | Wires the standalone service into rvmc as one client; the human-driven handoff (§7). |
@@ -919,7 +919,7 @@ runbook to a human-in-the-loop executor. So we are filling a gap, not duplicatin
 6. **Work-kind controlled vocabulary.** Define the enum (interactive-multimedia, net-art, video,
    software-art, 3d-vrml, …) — align with the tools-box `category` vocab + PRONOM `class`.
 7. **Mac OS 9 / PPC characterization gaps.** Resource-fork / Director-projector `.app` bundles,
-   HyperCard — preservation tools are weak here; fork-aware ingest (§9.1) + bespoke `detect_runtime`
+   HyperCard — preservation tools are weak here; fork-aware ingest (§9.1) + a bespoke runtime-catalog module
    rules (research 10 §1.3 / research 50 VRML).
 8. **Long-term KB storage (fleet).** KB into project + OWUI RAG on hand-off + cross-project
    provenance — but KB domain (ZKM vs private-lab) must be confirmed, not guessed.

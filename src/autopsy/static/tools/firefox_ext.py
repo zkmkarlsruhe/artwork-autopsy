@@ -293,8 +293,10 @@ def _webextension_runtime_finding(target: str, name: str, manifest: dict[str, ob
 def _webextension_dependency_finding(
     target: str, name: str, manifest: dict[str, object], npapi: list[str]
 ) -> Finding:
-    permissions = manifest.get("permissions") or []
-    content_scripts = manifest.get("content_scripts") or []
+    permissions = manifest.get("permissions")
+    permissions = permissions if isinstance(permissions, list) else []
+    content_scripts = manifest.get("content_scripts")
+    content_scripts = content_scripts if isinstance(content_scripts, list) else []
     detail: dict[str, object] = {
         "from": name,
         "module_id": "firefox_extension",

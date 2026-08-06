@@ -194,6 +194,44 @@ form#drop { margin-top: 2rem; }
 .phase-trace summary { font-family: var(--sans); cursor: pointer; color: var(--ink-faint); }
 .actions a { color: var(--accent); }
 
+/* at-a-glance summary — the ~10-second researcher read at the top of the report card */
+.report .summary { background: var(--paper-edge); border: 1px solid var(--rule); border-radius: 10px;
+  padding: .8rem 1.1rem; margin-top: 1.2rem; }
+.report .summary h3 { margin-top: 0; }
+.summary .headline { font-size: 1.05rem; margin: .2rem 0 .5rem; }
+.summary ul { margin: .3rem 0; padding-left: 1.2rem; }
+.summary .uncertainty { background: var(--accent-soft); border-left: 3px solid var(--warn);
+  padding: .5rem .8rem; border-radius: 0 8px 8px 0; margin: .7rem 0 .3rem; }
+.summary .uncertainty p { margin: .3rem 0; }
+.summary .verdict { margin: .5rem 0 0; }
+
+/* plain-language, curator-facing lead-ins that open a section (what it shows + how to read it) */
+.section-help { color: var(--ink-soft); font-size: .86rem; margin: .1rem 0 .7rem; }
+
+/* pre-rendered graphs (behavior map + run graph) — inline Graphviz SVG, laid out server-side */
+.diagrams figure.diagram { margin: .8rem 0; }
+.diagrams figcaption { color: var(--ink-soft); font-size: .84rem; margin-bottom: .35rem; }
+.graph-reading { font-size: .95rem; margin: .2rem 0 .6rem; }
+.graph-wrap { background: #fff; border: 1px solid var(--rule); border-radius: 8px; padding: .8rem;
+  overflow: auto; max-height: 80vh; }
+.graph-wrap .graph-svg { display: block; margin: 0 auto; }
+details.graph-key { margin: .5rem 0 0; }
+details.graph-key > summary { font-family: var(--sans); font-weight: 600; font-size: .88rem;
+  cursor: pointer; color: var(--ink-soft); }
+.graph-legend { display: flex; flex-wrap: wrap; gap: 1.2rem; margin: .4rem 0; }
+.graph-legend .legend-col { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.graph-legend .legend-title { font-family: var(--sans); font-weight: 600; font-size: .8rem;
+  color: var(--ink-soft); margin-right: .2rem; }
+.graph-legend .legend-item { display: inline-flex; align-items: center; gap: .25rem;
+  font-size: .8rem; color: var(--ink); }
+.graph-legend svg.swatch, .graph-legend svg.swatch-line { vertical-align: middle; }
+.behaviours summary { font-family: var(--sans); cursor: pointer; }
+.behaviours table { border-collapse: collapse; width: 100%; margin: .5rem 0; }
+.behaviours th, .behaviours td { border: 1px solid var(--rule); padding: .35rem .6rem;
+  text-align: left; vertical-align: top; font-size: .9rem; }
+.behaviours th { font-family: var(--sans); background: var(--paper-edge); }
+.diagram-run summary { font-family: var(--sans); cursor: pointer; color: var(--ink-soft); }
+
 /* investigation section — analyst deliverable (report card) */
 .investigation table.components { border-collapse: collapse; width: 100%; margin: .6rem 0; }
 .investigation table.components th, .investigation table.components td { border: 1px solid var(--rule);

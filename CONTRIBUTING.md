@@ -114,8 +114,9 @@ grep), `make test` (pytest).
 Director, JADX for Java) run as `docker-compose` side-cars — the worker image stays slim. `make up`
 brings the stack up; each deep-reader **degrades to a flagged note** when its side-car is absent, so
 `make check` and `autopsy analyze … --no-llm` stay green with no containers running. The side-car
-container names are configured in `SidecarSettings` and wired in `docker-compose.yml`; a deep-reader
-reaches its side-car over a shared workspace volume via `docker exec`.
+service URLs are configured in `SidecarSettings` (`*_deep_read_url`) and wired in
+`docker-compose.yml`; a deep-reader calls its side-car over HTTP (OpenAPI,
+`readers/_sidecar_client.py`).
 
 **Where a contributor adds things** (the module surface, see
 [`docs/CONTRIBUTING-MODULES.md`](docs/CONTRIBUTING-MODULES.md)):
@@ -123,9 +124,9 @@ reaches its side-car over a shared workspace volume via `docker exec`.
 | You're adding… | It goes in… |
 |---|---|
 | A runtime's detection + recipe (the common case) | `src/autopsy/runtime/runtime-catalog.yaml` (one entry under `modules:`) |
-| A runtime-specific decompiler | `src/autopsy/reason/<runtime>.py` (the `DeepReader` contract) |
+| A runtime-specific decompiler | `src/autopsy/readers/<runtime>.py` (the `DeepReader` contract) |
 | A heavy/native decompiler's container | `docker/<runtime>-deep-read.Dockerfile` + `docker-compose.yml` |
-| Wiring a new deep-reader to its module id | `src/autopsy/reason/routing.py` (one line) |
+| Wiring a new deep-reader to its module id | `src/autopsy/readers/routing.py` (one line) |
 | A new deterministic static tool | `src/autopsy/static/tools/<tool>.py` (~50 lines + one registry line) |
 
 **The charter rules** (enforced; see [`docs/ENGINEERING.md`](docs/ENGINEERING.md)) — these are what
@@ -135,7 +136,7 @@ keep model/framework churn from rippling through the codebase:
    frameworks live in adapter packages. A model swap is one config line; a framework swap is one
    adapter.
 2. **The domain is framework-free.** No web/queue/LLM framework may be imported in `domain/`.
-3. **The import-ban.** `pydantic_ai` may be imported **only** inside `reason/` — a CI grep
+3. **The import-ban.** `pydantic_ai` may be imported **only** inside `ai/` — a CI grep
    (`scripts/check_import_ban.py`, `make import-ban`) fails the build otherwise. `Agent`,
    `RunContext`, `@agent.tool`, `ModelRetry` must never escape the adapter.
 4. **Static tools are plain callables** returning plain pydantic/dataclass results, registered in an

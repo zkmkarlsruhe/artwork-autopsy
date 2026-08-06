@@ -1,0 +1,81 @@
+================================================================================
+one-line if, next-line else, else-if chain, block else-if
+================================================================================
+
+on decide me
+  if a then return 1
+  else if b then return 2
+  if c then
+    d()
+  else if e then
+    f()
+  else
+    g()
+  end if
+end
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (handler
+    name: (identifier)
+    parameters: (parameters
+      (identifier))
+    body: (if_else_nextline
+      condition: (identifier)
+      consequence: (return_statement
+        value: (integer))
+      alternative: (if_statement
+        condition: (identifier)
+        consequence: (return_statement
+          value: (integer))))
+    body: (if_statement
+      condition: (identifier)
+      consequence: (call_statement
+        (call
+          function: (identifier)
+          arguments: (argument_list)))
+      (else_clause
+        condition: (identifier)
+        alternative: (call_statement
+          (call
+            function: (identifier)
+            arguments: (argument_list)))
+        (else_clause
+          alternative: (call_statement
+            (call
+              function: (identifier)
+              arguments: (argument_list))))))))
+
+================================================================================
+RETURN constant as a case label vs return statement
+================================================================================
+
+on classify me
+  case c of
+    RETURN, ",":
+      x = 1
+    otherwise:
+      return c
+  end case
+end
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (handler
+    name: (identifier)
+    parameters: (parameters
+      (identifier))
+    body: (case_statement
+      value: (identifier)
+      (case_label
+        label: (case_label_list
+          (constant)
+          (string)))
+      (assignment
+        left: (identifier)
+        right: (integer))
+      (otherwise_label)
+      (return_statement
+        value: (identifier)))))

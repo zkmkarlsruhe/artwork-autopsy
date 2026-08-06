@@ -6,14 +6,9 @@
   <title>{{ title }}</title>
   <!-- Vendored locally (no CDN — the box may be air-gapped): static/vendor/. -->
   <script src="/static/vendor/htmx.min.js"></script>
-  <script src="/static/vendor/mermaid.min.js"></script>
   <script>
-    // The report card is swapped in by htmx, so mermaid can't start-on-load; render
-    // every fresh .mermaid block (skip already-processed ones) after each swap.
-    mermaid.initialize({ startOnLoad: false, theme: "neutral", securityLevel: "loose" });
-    document.addEventListener("htmx:afterSwap", () => {
-      if (window.mermaid) mermaid.run({ querySelector: ".mermaid:not([data-processed])" });
-    });
+    // The report card's behavior-map + run-graph are PRE-RENDERED server-side into inline SVG
+    // (Graphviz dot) and swapped in by htmx as-is — no client-side graph layout to drive here.
 
     // Keep the live log / chat pinned to the newest line as content appends — but only if the
     // researcher is already at the bottom (don't yank them while they scroll up to read history).

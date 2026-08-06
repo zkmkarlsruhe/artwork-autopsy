@@ -13,9 +13,15 @@ autopsy = "autopsy.cli:main"
 
 [tool.poetry]
 packages = [{ include = "autopsy", from = "src" }]
-# Ship the runtime-module catalog DATA inside the wheel (the loader prefers docs/ in a checkout,
-# falls back to this packaged copy when installed).
-include = [{ path = "src/autopsy/runtime/runtime-catalog.yaml", format = ["sdist", "wheel"] }]
+# Ship non-Python DATA inside the wheel (loaders read it via Path(__file__).parent when installed):
+#  - the runtime-module catalog; - the vendored Max stock-object vocabulary (max_patch classifier).
+include = [
+    { path = "src/autopsy/runtime/runtime-catalog.yaml", format = ["sdist", "wheel"] },
+    { path = "src/autopsy/static/tools/data/max_stock_objects.json", format = ["sdist", "wheel"] },
+    # the codesem QUERY-FIRST substrate: tree-sitter .scm query files own pattern location, read via
+    # Path(__file__).parent by codesem.queryrun (same loader pattern as the catalog above).
+    { path = "src/autopsy/readers/codesem/queries/**/*.scm", format = ["sdist", "wheel"] },
+]
 
 [tool.poetry.dependencies]
 # --- core data + config ---
@@ -28,13 +34,12 @@ jinja2 = "^3.1"
 python-multipart = "^0.0.32"
 # --- queue (taskiq: async-native, tracks modern redis-py; seam is a thin function pair in queue.py) ---
 redis = "^8.0"  # taskiq-redis 1.2 requires redis>=8; matches the redis:8.x server in compose
-# --- LLM / agent loop (imported ONLY inside reason/) ---
+# --- LLM / agent loop (imported ONLY inside ai/) ---
 pydantic-ai = "^2.0"
 httpx = "^0.28"
 # --- deterministic analysis libs (pip-installable subset; heavy/JVM tools are side-cars) ---
 magika = "^1.0.0"
 python-magic = "^0.4.27"
-pefile = "^2024.8.26"
 boto3 = "^1.43.36"
 # --- runtime-module catalog loader (the catalog is DATA in src/autopsy/runtime/runtime-catalog.yaml) ---
 pyyaml = "^6.0"
@@ -45,6 +50,10 @@ lief = "^1.0.0"
 #     (the analysis→workbench handoff); imported lazily so standalone local/s3 runs never require
 #     it. Sibling checkout in the vmctl superproject. ---
 vmctl-core = { path = "../vmctl-core", develop = true, optional = true }
+tree-sitter = "^0.26"
+tree-sitter-language-pack = "^1.13.7"
+tldextract = "^5.3.1"
+tree-sitter-lingo = {path = "vendor/tree-sitter-lingo"}
 
 [tool.poetry.extras]
 drive = ["vmctl-core"]
@@ -56,6 +65,7 @@ pytest = "^9.0.0"
 pytest-asyncio = "^1.0"
 pre-commit = "^4.0"
 types-pyyaml = "^6.0"
+pytest-xdist = "^3.8.0"
 
 [build-system]
 requires = ["poetry-core>=2.0"]
@@ -97,16 +107,19 @@ ignore = [
 "src/autopsy/static/tools/_sidecar_http.py" = ["TID251"]
 "src/autopsy/api/*" = ["TID251"]
 "src/autopsy/web/*" = ["TID251"]
+# The deep-read side-car server ships INSIDE each side-car image, not the autopsy package — fastapi
+# is its whole point (it fronts a decompiler over HTTP). Not subject to the app's fastapi seam.
+"docker/sidecar_server.py" = ["TID251"]
 
 # Framework-isolation rule #1, enforced by the linter:
-# pydantic_ai may be imported ONLY inside src/autopsy/reason/.
+# pydantic_ai may be imported ONLY inside src/autopsy/ai/.
 # A flake8-tidy-imports banned-api makes any other import fail `ruff check`.
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 # Each concrete "moving part" is import-banned everywhere except the ONE adapter that owns it, so a
 # version bump / vendor swap stays a one-file change. reason/ keeps its per-line `# noqa: TID251`
 # (the exemplar); the other owners are exempted via per-file-ignores below. The per-LIBRARY-precise
 # gate is scripts/check_import_ban.py (SEAMS table) — this ruff ban is the fast-feedback half.
-"pydantic_ai".msg = "pydantic_ai may be imported ONLY inside autopsy.reason/. Domain + adapters must stay framework-free (charter rule #1)."
+"pydantic_ai".msg = "pydantic_ai may be imported ONLY inside autopsy.ai/. Domain + adapters must stay framework-free (charter rule #1)."
 "taskiq".msg = "the queue engine is import-confined to autopsy.queue (the deployment seam)."
 "taskiq_redis".msg = "the queue engine is import-confined to autopsy.queue (the deployment seam)."
 "arq".msg = "arq is the retired queue engine — do not reintroduce it (queue lives in autopsy.queue)."

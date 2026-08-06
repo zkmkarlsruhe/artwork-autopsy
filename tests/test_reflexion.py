@@ -8,8 +8,8 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+from autopsy.ai import reflexion
 from autopsy.config import Settings
-from autopsy.reason import reflexion
 
 
 class _FakeClient:
@@ -60,7 +60,10 @@ _SOUND = {
 def test_grade_returns_the_verdict() -> None:
     contract = {"url": "eden-src/gettext.pl", "purpose": "proxy that fetches a URL"}
     out = reflexion.grade_characterization(
-        contract, "use LWP::Simple; my $c = get($url);", Settings(), client=_FakeClient(_reply(**_SOUND))
+        contract,
+        "use LWP::Simple; my $c = get($url);",
+        Settings(),
+        client=_FakeClient(_reply(**_SOUND)),
     )
     assert out is not None
     assert out["verdict"] == "sound"
@@ -95,7 +98,9 @@ def test_grade_recorded_maps_every_contract_and_survives_a_bad_reader() -> None:
         contracts, Settings(), source_for, client=_FakeClient(_reply(**_SOUND))
     )
     assert [r["target"] for r in out] == ["a.pl", "b.pl"]
-    assert all(r["grade"]["verdict"] == "sound" for r in out)  # b.pl graded with empty source, not skipped
+    assert all(
+        r["grade"]["verdict"] == "sound" for r in out
+    )  # b.pl graded with empty source, not skipped
 
 
 def test_grade_recorded_marks_ungraded_when_judge_degrades() -> None:
@@ -131,14 +136,23 @@ def test_eval_grades_only_analyst_contracts_not_bare_deadlinks(tmp_path) -> None
     (tmp_path / "gettext.pl").write_text("use LWP::Simple; my $c = get($url);")
     ws = Workspace(roots=[WorkspaceRoot(label="unpacked", path=str(tmp_path))])
     kb = _kb(
-        _contract_finding("eden-src/gettext.pl", purpose="proxy that fetches a URL", revival="reimplement"),
+        _contract_finding(
+            "eden-src/gettext.pl", purpose="proxy that fetches a URL", revival="reimplement"
+        ),
         # a bare deterministic dead-link (no contract fields) → NOT graded
         Finding(
-            kind="dead-link", layer=Layer.NETWORK, summary="raw url", detail={"url": "http://x.com"},
-            evidence="regex", source_tool="flash-deep-read", confidence=Confidence.LOW,
+            kind="dead-link",
+            layer=Layer.NETWORK,
+            summary="raw url",
+            detail={"url": "http://x.com"},
+            evidence="regex",
+            source_tool="flash-deep-read",
+            confidence=Confidence.LOW,
         ),
     )
-    out = reflexion.eval_recorded_contracts(kb, ws, Settings(), client=_FakeClient(_reply(**_SOUND)))
+    out = reflexion.eval_recorded_contracts(
+        kb, ws, Settings(), client=_FakeClient(_reply(**_SOUND))
+    )
     assert len(out) == 1  # only the analyst contract, not the bare dead-link
     f = out[0]
     assert f.kind == "characterization_eval"
@@ -152,10 +166,14 @@ def test_eval_skips_runtime_provisioning_endpoints(tmp_path) -> None:
     # like the network-scope gate; only the artwork/unknown endpoint is graded.
     ws = Workspace(roots=[WorkspaceRoot(label="unpacked", path=str(tmp_path))])
     kb = _kb(
-        _contract_finding("http://dl.rt/xtras/Sound", purpose="runtime Xtra download", origin="runtime"),
+        _contract_finding(
+            "http://dl.rt/xtras/Sound", purpose="runtime Xtra download", origin="runtime"
+        ),
         _contract_finding("http://4rl3.co/x", purpose="unknown backend", origin="unknown"),
     )
-    out = reflexion.eval_recorded_contracts(kb, ws, Settings(), client=_FakeClient(_reply(**_SOUND)))
+    out = reflexion.eval_recorded_contracts(
+        kb, ws, Settings(), client=_FakeClient(_reply(**_SOUND))
+    )
     assert [f.target_path for f in out] == ["http://4rl3.co/x"]  # runtime one skipped
 
 
@@ -181,7 +199,9 @@ def test_read_bundle_source_finds_the_callsite_of_a_url(tmp_path) -> None:
     # a URL endpoint has no source of its own; the call-site is a bundled member that CONTAINS it.
     # a compiled (NUL-bearing) member yields its printable strings, not "".
     (tmp_path / "searchEngine.class").write_bytes(
-        b"\xca\xfe\xba\xbe\x00\x00" + b"http://www.findsounds.com/ISAPI/search.dll?keywords=" + b"\x00buildQuery"
+        b"\xca\xfe\xba\xbe\x00\x00"
+        + b"http://www.findsounds.com/ISAPI/search.dll?keywords="
+        + b"\x00buildQuery"
     )
     ws = Workspace(roots=[WorkspaceRoot(label="unpacked", path=str(tmp_path))])
     src = reflexion._read_bundle_source(ws, "http://www.findsounds.com/ISAPI/search.dll?keywords=x")
@@ -216,7 +236,9 @@ _FIX = {**{k: "corrected " + k for k in reflexion._RECHAR_SCHEMA}}
 def test_escalate_loops_wrong_then_corrects_to_sound() -> None:
     # grade(wrong,re-read) → recharacterise(fix) → grade(sound). Three calls, scripted in order.
     client = _SeqClient(_reply(**_WRONG_REREAD), _reply(**_FIX), _reply(**_SOUND))
-    out = reflexion.escalate({"url": "gettext.pl", "purpose": "proxy"}, "perl source", Settings(), client=client)
+    out = reflexion.escalate(
+        {"url": "gettext.pl", "purpose": "proxy"}, "perl source", Settings(), client=client
+    )
     assert out["history"] == ["wrong", "sound"]
     assert out["rounds"] == 1
     assert out["corrected"] is True
@@ -227,9 +249,11 @@ def test_escalate_loops_wrong_then_corrects_to_sound() -> None:
 def test_escalate_stops_at_max_rounds_and_bumps_to_human() -> None:
     # always wrong+re-read; calls interleave grade→rechar→grade… so the grade is always WRONG.
     client = _SeqClient(
-        _reply(**_WRONG_REREAD), _reply(**_FIX),  # grade, rechar (round 1)
-        _reply(**_WRONG_REREAD), _reply(**_FIX),  # grade, rechar (round 2)
-        _reply(**_WRONG_REREAD),                  # final grade (still wrong) — last reply repeats
+        _reply(**_WRONG_REREAD),
+        _reply(**_FIX),  # grade, rechar (round 1)
+        _reply(**_WRONG_REREAD),
+        _reply(**_FIX),  # grade, rechar (round 2)
+        _reply(**_WRONG_REREAD),  # final grade (still wrong) — last reply repeats
     )
     out = reflexion.escalate({"url": "x.pl"}, "src", Settings(), client=client, max_rounds=2)
     assert out["rounds"] == 2  # hard stop

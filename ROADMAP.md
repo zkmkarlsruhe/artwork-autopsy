@@ -23,7 +23,8 @@ characterization that hands a human a runbook.
   claims, heartbeat-based requeue (a healthy hours-long job is never stolen), live progress
   events polled by the UI, runner replicas as the scaling unit.
 - **The deterministic static core (no LLM)** — `unpack` (fork-aware), Siegfried `identify`, magika,
-  `extract_meta`, `media_info`, `exif`, `binary_parse`, authoritative `entry_point`, `detect_runtime`;
+  `extract_meta`, `media_info`, `exif`, `binary_parse`, authoritative `entry_point`; runtime
+  detection via the catalog dispatch (`runtime/catalog.py` + `runtime/dispatch.py`);
   normalized findings tagged host/guest/network.
 - **The structural loop** — RunGraph as a first-class object (typed nodes + edges), a deterministic
   build-graph phase, targeted **deep-read** (text/URL extraction + Ghidra via pyghidra-mcp on
@@ -39,7 +40,7 @@ characterization that hands a human a runbook.
   (detection + analysis plan + env recipe + re-runner + fidelity notes + endpoints), with the
   declared/detected dispatcher and multi-module composition. Single source of truth:
   [`src/autopsy/runtime/runtime-catalog.yaml`](src/autopsy/runtime/runtime-catalog.yaml)
-  (**17 modules**, per-family `investigation_hints`).
+  (**21 modules**, per-family `investigation_hints`).
 - **Per-runtime deep readers** — decompiled sources persisted onto the drive for the analyst:
   Director/**Lingo** (ProjectorRays deep read), .NET (ilspycmd source tree), Flash (FFDec
   export), Unity (AssetRipper export), Java (JADX/CFR), HyperCard (full HyperTalk scripts),

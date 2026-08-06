@@ -6,8 +6,7 @@ run adds yield every window (the counter resets) and is never cut off."""
 
 from __future__ import annotations
 
-from autopsy.domain.model import IntakeReport, SourceInfo
-from autopsy.reason.investigate import (
+from autopsy.ai.investigate import (
     _SELF_EVAL_EVERY,
     _SELF_EVAL_MIN_NEW,
     _STALL_FORCE_WINDOWS,
@@ -15,6 +14,7 @@ from autopsy.reason.investigate import (
     _EndpointOut,
     _self_eval_notice,
 )
+from autopsy.domain.model import IntakeReport, SourceInfo
 
 
 def _deps() -> InvestigationDeps:
@@ -54,6 +54,8 @@ def test_recorded_endpoints_count_as_progress() -> None:
     deps = _deps()
     _run_window(deps, 1)
     assert deps.stall_windows == 1
-    deps.recorded_endpoints.extend(_EndpointOut(value=f"http://e{i}/") for i in range(_SELF_EVAL_MIN_NEW))
+    deps.recorded_endpoints.extend(
+        _EndpointOut(value=f"http://e{i}/") for i in range(_SELF_EVAL_MIN_NEW)
+    )
     _run_window(deps, 2)
     assert deps.stall_windows == 0 and deps.force_finalize is False

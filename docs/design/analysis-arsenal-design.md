@@ -30,7 +30,7 @@ node (with its detected runtime) --> RUNTIME ROUTER --> the right deep-reader
    media     .mov/.mp4/img   ->  MediaDeepReader    (ffprobe + mp4dump + vision-pass)
 ```
 
-The `detect_runtime` static tool (already maps `.dir`->Director, `.jar`->JVM, `.swf`->Flash, `.mov`->QuickTime via `_EXT_RUNTIME`/`_MAGIC_RUNTIME`) **already produces the routing key** — it just isn't consumed for deep-read routing yet. The `RunGraph` node should carry that runtime label, and the router dispatches on it. This generalizes `DeepReader` from "the Ghidra port" into "the *binary/bundle* deep-read port, dispatched by runtime."
+The runtime dispatch (`runtime/dispatch.py`, catalog-driven; formerly the `detect_runtime` static tool) maps `.dir`->Director, `.jar`->JVM, `.swf`->Flash, `.mov`->QuickTime via the catalog's ext + magic ladder, and **already produces the routing key** — it just isn't consumed for deep-read routing yet. The `RunGraph` node should carry that runtime label, and the router dispatches on it. This generalizes `DeepReader` from "the Ghidra port" into "the *binary/bundle* deep-read port, dispatched by runtime."
 
 **Implementation note (charter-fit):** keep one `DeepReader` *port* (`domain/ports.py` unchanged), add a `RoutingDeepReader` adapter in `reason/` that owns a `{runtime -> sub-reader}` table and delegates. Each sub-reader degrades to a flagged note exactly like `GhidraDeepReader` does today (the graceful-degradation contract is preserved). System-lib refusal logic stays.
 

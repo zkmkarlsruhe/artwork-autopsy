@@ -2,7 +2,7 @@
 
 MCP is consumed via PydanticAI's NATIVE toolsets (idiomatic; charter rule #3). This package is
 just where the server config lives. Fan-out P3 adds the concrete toolset wiring inside
-``autopsy.reason.pydanticai`` (the only ``pydantic_ai`` consumer), reading these definitions.
+``autopsy.ai.pydanticai`` (the only ``pydantic_ai`` consumer), reading these definitions.
 
 Servers (MODELS.md §2, DESIGN §4 ``decompile``): pyghidra-mcp (headless Ghidra + JVM, side-car),
 radare2-mcp, binwalk, filesystem. They run as docker-compose side-cars, reached over their URLs.
@@ -10,9 +10,18 @@ radare2-mcp, binwalk, filesystem. They run as docker-compose side-cars, reached 
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from dataclasses import dataclass
 
 from autopsy.config import SidecarSettings
+
+_log = logging.getLogger("autopsy.mcp")
+
+#: Hard bound on a one-shot ``call_tool`` round-trip (connect + initialize + call). Without it a
+#: slow/broken side-car (e.g. a wedged wayback CDX host) hangs the analyst loop indefinitely — the
+#: caller ``_prognose_archives`` awaits this unwrapped.
+_CALL_TIMEOUT_S = 60.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,13 +120,18 @@ async def call_tool(url: str | None, tool_name: str, arguments: dict) -> dict | 
         from mcp.client.streamable_http import streamablehttp_client
     except Exception:
         return None
-    try:
+
+    async def _do() -> object:
         async with (
             streamablehttp_client(endpoint, headers=headers) as (read, write, _),
             ClientSession(read, write) as session,
         ):
             await session.initialize()
-            result = await session.call_tool(tool_name, arguments)
+            return await session.call_tool(tool_name, arguments)
+
+    try:
+        # Bound the whole round-trip so a wedged side-car can't hang the analyst loop.
+        result = await asyncio.wait_for(_do(), timeout=_CALL_TIMEOUT_S)
         structured = getattr(result, "structuredContent", None)
         if isinstance(structured, dict):
             return structured
@@ -129,7 +143,8 @@ async def call_tool(url: str | None, tool_name: str, arguments: dict) -> dict | 
                 except Exception:
                     return {"text": text}
         return {}
-    except Exception:
+    except Exception as exc:  # transport/parse/timeout — degrade, but NOT silently
+        _log.warning("MCP call_tool %s @ %s failed: %s", tool_name, endpoint, exc)
         return None
 
 

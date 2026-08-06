@@ -8,23 +8,34 @@ contract). The Lingo-source parser is tested against a captured shape.
 from __future__ import annotations
 
 import json
+import shutil
 import struct
 import zlib
 from pathlib import Path
 
 import pytest
 
-from autopsy.domain.model import IntakeReport, SourceInfo
-from autopsy.reason.director import (
+from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer, SourceInfo
+from autopsy.readers import director as director_mod
+from autopsy.readers._sidecar_client import SidecarResult
+from autopsy.readers.director import (
     DirectorDeepReader,
     _cast_endpoint_findings,
+    _director_run_mode,
     _lingo_source_to_findings,
+    _net_probe_findings,
     _rifx_chunkmap_findings,
 )
 
 
 def _kb() -> IntakeReport:
     return IntakeReport(job_id="j", source=SourceInfo(key="local", filename="a.zip"))
+
+
+def _clear(p: Path) -> None:
+    """Emulate the side-car client's clear-outdir contract in a monkeypatched ``decompile``."""
+    shutil.rmtree(p, ignore_errors=True)
+    Path(p).mkdir(parents=True, exist_ok=True)
 
 
 def _make_rifx(path: Path) -> None:
@@ -106,12 +117,62 @@ def test_cast_without_net_ops_yields_nothing(tmp_path: Path) -> None:
     assert _cast_endpoint_findings(str(f)) == []
 
 
+def _rt_finding(**detail) -> Finding:
+    return Finding(
+        kind="runtime",
+        layer=Layer.GUEST,
+        summary="rt",
+        detail=detail,
+        evidence="t",
+        source_tool="t",
+        confidence=Confidence.MEDIUM,
+    )
+
+
+def test_director_run_mode_reuses_detector_signal_not_extension() -> None:
+    """A director_cast projector marker → projector; a runtime-dispatch Shockwave-plugin engine label →
+    plugin; no signal → unknown. Projector wins (it is the standalone run vehicle)."""
+    kb = _kb()
+    kb.findings.append(_rt_finding(kind="projector"))
+    assert _director_run_mode(kb) == "projector"
+
+    plugin_kb = _kb()
+    plugin_kb.findings.append(
+        _rt_finding(
+            runtime="Macromedia Director / Shockwave",
+            suggested_engine="DirPlayer (re-implementation) or Shockwave plugin",
+        )
+    )
+    assert _director_run_mode(plugin_kb) == "plugin"
+
+    # projector wins even alongside a plugin label (the standalone exe is what actually runs)
+    both = _kb()
+    both.findings.append(_rt_finding(kind="projector"))
+    both.findings.append(_rt_finding(suggested_engine="Shockwave plugin"))
+    assert _director_run_mode(both) == "projector"
+
+    assert _director_run_mode(_kb()) == "unknown"
+
+
+def test_shockwave_plugin_director_is_proxy_aware_via_reader_path() -> None:
+    """The P1 fix: a browser-hosted (Shockwave plugin) Director classifies proxy_aware even through the
+    director.py reader — the run-mode guard must NOT be bypassed there. The SAME getNetText source
+    stays raw_socket as a projector (the flip is run mode, never file format)."""
+    src = 'on startMovie\n  getNetText("http://host.invalid/feed")\nend'
+    plugin = _net_probe_findings("m.dir", src, run_mode="plugin")
+    assert plugin and plugin[0].detail["run_mode"] == "plugin"
+    assert all(b["transport"] == "proxy_aware" for b in plugin[0].detail["net_call_blocks"])
+
+    projector = _net_probe_findings("m.dir", src, run_mode="projector")
+    assert all(b["transport"] == "raw_socket" for b in projector[0].detail["net_call_blocks"])
+
+
 @pytest.mark.asyncio
 async def test_degrades_when_no_sidecar(tmp_path: Path) -> None:
     """No side-car → the RIFX chunk-map still runs; ProjectorRays degrades to a flagged note."""
     f = tmp_path / "front.dir"
     _make_rifx(f)
-    reader = DirectorDeepReader(container=None)
+    reader = DirectorDeepReader(url=None)
     assert reader.available is False
     out = await reader.deep_read_binary(str(f), _kb())
     kinds = [f.kind for f in out]
@@ -122,8 +183,7 @@ async def test_degrades_when_no_sidecar(tmp_path: Path) -> None:
 
 def test_lingo_parser_extracts_urls_net_lingo_and_casts() -> None:
     src = (
-        'on mouseUp\n  gotoNetPage "http://www.example.net/enter"\n'
-        '  go to movie "stanza.dir"\nend'
+        'on mouseUp\n  gotoNetPage "http://www.example.net/enter"\n  go to movie "stanza.dir"\nend'
     )
     out = _lingo_source_to_findings("/x/windir-work.exe", src)
     kinds = {f.kind for f in out}
@@ -144,8 +204,8 @@ def test_lingo_net_handler_without_literal_url_flags_runtime_endpoint() -> None:
 # ProjectorRays harvest (host side) — inventory, version/era, MCsL, report
 # ---------------------------------------------------------------------------
 
-from autopsy.reason._analysis_root import analysis_root  # noqa: E402
-from autopsy.reason.director import (  # noqa: E402
+from autopsy.readers._analysis_root import analysis_root  # noqa: E402
+from autopsy.readers.director import (  # noqa: E402
     _director_era,
     _harvest_mcsl_casts,
     _harvest_scripts,
@@ -159,8 +219,8 @@ def _make_dump_tree(prays: Path) -> None:
     casts = prays / "front" / "casts" / "Internal"
     casts.mkdir(parents=True)
     (casts / "MovieScript 3 - main handlers.ls").write_text(
-        'on startMovie\n  createstrips()\nend\n\non createstrips\n  global striplist\nend\n'
-        'on updatemaintext Section\nend\n'
+        "on startMovie\n  createstrips()\nend\n\non createstrips\n  global striplist\nend\n"
+        "on updatemaintext Section\nend\n"
     )
     (casts / "MovieScript 3 - main handlers.lasm").write_text("...")
     (casts / "BehaviorScript 94.lasm").write_text("...")  # bytecode only — no recovered source
@@ -224,33 +284,33 @@ def test_read_lingo_source_concatenates_ls_only(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_sidecar_flow_harvests_dump_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_sidecar_flow_harvests_dump_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Full side-car flow with a stubbed ``docker exec``: the stub plays ProjectorRays by writing
     the dump tree onto the 'shared mount'; the reader harvests version/era, inventory, MCsL
     external casts, endpoints — and persists director-report.json under analysis/director/."""
     target = tmp_path / "front.dir"
     _make_rifx(target)
-    root = analysis_root(str(target), "director")
-    prays = root / "prays"
 
-    async def fake_exec(self, argv, *, check=True):
-        if argv[0] == "mkdir":
-            Path(argv[-1]).mkdir(parents=True, exist_ok=True)
-            return ""
-        if argv[:2] == ["projectorrays", "version"]:
-            return "Macromedia Director MX 2004 (10.0)\n"
-        if argv[:2] == ["projectorrays", "decompile"]:
-            _make_dump_tree(prays)
-            casts = prays / "front" / "casts" / "Internal"
-            (casts / "MovieScript 1 - net.ls").write_text(
-                'on getdata\n  getNetText("http://www.example.net/cgi/search")\nend\n'
-            )
-            return "Decompiled Macromedia Director MX 2004 (10.0) movie front.dir\n"
-        raise AssertionError(f"unexpected argv: {argv}")
+    async def fake_decompile(url, target, runtime, *, outdir, timeout, options=None):
+        # emulate the side-car client contract: clear + repopulate outdir, return version/log/status
+        _clear(outdir)
+        _make_dump_tree(outdir)
+        casts = outdir / "front" / "casts" / "Internal"
+        (casts / "MovieScript 1 - net.ls").write_text(
+            'on getdata\n  getNetText("http://www.example.net/cgi/search")\nend\n'
+        )
+        return SidecarResult(
+            outdir=Path(outdir),
+            version="Macromedia Director MX 2004 (10.0)",
+            log="Decompiled Macromedia Director MX 2004 (10.0) movie front.dir",
+            status="ok",
+        )
 
-    monkeypatch.setattr(DirectorDeepReader, "_exec", fake_exec)
+    monkeypatch.setattr(director_mod, "decompile", fake_decompile)
     monkeypatch.setattr(DirectorDeepReader, "available", property(lambda self: True))
-    reader = DirectorDeepReader(container="sidecar")
+    reader = DirectorDeepReader(url="http://sidecar:8000")
     out = await reader.deep_read_binary(str(target), _kb())
     kinds = [f.kind for f in out]
 
@@ -280,23 +340,26 @@ async def test_sidecar_flow_harvests_dump_tree(tmp_path: Path, monkeypatch: pyte
 
 
 @pytest.mark.asyncio
-async def test_sidecar_empty_decompile_is_honest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_sidecar_empty_decompile_is_honest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """ProjectorRays producing nothing → decompile finding status=empty with the log tail, report
     still written (documents the failed recovery), no phantom inventory."""
     target = tmp_path / "locked.dxr"
     _make_rifx(target)
 
-    async def fake_exec(self, argv, *, check=True):
-        if argv[0] == "mkdir":
-            Path(argv[-1]).mkdir(parents=True, exist_ok=True)
-            return ""
-        if argv[:2] == ["projectorrays", "version"]:
-            return "Codec unsupported: whatever\n"
-        return "Error: could not read movie\n"
+    async def fake_decompile(url, target, runtime, *, outdir, timeout, options=None):
+        _clear(outdir)  # side-car produced nothing — empty tree
+        return SidecarResult(
+            outdir=Path(outdir),
+            version="Codec unsupported: whatever",
+            log="Error: could not read movie",
+            status="empty",
+        )
 
-    monkeypatch.setattr(DirectorDeepReader, "_exec", fake_exec)
+    monkeypatch.setattr(director_mod, "decompile", fake_decompile)
     monkeypatch.setattr(DirectorDeepReader, "available", property(lambda self: True))
-    reader = DirectorDeepReader(container="sidecar")
+    reader = DirectorDeepReader(url="http://sidecar:8000")
     out = await reader.deep_read_binary(str(target), _kb())
     dec = next(f for f in out if f.kind == "decompile")
     assert dec.detail["status"] == "empty"
@@ -316,14 +379,13 @@ def test_rerun_clears_stale_dump(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     stale.mkdir(parents=True)
     (stale / "MovieScript 9 - stale.ls").write_text("on stale\nend\n")
 
-    async def fake_exec(self, argv, *, check=True):
-        if argv[0] == "mkdir":
-            Path(argv[-1]).mkdir(parents=True, exist_ok=True)
-        return ""
+    async def fake_decompile(url, target, runtime, *, outdir, timeout, options=None):
+        _clear(outdir)  # the client clears stale output before writing — a rerun inherits nothing
+        return SidecarResult(outdir=Path(outdir), status="empty")
 
-    monkeypatch.setattr(DirectorDeepReader, "_exec", fake_exec)
+    monkeypatch.setattr(director_mod, "decompile", fake_decompile)
     monkeypatch.setattr(DirectorDeepReader, "available", property(lambda self: True))
-    reader = DirectorDeepReader(container="sidecar")
+    reader = DirectorDeepReader(url="http://sidecar:8000")
     import asyncio
 
     out = asyncio.run(reader.deep_read_binary(str(target), _kb()))
@@ -335,7 +397,7 @@ def test_rerun_clears_stale_dump(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 # Afterburner ABMP map parser + Xtra inventory
 # ---------------------------------------------------------------------------
 
-from autopsy.reason.director import (  # noqa: E402
+from autopsy.readers.director import (  # noqa: E402
     _afterburner_chunks,
     _read_cast_corpus,
     _read_varint,
@@ -370,18 +432,43 @@ def _make_afterburner_file(path: Path, *, little_endian: bool = False) -> None:
     fver = _varint(0x400)
     fcdr_comp = zlib.compress(b"\x00\x00")  # 0 compression types — table is unused by the parser
     abmp_entries = (
-        _varint(2) + _varint(0) + _varint(len(ils_comp)) + _varint(len(ils_plain)) + _varint(0) + cc(b"ILS ")
-        + _varint(3) + _varint(0) + _varint(len(lnam_data)) + _varint(len(lnam_data)) + _varint(0) + cc(b"Lnam")
-        + _varint(4) + _varint(len(ils_comp)) + _varint(len(lscr_comp)) + _varint(len(lscr_data)) + _varint(0) + cc(b"Lscr")
+        _varint(2)
+        + _varint(0)
+        + _varint(len(ils_comp))
+        + _varint(len(ils_plain))
+        + _varint(0)
+        + cc(b"ILS ")
+        + _varint(3)
+        + _varint(0)
+        + _varint(len(lnam_data))
+        + _varint(len(lnam_data))
+        + _varint(0)
+        + cc(b"Lnam")
+        + _varint(4)
+        + _varint(len(ils_comp))
+        + _varint(len(lscr_comp))
+        + _varint(len(lscr_data))
+        + _varint(0)
+        + cc(b"Lscr")
     )
     abmp_plain = _varint(0) + _varint(0) + _varint(3) + abmp_entries
     abmp_comp = zlib.compress(abmp_plain)
     body = (
-        cc(b"Fver") + _varint(len(fver)) + fver
-        + cc(b"Fcdr") + _varint(len(fcdr_comp)) + fcdr_comp
-        + cc(b"ABMP") + _varint(len(abmp_comp) + len(_varint(0)) + len(_varint(len(abmp_plain))))
-        + _varint(0) + _varint(len(abmp_plain)) + abmp_comp
-        + cc(b"FGEI") + _varint(0) + ils_comp + lscr_comp
+        cc(b"Fver")
+        + _varint(len(fver))
+        + fver
+        + cc(b"Fcdr")
+        + _varint(len(fcdr_comp))
+        + fcdr_comp
+        + cc(b"ABMP")
+        + _varint(len(abmp_comp) + len(_varint(0)) + len(_varint(len(abmp_plain))))
+        + _varint(0)
+        + _varint(len(abmp_plain))
+        + abmp_comp
+        + cc(b"FGEI")
+        + _varint(0)
+        + ils_comp
+        + lscr_comp
     )
     magic = b"XFIR" if little_endian else b"RIFX"
     codec = cc(b"FGDM")
@@ -459,7 +546,9 @@ def test_xtra_scan_lists_declared_plugins(tmp_path: Path) -> None:
     out = _xtra_findings(str(f))
     assert len(out) == 1
     assert out[0].detail["required_xtras"] == ["NETLINGO.X32"]
-    assert "network" not in str(out[0].detail).lower().replace("required", "")  # names only, no judgment
+    assert "network" not in str(out[0].detail).lower().replace(
+        "required", ""
+    )  # names only, no judgment
 
 
 def test_xtra_scan_dedups_case_insensitively(tmp_path: Path) -> None:

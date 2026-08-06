@@ -10,10 +10,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from autopsy.artifacts import utf8_safe, write_artifacts
 from autopsy.domain.kb import build_kb
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer, SourceInfo
 from autopsy.domain.runbook import build_runbook, build_suggestions
+from autopsy.report.artifacts import utf8_safe, write_artifacts
 
 _SURROGATE_NAME = "\udc83\udc58サンプル.dir"  # surrogate-escaped undecodable bytes + Japanese
 

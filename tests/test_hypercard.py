@@ -11,13 +11,13 @@ import struct
 from pathlib import Path
 
 from autopsy.domain.model import IntakeReport, Layer, SourceInfo
-from autopsy.reason.ghidra import NullDeepReader
-from autopsy.reason.hypercard import (
+from autopsy.readers.ghidra import NullDeepReader
+from autopsy.readers.hypercard import (
     HyperCardDeepReader,
     build_hypercard_deep_reader,
     looks_like_hypercard_stack,
 )
-from autopsy.reason.routing import build_routing_deep_reader
+from autopsy.readers.routing import build_routing_deep_reader
 
 # ---------------------------------------------------------------------------
 # Synthetic stack builders.
@@ -243,7 +243,7 @@ async def test_router_routes_untagged_stack_by_magic(tmp_path: Path) -> None:
 
 import json  # noqa: E402
 
-from autopsy.reason._analysis_root import analysis_root  # noqa: E402
+from autopsy.readers._analysis_root import analysis_root  # noqa: E402
 
 
 async def test_scripts_persisted_untruncated(tmp_path: Path) -> None:

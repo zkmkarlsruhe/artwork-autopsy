@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import struct
 from pathlib import Path
+from typing import cast
 
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
 from autopsy.static.registry import register_tool
@@ -257,8 +258,8 @@ def director_cast_extract(target: str, context: IntakeReport) -> list[Finding]:
     for i, m in enumerate(movies):
         ext = _carve_ext(bool(m["afterburned"]))
         out = p.with_name(f"{name}{_CARVE_MARKER}{i}{ext}")
-        off = int(m["offset"])
-        length = int(m["length"])
+        off = cast(int, m["offset"])
+        length = cast(int, m["length"])
         try:
             if not (out.is_file() and out.stat().st_size == length):  # idempotent re-runs
                 out.write_bytes(data[off : off + length])

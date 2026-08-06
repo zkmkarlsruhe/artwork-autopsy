@@ -23,14 +23,14 @@ def _kb() -> IntakeReport:
 
 
 def _rt_by_member(name: str, target: str) -> Finding:
-    """A ``detect_runtime``-shaped ``runtime`` Finding carrying its source ``target_path`` member."""
+    """A ``runtime``-shaped ``runtime`` Finding carrying its source ``target_path`` member."""
     return Finding(
         kind="runtime",
         layer=Layer.GUEST,
         summary=f"required runtime: {name}",
         detail={"runtime": name},
         evidence="test",
-        source_tool="detect_runtime (python)",
+        source_tool="runtime-dispatch (catalog)",
         target_path=target,
     )
 

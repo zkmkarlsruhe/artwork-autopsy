@@ -1,7 +1,15 @@
-# runtime-detection-design.md — how `detect_runtime` consumes the catalog
+# runtime-detection-design.md — how the runtime dispatch consumes the catalog
 
-**Status:** design · **Date:** 2026-06-24 · **For:** `artwork-autopsy` `src/autopsy/static/tools/detect_runtime.py`
+**Status:** IMPLEMENTED (superseded framing) · **Date:** 2026-06-24, revised 2026-08-03 · **For:** `artwork-autopsy`
 **Reads:** `runtime-catalog.yaml` (the data) · **Companion:** `runtime-modules-design.md` (the `RuntimeModule` protocol + dispatch + composition)
+
+> **2026-08-03 — the design below is now the shipped reality, with one change:** the old
+> `static/tools/detect_runtime.py` (a shallow `ext → (label, engine)` dict) has been **deleted**. The
+> catalog dispatch — `runtime/dispatch.py` + `CatalogModule.matches` (`runtime/models.py`), invoked by
+> `_dispatch_phase` — is the **single** runtime detector. It is pure-Python (parse-never-execute), so
+> there is no separate deterministic tool behind it. Where this doc says "`detect_runtime`", read "the
+> runtime dispatch". Palm OS `.prc` (mapped by the old flat dict) is a **deliberately dropped** format —
+> no catalog module covers it.
 
 ---
 

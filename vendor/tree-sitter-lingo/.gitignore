@@ -1,0 +1,7 @@
+node_modules/
+build/
+dist/
+*.egg-info/
+*.so
+*.o
+package-lock.json

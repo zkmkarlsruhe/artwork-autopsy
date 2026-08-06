@@ -15,8 +15,8 @@ from autopsy.domain.model import (
     Layer,
     SourceInfo,
 )
-from autopsy.reason.ghidra import NullDeepReader
-from autopsy.reason.routing import RoutingDeepReader, build_routing_deep_reader
+from autopsy.readers.ghidra import NullDeepReader
+from autopsy.readers.routing import RoutingDeepReader, build_routing_deep_reader
 
 
 def _kb() -> IntakeReport:
@@ -138,41 +138,28 @@ def test_available_reflects_native_reader() -> None:
 def test_availability_map_names_reasons(monkeypatch) -> None:
     """availability() carries an actionable reason per runtime key: side-car readers say WHY they
     are down (container/docker), pure-Python readers are up, unwired seams name the needed tool."""
-    from autopsy.reason.flash import build_flash_deep_reader
-    from autopsy.reason.hypercard import build_hypercard_deep_reader
+    from autopsy.readers.hypercard import build_hypercard_deep_reader
+    from autopsy.readers.unity import build_unity_deep_reader
 
     router = build_routing_deep_reader(
         NullDeepReader(),
         subreaders={
-            "flash": build_flash_deep_reader(None),  # no container configured
+            "unity": build_unity_deep_reader(None),  # side-car reader, no URL configured
             "hypercard": build_hypercard_deep_reader(),  # pure python, always up
         },
     )
     av = router.availability()
     assert av["native"] == (False, "no pyghidra-mcp side-car configured")
-    assert av["flash"] == (False, "container not configured")
+    assert av["unity"] == (False, "url not configured")
     assert av["hypercard"][0] is True and av["content"][0] is True
     # a runtime with NO wired sub-reader is present via its flagged seam, naming the tool
     ok, why = av["pulse3d"]
     assert ok is False and "decompiler not wired" in why
 
 
-def test_availability_reflects_missing_docker(monkeypatch) -> None:
-    """A configured container without docker on PATH reads as 'docker missing'."""
-    import shutil as _shutil
-
-    from autopsy.reason.flash import build_flash_deep_reader
-
-    monkeypatch.setattr(_shutil, "which", lambda name: None)
-    router = build_routing_deep_reader(
-        NullDeepReader(), subreaders={"flash": build_flash_deep_reader("flash-sidecar")}
-    )
-    assert router.availability()["flash"] == (False, "docker missing")
-
-
 def test_route_runtime_maps_member_to_availability_key(tmp_path) -> None:
     """route_runtime() returns the availability() key a member would dispatch to."""
-    from autopsy.reason.flash import build_flash_deep_reader
+    from autopsy.readers.flash import build_flash_deep_reader
 
     router = build_routing_deep_reader(
         NullDeepReader(), subreaders={"flash": build_flash_deep_reader(None)}
@@ -188,3 +175,53 @@ def test_route_runtime_maps_member_to_availability_key(tmp_path) -> None:
     blob = tmp_path / "mystery"
     blob.write_bytes(b"\x00\x01just data")
     assert router.route_runtime(str(blob), _kb()) == "content"
+
+
+def test_legacy_php_suffixes_recognised_as_source_everywhere() -> None:
+    """Regression: .php3/.php4/.php5 are PHP to the parser (LANG_BY_EXT) and targeted by
+    deadness_php, so they must count as source in every set that selects/routes/classifies code —
+    the pipeline's source picker, the routing server-script sets, and the graph's source classifier.
+    A gap there means a legacy-PHP artwork gets NO code-semantics + endpoint misclassification."""
+    from autopsy.domain.graph import _SOURCE_MEMBER_EXTS
+    from autopsy.domain.pipeline import _SOURCE_EXTS
+    from autopsy.readers.codesem.parse import LANG_BY_EXT
+    from autopsy.readers.routing import _EXT_RUNTIME, _SERVER_SCRIPT_EXTS
+
+    legacy = {".php3", ".php4", ".php5"}
+    assert legacy <= {e for e, lang in LANG_BY_EXT.items() if lang == "php"}
+    assert legacy <= _SOURCE_EXTS
+    assert legacy <= _SERVER_SCRIPT_EXTS
+    assert legacy <= _SOURCE_MEMBER_EXTS
+    assert all(_EXT_RUNTIME[e] == "server_script" for e in legacy)
+
+
+def test_dotnet_pe_reroutes_off_ghidra_to_dotnet(tmp_path) -> None:
+    """A MANAGED .NET PE (Assembly-CSharp.dll) detects as native_pe by extension but must route to
+    the .NET decompiler, not Ghidra (which times out on managed IL). Keys on binary_parse is_dotnet."""
+    from autopsy.domain.model import Confidence, Layer
+    from autopsy.readers.dotnet import build_dotnet_deep_reader
+
+    def _toolchain(rel: str, *, dotnet: bool) -> Finding:
+        return Finding(
+            kind="toolchain",
+            layer=Layer.GUEST,
+            summary=f"{rel}: PE",
+            evidence="lief",
+            source_tool="lief",
+            confidence=Confidence.HIGH,
+            target_path=rel,
+            detail={"from": rel.rsplit("/", 1)[-1], "format": "pe", "is_dotnet": dotnet},
+        )
+
+    router = build_routing_deep_reader(
+        NullDeepReader(), subreaders={"dotnet": build_dotnet_deep_reader(None)}
+    )
+    kb = _kb()
+    kb.findings.append(_toolchain("Game_Data/Managed/Assembly-CSharp.dll", dotnet=True))
+    # managed .NET .dll -> dotnet (was: native/Ghidra)
+    assert router.route_runtime("Game_Data/Managed/Assembly-CSharp.dll", kb) == "dotnet"
+
+    # a NATIVE .dll (is_dotnet False) still routes native — the reroute is .NET-only.
+    kb2 = _kb()
+    kb2.findings.append(_toolchain("UnityPlayer.dll", dotnet=False))
+    assert router.route_runtime("UnityPlayer.dll", kb2) == "native"

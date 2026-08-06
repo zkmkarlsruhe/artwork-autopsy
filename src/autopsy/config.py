@@ -53,7 +53,9 @@ class LLMSettings(BaseModel):
     #: SDK default (2) is too few under a saturated shared key — a long agentic run makes many requests
     #: and a single unretried 429 kills the whole session mid-investigation.
     max_retries: int = 8
-    request_timeout_s: float = 120.0  # per-attempt HTTP timeout (generous — long agentic generations)
+    request_timeout_s: float = (
+        120.0  # per-attempt HTTP timeout (generous — long agentic generations)
+    )
 
 
 class StorageSettings(BaseModel):
@@ -63,6 +65,11 @@ class StorageSettings(BaseModel):
     # local: <root>/jobs/<id>/ · drive: <root> is a drives root holding one
     # per-artwork drive per job (<root>/<artwork_id>/{artwork,unpacked,analysis})
     root: str = "state"
+    # Hard ceiling on a single multipart upload (POST /jobs). The upload is STREAMED to disk in
+    # bounded chunks and aborted the moment it crosses this — a hostile/huge bundle must not be
+    # read whole into RAM (OOM the API). 0 disables the cap. Default 16 GiB (an artwork bundle is
+    # large, but not unbounded).
+    max_upload_bytes: int = 16 * 1024**3
     # s3 / minio (used only when backend == 's3')
     endpoint: str | None = None
     bucket: str | None = None
@@ -115,25 +122,28 @@ class SidecarSettings(BaseModel):
     #: wayback SPECIALIST sub-agent drives it to resolve a dead artwork endpoint's original response.
     #: Unset → the specialist reports 'no archive backend' and the analyst falls back to inference.
     wayback_mcp_url: str | None = None  # e.g. "http://wayback-mcp:8000"
-    #: The Java deep-read side-car container (JADX + JDK jdeps/javap) the JavaDeepReader runs
-    #: ``docker exec`` into. When unset (or the container is absent) the reader still emits the pure-
-    #: Python MANIFEST/era facts and degrades the jdeps/JADX half to a flagged note (charter guard).
-    java_deep_read_container: str | None = None  # e.g. "artwork-autopsy-java-deep-read"
-    #: The Director deep-read side-car container (ProjectorRays) the DirectorDeepReader runs into.
-    director_deep_read_container: str | None = None  # e.g. "artwork-autopsy-director-deep-read"
-    #: The Flash deep-read side-car container (JPEXS FFDec) the FlashDeepReader runs into. When unset
-    #: the reader still emits the pure-Python SWF header/AVM/URL facts and degrades the ActionScript
-    #: decompile to a flagged note (charter guard).
-    flash_deep_read_container: str | None = None  # e.g. "artwork-autopsy-flash-deep-read"
-    #: The .NET deep-read side-car container (ilspycmd, IL → C#) the DotNetDeepReader runs into. When
-    #: unset the reader still emits the pure-Python CLR-version + AssemblyRef facts and degrades the
-    #: ilspycmd decompile to a flagged note (charter guard).
-    dotnet_deep_read_container: str | None = None  # e.g. "artwork-autopsy-dotnet-deep-read"
-    #: The Unity deep-read side-car container (AssetRipper / il2cpp dumper) the UnityDeepReader runs
-    #: into. When unset the reader still emits the pure-Python data-layout facts (Unity version,
-    #: Mono-vs-IL2CPP backend, platform) and degrades the AssetRipper asset/script export to a flagged
-    #: note (charter guard).
-    unity_deep_read_container: str | None = None  # e.g. "artwork-autopsy-unity-deep-read"
+    #: The Java deep-read side-car (jdeps + CFR/Vineflower/Procyon/jadx/Krakatau) behind the OpenAPI
+    #: HTTP server. When unset the reader still emits the pure-Python MANIFEST/era facts and degrades
+    #: the decompiler half to a flagged note (charter guard). (Replaces ``java_deep_read_container``.)
+    java_deep_read_url: str | None = None  # e.g. "http://java-deep-read:8000"
+    #: The Director deep-read side-car — ProjectorRays behind the OpenAPI HTTP server
+    #: (``docker/sidecar_server.py``). POST the artifact, get the Lingo tree back as a tar; no
+    #: ``docker exec``, no shared mount. Unset → the reader degrades the Lingo decompile to a flagged
+    #: note (charter guard). (Replaces the old ``director_deep_read_container``.)
+    director_deep_read_url: str | None = None  # e.g. "http://director-deep-read:8000"
+    #: The Flash deep-read side-car (JPEXS FFDec) behind the OpenAPI HTTP server. When unset the
+    #: reader still emits the pure-Python SWF header/AVM/URL facts and degrades the ActionScript
+    #: decompile to a flagged note (charter guard). (Replaces ``flash_deep_read_container``.)
+    flash_deep_read_url: str | None = None  # e.g. "http://flash-deep-read:8000"
+    #: The .NET deep-read side-car (ilspycmd, IL → C#) behind the OpenAPI HTTP server. When unset the
+    #: reader still emits the pure-Python CLR-version + AssemblyRef facts and degrades the ilspycmd
+    #: decompile to a flagged note (charter guard). (Replaces ``dotnet_deep_read_container``.)
+    dotnet_deep_read_url: str | None = None  # e.g. "http://dotnet-deep-read:8000"
+    #: The Unity deep-read side-car (AssetRipper / il2cpp dumper) behind the OpenAPI HTTP server —
+    #: the client tars the bundle root, the server expands + exports. When unset the reader still
+    #: emits the pure-Python data-layout facts (Unity version, Mono-vs-IL2CPP backend, platform) and
+    #: degrades the export to a flagged note (charter guard). (Replaces ``unity_deep_read_container``.)
+    unity_deep_read_url: str | None = None  # e.g. "http://unity-deep-read:8000"
 
 
 class BudgetSettings(BaseModel):
@@ -273,11 +283,11 @@ def get_settings() -> Settings:
     configured = sorted(
         name
         for name, val in (
-            ("java", sc.java_deep_read_container),
-            ("director", sc.director_deep_read_container),
-            ("flash", sc.flash_deep_read_container),
-            ("dotnet", sc.dotnet_deep_read_container),
-            ("unity", sc.unity_deep_read_container),
+            ("java", sc.java_deep_read_url),
+            ("director", sc.director_deep_read_url),
+            ("flash", sc.flash_deep_read_url),
+            ("dotnet", sc.dotnet_deep_read_url),
+            ("unity", sc.unity_deep_read_url),
             ("ghidra", sc.pyghidra_mcp_url),
         )
         if val

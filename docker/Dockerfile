@@ -27,15 +27,34 @@ ENV POETRY_VERSION=2.4.1 \
     POETRY_VIRTUALENVS_IN_PROJECT=true \
     POETRY_NO_INTERACTION=1 \
     PIP_NO_CACHE_DIR=1
+# build-essential: the vendored tree-sitter-lingo grammar is a C EXTENSION (src/parser.c +
+# scanner.c, ~47k lines) with NO prebuilt wheel — it is compiled from source on every image build
+# (poetry install builds the path dep below). python:3.14-slim ships the Python dev headers but no
+# C compiler, so gcc/make are required here. Builder-stage only — the compiled .so carries to
+# runtime inside the .venv COPY, so the runtime image needs no toolchain.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential \
+    && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir "poetry==${POETRY_VERSION}"
 WORKDIR /app
 # Dependency layer first (cache-friendly): only re-resolves when pyproject/lock change.
 COPY pyproject.toml poetry.lock* README.md ./
 COPY src ./src
-# Install runtime deps into the in-project .venv, then build + install the app wheel itself.
+# The vendored tree-sitter-lingo grammar (path dep in pyproject) — MUST be in the build context
+# before `poetry install`, which compiles it into the .venv.
+COPY vendor ./vendor
+# The shared vmctl-core schema — the 'drive' storage backend (storage.backend='drive', the
+# analysis->drive handoff to rvmc) needs it. The CI build job vendors it into the context at
+# ./vmctl-core (clone with CI_JOB_TOKEN); a local-checkout build should do the same. Copying it to
+# /vmctl-core also satisfies pyproject's ../vmctl-core path-dep (WORKDIR /app -> ../ is /).
+COPY vmctl-core /vmctl-core
+# Install runtime deps into the in-project .venv, then build + install the app wheel itself, then
+# the vmctl-core schema from the vendored path. --no-deps: its deps (pydantic/pyyaml/jinja2/
+# pydantic-settings) are already satisfied by the app's main deps. Carries to runtime via .venv COPY.
 RUN poetry install --only main --no-root \
     && poetry build -f wheel \
-    && /app/.venv/bin/pip install --no-deps dist/*.whl
+    && /app/.venv/bin/pip install --no-deps dist/*.whl \
+    && /app/.venv/bin/pip install --no-deps /vmctl-core
 
 # ---------------------------------------------------------------------------
 # Stage 3 — the slim runtime
@@ -52,6 +71,9 @@ FROM python:3.14-slim AS runtime
 #   binutils             — readelf/strings for binary_parse (parse-only, never ldd)
 #   unar                 — The Unarchiver CLI: fork-preserving expand of Mac StuffIt/BinHex
 #                          (.sit/.sitx/.hqx) so classic_mac works actually unpack (unpack.py)
+#   graphviz             — the `dot` binary: lays out the report's run-graph + behavior-map into
+#                          scalable SVG at report-build time (autopsy/svg_render.py) — no client
+#                          mermaid. Absence degrades the report to DOT source, never fails a write.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libmagic1 \
         libarchive-tools \
@@ -62,6 +84,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         binwalk \
         binutils \
         unar \
+        graphviz \
     && rm -rf /var/lib/apt/lists/*
 
 # docker CLI (client only) — the Java/Director deep-read side-cars are driven via `docker exec`
@@ -92,11 +115,30 @@ ENV PATH="/app/.venv/bin:${PATH}" \
 WORKDIR /app
 COPY src ./src
 COPY pyproject.toml README.md ./
+# The vendored Lingo grammar (Adobe/Macromedia Director) — tree-sitter-language-pack ships NO Lingo,
+# so codesem.parse loads it from this wheel via the _LEGACY_WHEEL path. Built from src/parser.c here.
+COPY vendor/tree-sitter-lingo ./vendor/tree-sitter-lingo
+
+# Code-semantics probe: tree-sitter + ALL grammars via one pre-compiled pack (no build toolchain).
+# tree-sitter-language-pack ships ~165 grammars (html/css/js/php/bash/python/perl/ruby/lua/actionscript/
+# java/c/…) behind get_language(name), so codesem.parse teaches a new language with one LANG_BY_EXT
+# line, not a new wheel. tree-sitter is the ONE engine (a HARD dep — there is no regex fallback tier;
+# codesem degrades to nothing only if a grammar is somehow absent), so this install is load-bearing.
+# Lingo is the ONE grammar the pack lacks: compile+install the vendored tree_sitter_lingo wheel from
+# its generated C (needs gcc only for this step — installed then purged to keep the slim image lean).
+RUN /app/.venv/bin/pip install --no-cache-dir \
+        tree-sitter==0.26.0 \
+        tree-sitter-language-pack==1.13.7 \
+    && apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && /app/.venv/bin/pip install --no-cache-dir ./vendor/tree-sitter-lingo \
+    && apt-get purge -y gcc libc6-dev && apt-get autoremove -y \
+    && rm -rf /var/lib/apt/lists/* \
+    && /app/.venv/bin/python -c "import tree_sitter_lingo, tree_sitter; tree_sitter.Language(tree_sitter_lingo.language()); print('lingo grammar OK')"
 
 # Quick build-time sanity: every SLIM binary the static tools shell out to is present.
 RUN sf -version && exiftool -ver && mediainfo --Version >/dev/null 2>&1 \
     && command -v binwalk >/dev/null && command -v docker >/dev/null \
-    && command -v unar >/dev/null \
+    && command -v unar >/dev/null && dot -V \
     && python -c "import magika; magika.Magika()" \
     && echo "slim toolchain OK"
 

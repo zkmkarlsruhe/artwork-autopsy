@@ -6,8 +6,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+from autopsy.ai import judge as llm_judge
 from autopsy.config import Settings
-from autopsy.reason import llm_judge
 
 
 class _FakeClient:

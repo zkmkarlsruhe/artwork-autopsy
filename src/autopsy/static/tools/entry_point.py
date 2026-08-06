@@ -9,7 +9,7 @@ top-level/largest-executable *guess* exists (so the LLM is genuinely eligible to
 
 Precedence (highest authority first — DESIGN §4 ``entry_point`` row):
   1. ``autorun.inf``  ``open=`` / ``shellexecute=``           (Windows CD-ROM autostart)
-  2. PE ``AddressOfEntryPoint`` (via ``pefile``)              (the launcher is a Windows binary)
+  2. PE ``AddressOfEntryPoint`` (via ``LIEF``)                (the launcher is a Windows binary)
   3. ELF ``e_entry``                                          (a Linux/Unix executable)
   4. JAR ``Main-Class`` in ``META-INF/MANIFEST.MF``           (a Java application)
   5. ``package.json`` ``main``                                (a Node/Electron app)
@@ -31,6 +31,7 @@ from __future__ import annotations
 import configparser
 import contextvars
 import json
+import struct
 import zipfile
 from pathlib import Path
 from typing import Literal
@@ -44,8 +45,9 @@ from autopsy.domain.model import (
     IntakeReport,
     Layer,
 )
-from autopsy.domain.scoping import is_vendored_artifact
+from autopsy.domain.scoping import is_library_artifact_name, is_vendored_artifact
 from autopsy.static.registry import register_tool
+from autopsy.static.tools.java_fingerprint import jar_self_declared_library
 
 _TOOL = "entry_point (header/manifest parse)"
 
@@ -169,11 +171,12 @@ def _from_autorun_inf(root: Path) -> EntryPoint | None:
 
 
 def _from_pe(root: Path) -> EntryPoint | None:
-    """First PE binary with a valid ``AddressOfEntryPoint`` (via ``pefile``)."""
+    """First PE binary with a valid ``AddressOfEntryPoint`` (via ``LIEF``)."""
     try:
-        import pefile  # declared dependency
+        import lief  # declared dependency
     except ImportError:
         return None
+    lief.logging.disable()  # LIEF's per-parse stderr warnings are noise here
 
     from autopsy.static.tools.unpack import installer_kind
 
@@ -181,15 +184,16 @@ def _from_pe(root: Path) -> EntryPoint | None:
         try:
             if cand.read_bytes()[:2] != _PE_MAGIC:
                 return None
-            pe = pefile.PE(str(cand), fast_load=True)
-        except (OSError, pefile.PEFormatError):
+            pe = lief.PE.parse(str(cand))
+        except Exception:  # OSError + LIEF's varied parse errors on a malformed PE
             return None
-        try:
-            aoe = pe.OPTIONAL_HEADER.AddressOfEntryPoint
-            subsystem = getattr(pe, "OPTIONAL_HEADER", None)
-            subval = subsystem.Subsystem if subsystem is not None else None
-        finally:
-            pe.close()
+        if pe is None:
+            return None
+        opt = getattr(pe, "optional_header", None)
+        if opt is None:
+            return None
+        aoe = opt.addressof_entrypoint
+        subval = int(opt.subsystem)
         kind = "windows-gui" if subval == 2 else "windows-exe"  # subsystem 2=GUI, 3=console
         note = " (self-installing — no plain projector present)" if installer else ""
         return EntryPoint(
@@ -251,24 +255,161 @@ def _from_elf(root: Path) -> EntryPoint | None:
     return None
 
 
+def _is_library_jar(cand: Path) -> bool:
+    """Whether ``cand`` is a THIRD-PARTY LIBRARY by the shared CONTENT commodity signal (a self-declared
+    Maven coordinate / vendor manifest — :func:`jar_self_declared_library`). Position-INDEPENDENT: it
+    holds even when the picker scans a jar out of its ``lib/`` context (the per-member static pass, where
+    ``byte-buddy-1.15.11.jar`` is seen with no ``lib/`` ancestor). This is the signal system deciding
+    library-vs-artwork, not a filename or path guess — so an identified library is NEVER the work's entry."""
+    return jar_self_declared_library(str(cand))
+
+
 def _from_jar(root: Path) -> EntryPoint | None:
-    """JAR ``Main-Class`` from ``META-INF/MANIFEST.MF``."""
-    for cand in _files(root, lambda f: f.suffix.lower() == ".jar"):
+    """JAR ``Main-Class`` from ``META-INF/MANIFEST.MF``.
+
+    TWO passes: an AUTHORED jar wins over a bundled third-party LIBRARY jar. A library is identified by
+    the shared CONTENT commodity signal (``_is_library_jar``: self-declared Maven coordinate / vendor
+    manifest) — so a lib is deferred no matter WHERE it sits (a versioned jar in ``lib/`` OR a loose
+    byte-buddy / agent jar at the bundle root that DOES carry a runnable Main-Class) and is never elected
+    over the artist's own ``Work.jar``. ``is_library_artifact_name`` stays as a filename fallback for a
+    bare lib with no coordinate (antlr). A library jar is still kept as a last resort (a work delivered
+    AS a single runnable versioned jar must not be dropped)."""
+
+    def _jar_entry(cand: Path) -> EntryPoint | None:
         try:
             with zipfile.ZipFile(cand) as zf:
-                manifest = zf.read("META-INF/MANIFEST.MF").decode("utf-8", errors="replace")
-        except (zipfile.BadZipFile, KeyError, OSError):
+                try:
+                    manifest = zf.read("META-INF/MANIFEST.MF").decode("utf-8", errors="replace")
+                    main_class = _manifest_main_class(manifest)
+                except KeyError:
+                    main_class = None
+                if main_class:
+                    return EntryPoint(
+                        path=_rel(root, cand),
+                        kind="jar",
+                        authority=Authority.DETERMINISTIC,
+                        evidence=f"META-INF/MANIFEST.MF Main-Class: {main_class}",
+                        confidence=Confidence.HIGH,
+                    )
+                # No manifest Main-Class (a JDK-1.x jar run as `java -cp x.jar Klass`, an applet-era
+                # bundle). Resolve deterministically from the bytecode: the class that declares a
+                # `public static void main(String[])`. Unambiguous when exactly one exists; a class
+                # whose name matches the jar basename (launcher.jar -> launcher) wins any tie.
+                mains = _jar_main_classes(zf)
+        except (zipfile.BadZipFile, OSError):
+            return None
+        if not mains:
+            return None
+        stem = cand.stem.lower()
+        chosen = next((m for m in mains if m.split(".")[-1].lower() == stem), None)
+        confident = chosen is not None or len(mains) == 1
+        chosen = chosen or sorted(mains)[0]
+        return EntryPoint(
+            path=_rel(root, cand),
+            kind="jar",
+            authority=Authority.DETERMINISTIC,
+            evidence=f"bytecode main(String[]) in {chosen} (no manifest Main-Class)",
+            confidence=Confidence.HIGH if confident else Confidence.MEDIUM,
+        )
+
+    deferred_libs: list[Path] = []
+    for cand in _files(root, lambda f: f.suffix.lower() == ".jar"):
+        if _is_library_jar(cand):
+            # A jar that SELF-DECLARES a third-party identity (foreign Maven coordinate / vendor manifest)
+            # is definitively NOT the work — dropped entirely, never elected even as a last resort. This
+            # is what stops a bundled byte-buddy/agent jar (which carries its own runnable Main-Class) from
+            # becoming the entry when the artist's jpackage app jar has NO Main-Class (its main class lives
+            # in bin/<Name>.cfg) — resolution then falls through to the bin/ launcher, which is correct.
             continue
-        main_class = _manifest_main_class(manifest)
-        if main_class:
-            return EntryPoint(
-                path=_rel(root, cand),
-                kind="jar",
-                authority=Authority.DETERMINISTIC,
-                evidence=f"META-INF/MANIFEST.MF Main-Class: {main_class}",
-                confidence=Confidence.HIGH,
-            )
+        if is_library_artifact_name(cand.name):
+            # NAME-only deferral: a bare version-named jar with no content self-declaration MIGHT be the
+            # work delivered as a single runnable jar — kept as a last resort, below.
+            deferred_libs.append(cand)
+            continue
+        ep = _jar_entry(cand)
+        if ep is not None:
+            return ep
+    for cand in deferred_libs:  # only reached when NO authored (non-library) runnable jar exists
+        ep = _jar_entry(cand)
+        if ep is not None:
+            return ep
     return None
+
+
+def _class_declares_main(data: bytes) -> bool:
+    """True if this ``.class`` bytecode declares ``public static void main(String[])`` — parsed from
+    the constant pool + method table (access flags + name/descriptor), not a byte-grep, so a class
+    that merely references the descriptor is not a false hit. Malformed input → False."""
+    if data[:4] != b"\xca\xfe\xba\xbe":
+        return False
+    try:
+        off = 8
+        (cp_count,) = struct.unpack_from(">H", data, off)
+        off += 2
+        utf8: dict[int, bytes] = {}
+        i = 1
+        while i < cp_count:
+            tag = data[off]
+            off += 1
+            if tag == 1:  # Utf8
+                (ln,) = struct.unpack_from(">H", data, off)
+                off += 2
+                utf8[i] = data[off : off + ln]
+                off += ln
+            elif tag in (5, 6):  # Long / Double occupy TWO cp slots
+                off += 8
+                i += 1
+            elif tag == 15:  # MethodHandle
+                off += 3
+            elif tag in (7, 8, 16, 19, 20):  # Class/String/MethodType/Module/Package
+                off += 2
+            elif tag in (3, 4, 9, 10, 11, 12, 17, 18):  # Int/Float/refs/NameAndType/Dynamic
+                off += 4
+            else:
+                return False
+            i += 1
+        off += 6  # access_flags, this_class, super_class
+        (ic,) = struct.unpack_from(">H", data, off)
+        off += 2 + ic * 2  # interfaces
+        for _section in range(2):  # fields, then methods share the [count][entries...] shape
+            (count,) = struct.unpack_from(">H", data, off)
+            off += 2
+            for _ in range(count):
+                (acc,) = struct.unpack_from(">H", data, off)
+                (ni,) = struct.unpack_from(">H", data, off + 2)
+                (di,) = struct.unpack_from(">H", data, off + 4)
+                off += 6
+                (ac,) = struct.unpack_from(">H", data, off)
+                off += 2
+                for _a in range(ac):
+                    (al,) = struct.unpack_from(">I", data, off + 2)
+                    off += 6 + al
+                if (
+                    _section == 1
+                    and (acc & 0x0009) == 0x0009  # ACC_PUBLIC | ACC_STATIC
+                    and utf8.get(ni) == b"main"
+                    and utf8.get(di) == b"([Ljava/lang/String;)V"
+                ):
+                    return True
+        return False
+    except (struct.error, IndexError):
+        return False
+
+
+def _jar_main_classes(zf: zipfile.ZipFile) -> list[str]:
+    """Dotted names of every class in ``zf`` declaring a runnable ``main(String[])`` (bounded)."""
+    out: list[str] = []
+    for name in zf.namelist():
+        if not name.endswith(".class") or name.count("/") > 12:
+            continue
+        try:
+            if _class_declares_main(zf.read(name)):
+                out.append(name[: -len(".class")].replace("/", "."))
+        except (OSError, zipfile.BadZipFile):
+            continue
+        if len(out) >= 32:
+            break
+    return out
 
 
 def _manifest_main_class(manifest: str) -> str | None:
@@ -384,8 +525,8 @@ def _from_mac_app(root: Path) -> EntryPoint | None:
 def _has_web_host(root: Path) -> bool:
     """Whether the bundle is WEB-FRONTED — a shallow ``index.*`` HTML or an HTML frameset. In such a
     work the Flash/Director movies are EMBEDDED ASSETS of a page, not the entry; the HTML is the entry
-    (``_from_web_index`` resolves it). Without this, a bundled ``.swf`` audio/asset (e.g. eden.garden's
-    ``auriea.swf``, one of 16 Flash sound files) wrongly wins over ``index.html`` — stranding the whole
+    (``_from_web_index`` resolves it). Without this, a bundled ``.swf`` audio/asset (e.g. a Flash net-art work's
+    a bundled ``.swf``, one of several Flash sound files) wrongly wins over ``index.html`` — stranding the whole
     frameset→JS→plugin graph as orphans because reachability roots at an asset that references nothing.
     """
     for f in _files(root, lambda p: p.suffix.lower() in (".html", ".htm", ".xhtml")):
@@ -426,6 +567,105 @@ def _from_director_flash(root: Path) -> EntryPoint | None:
             confidence=Confidence.HIGH,
         )
     return None
+
+
+#: Console / handheld ROM images — a bare ROM IS the work (an emulator hosts it).
+_CONSOLE_ROMS: dict[str, str] = {
+    ".nes": "NES / Famicom",
+    ".fds": "Famicom Disk System",
+    ".unf": "NES (UNIF)",
+    ".sfc": "Super Famicom / SNES",
+    ".smc": "SNES",
+    ".gb": "Game Boy",
+    ".gbc": "Game Boy Color",
+    ".gba": "Game Boy Advance",
+    ".md": "Sega Mega Drive / Genesis",
+    ".gen": "Sega Genesis",
+    ".sms": "Sega Master System",
+    ".z64": "Nintendo 64",
+    ".n64": "Nintendo 64",
+    ".v64": "Nintendo 64",
+    ".pce": "PC Engine / TurboGrafx-16",
+    ".a26": "Atari 2600",
+    ".nds": "Nintendo DS",
+}
+
+
+def _from_console_rom(root: Path) -> EntryPoint | None:
+    """A bare console/handheld ROM image IS the work — an emulator hosts it — when no launcher
+    ``.exe``/``.app`` (caught earlier by _from_pe/_from_mac_app) and no web page wraps it. NES is
+    magic-confirmed (``NES\\x1a``); the other systems are resolved by extension."""
+    if _has_web_host(root):
+        return None
+    for f in _files(root, lambda p: p.suffix.lower() in _CONSOLE_ROMS):
+        ext = f.suffix.lower()
+        conf = Confidence.MEDIUM
+        try:
+            if f.open("rb").read(4) == b"NES\x1a":
+                conf = Confidence.HIGH
+        except OSError:
+            pass
+        return EntryPoint(
+            path=_rel(root, f),
+            kind="console-rom",
+            authority=Authority.DETERMINISTIC,
+            evidence=f"{_CONSOLE_ROMS[ext]} ROM image ({f.name}); emulator-hosted, no launcher wraps it",
+            confidence=conf,
+        )
+    return None
+
+
+#: Interpreted-script languages — a bare script IS the work (an interpreter runs it). Common in the
+#: runme.org / net.art corpus (a Perl forkbomb, a shell piece). package.json/.desktop/PE ran earlier.
+_INTERP_SCRIPTS: dict[str, str] = {
+    ".pl": "Perl",
+    ".pm": "Perl",
+    ".py": "Python",
+    ".rb": "Ruby",
+    ".sh": "shell",
+    ".bash": "shell",
+    ".tcl": "Tcl",
+    ".lua": "Lua",
+    ".php": "PHP",
+    ".cgi": "CGI script",
+    ".awk": "AWK",
+    ".ps1": "PowerShell",
+}
+#: A root-level script with one of these stems is the launcher when several scripts sit side by side.
+_LAUNCHER_STEMS: frozenset[str] = frozenset({"main", "run", "start", "index", "app", "__main__"})
+
+
+def _from_interpreted_script(root: Path) -> EntryPoint | None:
+    """A bare interpreted script IS the work — an interpreter runs it — when no compiled launcher
+    (PE/ELF/.app/.jar caught earlier) and no web page wraps it. A ``#!`` shebang confirms it (HIGH);
+    among several, a shebanged / launcher-named / root-level script wins."""
+    if _has_web_host(root):
+        return None  # web-fronted: the script is a backend, the HTML page is the entry
+    cands = _files(root, lambda p: p.suffix.lower() in _INTERP_SCRIPTS)
+    if not cands:
+        return None
+
+    def _shebang(f: Path) -> bool:
+        try:
+            return f.open("rb").read(2) == b"#!"
+        except OSError:
+            return False
+
+    def _rank(f: Path) -> tuple[int, int, int]:
+        # Prefer: has-shebang, launcher-named stem, shallower path (fewer separators).
+        rel = _rel(root, f)
+        return (_shebang(f), f.stem.lower() in _LAUNCHER_STEMS, -rel.count("/"))
+
+    best = max(cands, key=_rank)
+    lang = _INTERP_SCRIPTS[best.suffix.lower()]
+    return EntryPoint(
+        path=_rel(root, best),
+        kind="interpreted-script",
+        authority=Authority.DETERMINISTIC,
+        evidence=f"{lang} script ({best.name}){'; #! shebang' if _shebang(best) else ''}; "
+        "interpreter-hosted, no compiled launcher or web page wraps it",
+        confidence=Confidence.HIGH if _shebang(best) else Confidence.MEDIUM,
+    )
 
 
 def _from_browser_extension(root: Path) -> EntryPoint | None:
@@ -503,6 +743,8 @@ def _fallback_largest_executable(root: Path) -> EntryPoint | None:
             executable_bit = bool(f.stat().st_mode & 0o111)
         except OSError:
             executable_bit = False
+        if f.suffix.lower() == ".jar" and _is_library_jar(f):
+            continue  # a self-declared library is never the entry, even as a last-resort guess
         if f.suffix.lower() in _EXEC_EXTS or executable_bit:
             execs.append(f)
     if not execs:
@@ -534,8 +776,10 @@ _RESOLVERS = (
     _from_desktop,
     _from_mac_app,
     _from_director_flash,
+    _from_console_rom,
     _from_browser_extension,
     _from_web_index,
+    _from_interpreted_script,
 )
 
 
@@ -550,9 +794,7 @@ def _opaque_exclude_roots(context: IntakeReport, root: Path) -> tuple[str, ...]:
     from autopsy.domain.scoping import detect_opaque_subtrees
 
     members = [
-        rel
-        for f in root.rglob("*")
-        if f.is_file() and not is_cruft_member(rel := _rel(root, f))
+        rel for f in root.rglob("*") if f.is_file() and not is_cruft_member(rel := _rel(root, f))
     ]
     return tuple(s.root for s in detect_opaque_subtrees(members) if s.auto)
 
@@ -568,7 +810,16 @@ def entry_point(target: str, context: IntakeReport) -> list[Finding]:
     Emits exactly one ``entry-point`` ``Finding`` whose ``detail['entry_point']`` is the resolved
     :class:`~autopsy.domain.model.EntryPoint` (serialized), ready for the domain to fold into
     ``IntakeReport.entry_point``. Returns ``[]`` only when the workspace holds nothing launchable.
+
+    WHOLE-BUNDLE resolver — resolves ONCE, from the bundle root. The phase-1 dispatcher (no
+    ``handles_ext``) also invokes this on every unpacked MEMBER; a per-member call would resolve from
+    that member's local dir, where a lib jar is seen WITHOUT its ``lib/`` ancestor (so it self-nominates
+    a runnable Main-Class) and the ``bin/`` launcher is invisible. Skip those: only the bundle/archive
+    target — which sits OUTSIDE any ``*.unpacked`` tree — resolves. The root pass ``rglob``s the whole
+    tree, so nested members are still covered.
     """
+    if any(part.endswith(".unpacked") for part in Path(target).parts):
+        return []
     root = _workspace_root(target)
     if not root.exists():
         return []

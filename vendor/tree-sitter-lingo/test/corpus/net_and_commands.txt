@@ -1,0 +1,119 @@
+================================================================================
+net verb — parenthesized call
+================================================================================
+
+on checkState me
+  pHTML = netTextResult(pNetID)
+  pNetID = getNetText(pUrl)
+end
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (handler
+    name: (identifier)
+    parameters: (parameters
+      (identifier))
+    body: (assignment
+      left: (identifier)
+      right: (call
+        function: (identifier)
+        arguments: (argument_list
+          (identifier))))
+    body: (assignment
+      left: (identifier)
+      right: (call
+        function: (identifier)
+        arguments: (argument_list
+          (identifier))))))
+
+================================================================================
+net verb — command form + assembled URL
+================================================================================
+
+on doSearch me
+  url = "http://images.google.com/images?q=" & query & "&hl=en"
+  gotoNetPage url
+end
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (handler
+    name: (identifier)
+    parameters: (parameters
+      (identifier))
+    body: (assignment
+      left: (identifier)
+      right: (binary_expression
+        left: (binary_expression
+          left: (string)
+          right: (identifier))
+        right: (string)))
+    body: (command
+      name: (identifier)
+      arguments: (command_arguments
+        (identifier)))))
+
+================================================================================
+go to movie / play movie / paren go
+================================================================================
+
+on exitFrame me
+  go to movie "chapter2.dir"
+  play movie "outro.dir"
+  go(1, "stanza")
+end
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (handler
+    name: (identifier)
+    parameters: (parameters
+      (identifier))
+    body: (go_statement
+      target: (reference
+        (identifier)
+        from: (string)))
+    body: (play_statement
+      target: (reference
+        (identifier)
+        from: (string)))
+    body: (go_statement
+      (argument_list
+        (integer)
+        (string)))))
+
+================================================================================
+postNetText with property-list arg
+================================================================================
+
+on send me
+  vars = [:]
+  vars["keyword"] = searchfor
+  gNetID = postNetText("http://www.sounddogs.com/x.asp", vars)
+end
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (handler
+    name: (identifier)
+    parameters: (parameters
+      (identifier))
+    body: (assignment
+      left: (identifier)
+      right: (property_list))
+    body: (assignment
+      left: (index_access
+        object: (identifier)
+        index: (string))
+      right: (identifier))
+    body: (assignment
+      left: (identifier)
+      right: (call
+        function: (identifier)
+        arguments: (argument_list
+          (string)
+          (identifier))))))

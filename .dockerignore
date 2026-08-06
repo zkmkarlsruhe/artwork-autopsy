@@ -1,0 +1,17 @@
+# Keep the build context lean — none of this is needed to build the image.
+**/node_modules/
+**/__pycache__/
+**/*.pyc
+.venv/
+.git/
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+# vendored grammar: ship only the sources the wheel build needs (grammar.js, src/, bindings/,
+# setup.py, pyproject.toml, README) — drop the npm toolchain + local build artifacts.
+vendor/tree-sitter-lingo/node_modules/
+vendor/tree-sitter-lingo/build/
+vendor/tree-sitter-lingo/dist/
+vendor/tree-sitter-lingo/*.egg-info/
+# local Lingo eval corpus (real decompiled artwork .ls — never in an image)
+tests/lingo_samples/

@@ -19,29 +19,63 @@ def _kb() -> IntakeReport:
     kb = IntakeReport(job_id="j", source=SourceInfo(key="local", filename="art.zip"))
     kb.opaque_subtrees = [
         OpaqueSubtreeRecord(
-            root="_w_/MRJ Install", kind="runtime", label="MRJ Install", member_count=2513,
-            opaque=True, confidence=Confidence.HIGH, reason="bundled MRJ", judged_by="specialist"
+            root="_w_/MRJ Install",
+            kind="runtime",
+            label="MRJ Install",
+            member_count=2513,
+            opaque=True,
+            confidence=Confidence.HIGH,
+            reason="bundled MRJ",
+            judged_by="specialist",
         )
     ]
     kb.findings += [
-        Finding(kind="runtime", layer=Layer.GUEST, summary="Director/Shockwave",
-                detail={"runtime": "Macromedia Director", "base_vm": "windows-xp"},
-                evidence="RIFX magic", source_tool="detect_runtime"),
-        Finding(kind="format", layer=Layer.GUEST, summary="a cast",
-                detail={"format": "Director DCR", "group": "application"},
-                evidence="siegfried", source_tool="siegfried", target_path="art.zip.unpacked/movie.dcr"),
-        Finding(kind="content-type", layer=Layer.GUEST, summary="an image",
-                detail={"label": "png", "group": "image", "mime_type": "image/png"},
-                evidence="magika", source_tool="magika", target_path="art.zip.unpacked/bg.png"),
+        Finding(
+            kind="runtime",
+            layer=Layer.GUEST,
+            summary="Director/Shockwave",
+            detail={"runtime": "Macromedia Director", "base_vm": "windows-xp"},
+            evidence="RIFX magic",
+            source_tool="runtime-dispatch",
+        ),
+        Finding(
+            kind="format",
+            layer=Layer.GUEST,
+            summary="a cast",
+            detail={"format": "Director DCR", "group": "application"},
+            evidence="siegfried",
+            source_tool="siegfried",
+            target_path="art.zip.unpacked/movie.dcr",
+        ),
+        Finding(
+            kind="content-type",
+            layer=Layer.GUEST,
+            summary="an image",
+            detail={"label": "png", "group": "image", "mime_type": "image/png"},
+            evidence="magika",
+            source_tool="magika",
+            target_path="art.zip.unpacked/bg.png",
+        ),
         # a member INSIDE the opaque runtime — must NOT appear in the catalogue
-        Finding(kind="format", layer=Layer.GUEST, summary="runtime class",
-                detail={"format": "Java class", "group": "application"},
-                evidence="siegfried", source_tool="siegfried",
-                target_path="art.zip.unpacked/_w_/MRJ Install/x.class"),
+        Finding(
+            kind="format",
+            layer=Layer.GUEST,
+            summary="runtime class",
+            detail={"format": "Java class", "group": "application"},
+            evidence="siegfried",
+            source_tool="siegfried",
+            target_path="art.zip.unpacked/_w_/MRJ Install/x.class",
+        ),
         # a generated/minified file — must NOT appear
-        Finding(kind="content-type", layer=Layer.GUEST, summary="min js",
-                detail={"label": "js", "group": "text"},
-                evidence="magika", source_tool="magika", target_path="art.zip.unpacked/jquery.min.js"),
+        Finding(
+            kind="content-type",
+            layer=Layer.GUEST,
+            summary="min js",
+            detail={"label": "js", "group": "text"},
+            evidence="magika",
+            source_tool="magika",
+            target_path="art.zip.unpacked/jquery.min.js",
+        ),
     ]
     kb.layers.network.endpoints = [
         NetworkEndpoint(url="http://dead.example.com", status="likely-dead", handling="proxy")

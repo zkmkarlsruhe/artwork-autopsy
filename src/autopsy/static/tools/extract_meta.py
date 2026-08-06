@@ -37,6 +37,12 @@ _SOURCE_TOOL = "apache-tika (/rmeta/text side-car)"
 #: the metadata but cap every value — the extracted text belongs to the deep-read/grep tools.
 _MAX_META_VALUE_CHARS = 2_000
 
+#: Per-target cap on emitted ``metadata`` findings. Tika introspects every embedded member of a
+#: container (a jar holds hundreds of ``.class`` files), so one target can emit hundreds of findings —
+#: the firehose that saturates the finding cap. Keep the root + a bounded sample; roll the rest into one
+#: note. Generous: enough to characterise a real multi-part archive, far below the per-jar blow-up.
+_META_PER_TARGET_CAP = 24
+
 
 def _trim_block(block: dict[str, object]) -> dict[str, object]:
     """Cap every string value of a Tika block to ``_MAX_META_VALUE_CHARS`` (keeps the metadata, drops
@@ -110,8 +116,14 @@ def extract_meta(target: str, context: IntakeReport) -> list[Finding]:
     if not blocks:  # None (unreachable) or [] (no metadata) -> degraded/empty.
         return []
 
+    # Bound the firehose at the source: Tika introspects EVERY embedded member of a container (a jar
+    # holds hundreds), so one target can emit hundreds of ``metadata`` findings — the pathology that
+    # saturates the finding cap. Keep the root block + a bounded sample of embedded members and roll the
+    # rest into ONE note (no silent truncation). Deep-read owns per-member text; identity is java_fingerprint's.
     findings: list[Finding] = []
-    for block in blocks:
+    kept = blocks[:_META_PER_TARGET_CAP]
+    overflow = len(blocks) - len(kept)
+    for block in kept:
         embedded_path = str(block.get("X-TIKA:embedded_resource_path", "") or "")
         content_type = str(
             block.get("Content-Type") or block.get("Content-Type-Override") or "unknown"
@@ -133,6 +145,19 @@ def extract_meta(target: str, context: IntakeReport) -> list[Finding]:
                 evidence=f"tika /rmeta/text Content-Type={content_type}",
                 source_tool=_SOURCE_TOOL,
                 target_path=embedded_path or target,
+            )
+        )
+    if overflow > 0:  # roll the un-recorded embedded members into ONE note — no silent truncation.
+        findings.append(
+            Finding(
+                kind="note",
+                layer=Layer.GUEST,
+                summary=f"tika: {overflow} further embedded member(s) not individually recorded "
+                f"(per-target cap {_META_PER_TARGET_CAP})",
+                detail={"embedded_members_total": len(blocks), "recorded": len(kept)},
+                evidence="tika /rmeta/text (per-target metadata cap)",
+                source_tool=_SOURCE_TOOL,
+                target_path=target,
             )
         )
     return findings

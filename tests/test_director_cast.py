@@ -14,7 +14,7 @@ import struct
 import pytest
 
 from autopsy.domain.model import IntakeReport, SourceInfo
-from autopsy.reason.director import build_director_deep_reader
+from autopsy.readers.director import build_director_deep_reader
 from autopsy.static.registry import REGISTRY
 from autopsy.static.tools.director_cast import director_cast_extract
 

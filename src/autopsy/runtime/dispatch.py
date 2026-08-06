@@ -46,6 +46,10 @@ _BASE_VM_RANK: dict[str, int] = {
     "mac-os-9": 2,
     "windows-3.1": 1,
     "windows-98": 2,
+    # Linux/emulator host (scripts, console ROMs). A distinct PLATFORM, not a Windows era tier —
+    # ranked modestly so a co-firing Windows-native artwork (the .exe IS the work) is not dragged to
+    # Linux by a helper script; a pure-Linux/ROM work is the sole contributor and still resolves here.
+    "linux-debian": 2,
     "windows-xp": 3,
     "windows-7": 4,
     "osx-legacy": 5,
@@ -260,8 +264,14 @@ def _compose(
     *,
     declared: str | None,
     declared_matched: bool,
+    declared_ids: set[str] | None = None,
 ) -> Composition:
-    """Compose all matched modules into one plan + the Findings the projection consumes."""
+    """Compose all matched modules into one plan + the Findings the projection consumes.
+
+    ``declared_ids`` are the modules a HUMAN declared (conservator ``JobContext.runtime``) — the only
+    no-member-match modules that carry HUMAN authority (composition/web_probe modules are machine-derived).
+    """
+    human = declared_ids or set()
     comp = Composition(declared=declared, declared_matched=declared_matched)
     comp.module_ids = [m.id for m in matched]
     plan: list[dict[str, object]] = []
@@ -279,7 +289,9 @@ def _compose(
             if host and host not in seen_ep:
                 seen_ep.add(host)
                 endpoints.append(ep)
-        findings.extend(_module_findings(mod, matches_by_id.get(mod.id)))
+        findings.extend(
+            _module_findings(mod, matches_by_id.get(mod.id), human_declared=mod.id in human)
+        )
 
     comp.analysis_plan = _dedup_plan(plan)
     comp.env_recipe = _merge_env(matched)
@@ -290,15 +302,30 @@ def _compose(
     return comp
 
 
-def _module_findings(mod: CatalogModule, matches: list[Match] | None) -> list[Finding]:
-    """The Findings for ONE matched module: runtime + suggestion + fidelity + dead-link seeds."""
+def _module_findings(
+    mod: CatalogModule, matches: list[Match] | None, *, human_declared: bool = False
+) -> list[Finding]:
+    """The Findings for ONE matched module: runtime + suggestion + fidelity + dead-link seeds.
+
+    ``human_declared`` marks a module the CONSERVATOR named (``JobContext.runtime``) — the only
+    no-member-match source that is HUMAN authority. A module that entered with no member match via
+    web_html COMPOSITION or the web_probe embed reconciliation is MACHINE-derived (a static tool found
+    it), so it carries DETERMINISTIC authority, not HUMAN."""
     best = _best(matches) if matches else None
     confidence = best.confidence if best else mod.confidence
-    declared = best is None  # no member match → loaded by declaration
-    basis = best.layer_fired if best else "declared-runtime"
+    declared = best is None  # no member match → loaded by declaration OR composition/web_probe
+    if best is not None:
+        basis = best.layer_fired
+        evidence = best.evidence
+    elif human_declared:
+        basis = "declared-runtime"
+        evidence = f"declared runtime → {mod.id}"
+    else:
+        basis = "composed-runtime"
+        evidence = f"composed/web-probe embed → {mod.id}"
     target = best.target_path if best else None
-    evidence = best.evidence if best else f"declared runtime → {mod.id}"
-    authority = Authority.HUMAN if declared else Authority.DETERMINISTIC
+    # HUMAN only for a genuine conservator declaration; a machine-composed module is DETERMINISTIC.
+    authority = Authority.HUMAN if (declared and human_declared) else Authority.DETERMINISTIC
 
     out: list[Finding] = [
         Finding(
@@ -503,6 +530,7 @@ def dispatch(
         matches_by_id,
         declared=declared,
         declared_matched=declared_matched,
+        declared_ids=set(declared_ids),
     )
 
 

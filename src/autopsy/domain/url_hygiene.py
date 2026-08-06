@@ -17,54 +17,26 @@ This module centralises the cleanup so the THREE call sites agree:
   * :func:`clean_host`  — validate a bare host (real TLD, valid labels, not a template variable);
   * :func:`is_version_dotted` — reject ``a.b.c.d``-style version tokens masquerading as an IP.
 
-PURE domain logic, no framework import (charter: ``domain/`` stays framework-free).
+The URL/host/IP parsing is entirely NATIVE — :mod:`urllib.parse` (scheme/netloc/host/port),
+:mod:`ipaddress` (every special-use range) and :mod:`tldextract` (the real public-suffix list). No
+hand-rolled scheme/authority regex, no hand-maintained TLD frozenset, no hand-picked IP ranges. The
+code-semantics layer has the same authority in :mod:`autopsy.readers.codesem.nethost`; this domain
+copy is kept independent so ``domain/`` imports nothing from ``reason/`` (charter: framework-free).
+
+PURE domain logic, no framework import (charter: ``domain/`` stays framework-free — ``tldextract`` is
+an ordinary, non-seam library, allowed here alongside the stdlib).
 """
 
 from __future__ import annotations
 
-import re
+import ipaddress
+from urllib.parse import SplitResult, urlsplit
+
+import tldextract
 
 #: Schemes we accept as a real network endpoint. ``mailto:``/``file:``/``javascript:`` are not
 #: dead-backend candidates; anything outside this set is binary garbage (``rbQHC://…``).
 _ALLOWED_SCHEMES = frozenset({"http", "https", "ftp", "ftps", "rtsp", "rtmp", "mms", "ws", "wss"})
-
-#: Plausible TLDs for a BARE host (no scheme). Kept aligned with the host regexes in the tools.
-_VALID_TLDS = frozenset(
-    {
-        "com",
-        "net",
-        "org",
-        "edu",
-        "gov",
-        "mil",
-        "int",
-        "io",
-        "de",
-        "info",
-        "biz",
-        "tv",
-        "fm",
-        "co",
-        "me",
-        "app",
-        "xyz",
-        "uk",
-        "us",
-        "ca",
-        "fr",
-        "nl",
-        "jp",
-        "ru",
-        "ch",
-        "at",
-        "eu",
-        "dev",
-        "ai",
-        "tech",
-        "online",
-        "site",
-    }
-)
 
 #: Placeholder / templated / non-endpoint hosts to DROP even though they have a valid-looking TLD.
 #: DELIBERATELY NO curated placeholder-domain list. Deciding a WELL-FORMED domain is a documentation
@@ -75,34 +47,34 @@ _VALID_TLDS = frozenset(
 #: Whole-token placeholders (templated endpoints) that should never be treated as a real URL/host.
 _PLACEHOLDER_TOKENS = frozenset({"urltoserver", "yourserverhere", "servername", "hostname"})
 
-#: Locate a KNOWN scheme anywhere in the token so a stray leading byte glued to it can be cut:
-#: ``Bhttp://…`` / ``Hhttp://…`` -> keep from ``http://`` onward. Schemes are bounded so we cut at
-#: the LAST scheme start before ``://`` (``Bhttp`` -> ``http``), never mid-host.
-_KNOWN_SCHEME_RE = re.compile(
-    r"(?:" + "|".join(sorted(_ALLOWED_SCHEMES, key=len, reverse=True)) + r")://",
-    re.IGNORECASE,
-)
-_SCHEME_RE = re.compile(r"^([a-z][a-z0-9+.\-]*)://(.+)$", re.IGNORECASE)
-#: A host label must look like a real DNS label (letters/digits/hyphen), and the authority must
-#: contain at least one ``.`` and a non-numeric TLD (so ``5.12.01.701`` never passes as a URL host).
-_AUTHORITY_RE = re.compile(
-    r"^(?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9\-]{1,62}", re.IGNORECASE
-)
+#: A public-suffix extractor pinned to the BUNDLED snapshot (``suffix_list_urls=()``) so validation is
+#: deterministic and never touches the network — replaces the old hand-maintained ``_VALID_TLDS``.
+_EXTRACT = tldextract.TLDExtract(suffix_list_urls=())
 
 
-#: Private / special-use IPv4 first-octet (or prefix) ranges — the realistic case for a BARE
-#: hard-coded host (``192.168.x.x``, ``10.x``, loopback, link-local). A bare dotted-quad OUTSIDE
-#: these ranges is almost always a software version (``5.12.01.701``), not an endpoint, in this
-#: corpus — real public endpoints carry a scheme/path (caught as a URL), never appear bare.
-def _is_plausible_bare_ip(octets: list[int]) -> bool:
-    a, b = octets[0], octets[1]
-    if a == 10 or a == 127:
-        return True
-    if a == 192 and b == 168:
-        return True
-    if a == 172 and 16 <= b <= 31:
-        return True
-    return a == 169 and b == 254
+def _is_dns_label(label: str) -> bool:
+    """A single DNS label: 1..63 ASCII alnum/hyphen chars, not hyphen-anchored (no regex)."""
+    if not label or len(label) > 63:
+        return False
+    if label[0] == "-" or label[-1] == "-":
+        return False
+    return all((c.isascii() and c.isalnum()) or c == "-" for c in label)
+
+
+def _ipv4(host: str) -> ipaddress.IPv4Address | None:
+    """The host as an IPv4 address, or ``None`` if it is not a valid dotted-quad (:mod:`ipaddress`).
+
+    Rejects out-of-range octets, leading-zero octets and 5+ groups exactly as IPv4 notation demands —
+    no ``[\\d.]+`` fullmatch + hand octet guards."""
+    try:
+        return ipaddress.IPv4Address(host)
+    except ipaddress.AddressValueError:
+        return None
+
+
+def _is_numeric_dotted(host: str) -> bool:
+    """True for an all-digits-and-dots token (a dotted-numeric that is not a DNS host)."""
+    return bool(host) and all(c.isdigit() or c == "." for c in host)
 
 
 def is_version_dotted(token: str) -> bool:
@@ -113,25 +85,50 @@ def is_version_dotted(token: str) -> bool:
     treated as a version when: it has 5+ groups; or an out-of-range octet (>255); or a leading-zero
     octet (``01``/``00`` — invalid in IPv4, common in version strings); or it is a valid quad but
     NOT in a plausible private/special IP range (so ``5.12.01.150`` / ``4.12.1.170`` are versions,
-    while ``192.168.122.1`` / ``10.0.0.5`` are kept).
-    """
-    if "/" in token or ":" in token or "://" in token:
+    while ``192.168.122.1`` / ``10.0.0.5`` are kept). The quad validity + special-range membership
+    are decided by :mod:`ipaddress`, not hand-picked prefixes."""
+    if "/" in token or ":" in token:
         return False
     parts = token.split(".")
-    if len(parts) < 4:
+    if len(parts) < 4 or not all(p.isdigit() for p in parts):
         return False
-    if not all(p.isdigit() for p in parts):
-        return False
-    if len(parts) > 4:
+    ip = _ipv4(token)
+    if ip is None:
+        # 5+ groups, an out-of-range octet, or a leading-zero octet — not a dotted-quad → a version.
         return True
-    octets = [int(p) for p in parts]
-    if any(o > 255 for o in octets):
-        return True
-    # Leading-zero octet (``01``, ``00``) is illegal in IPv4 dotted-quad notation -> a version.
-    if any(len(p) > 1 and p[0] == "0" for p in parts):
-        return True
-    # A valid quad that isn't a plausible private/special host is a version, not an endpoint.
-    return not _is_plausible_bare_ip(octets)
+    # A valid quad is an ENDPOINT only if it is a plausible private/special-use host; a routable
+    # public quad appearing BARE (no port/path) is a software version in this corpus, not a server.
+    return not (ip.is_private or ip.is_loopback or ip.is_link_local)
+
+
+def _strip_to_scheme(url: str) -> str | None:
+    """Return ``url`` starting at a known scheme, cutting a stray leading byte glued before it.
+
+    ``http://…`` → unchanged; ``Bhttp://…`` → ``http://…`` (cut at the leftmost known ``scheme://``);
+    ``rbQHC://…`` / no scheme at all → ``None``. Native scan, no ``(scheme)://`` regex."""
+    sep = url.find("://")
+    if sep != -1 and url[:sep].lower() in _ALLOWED_SCHEMES:
+        return url
+    low = url.lower()
+    best = -1
+    for sch in _ALLOWED_SCHEMES:
+        p = low.find(sch + "://")
+        if p != -1 and (best == -1 or p < best):
+            best = p
+    return url[best:] if best != -1 else None
+
+
+def safe_urlsplit(url: str) -> SplitResult | None:
+    """``urlsplit`` that treats an unparseable string as ``None`` instead of raising.
+
+    Raw-scan candidates routinely contain code syntax glued into what looks like a URL
+    (``http://…[13]…``); stdlib ``urlsplit`` raises ``ValueError("Invalid IPv6 URL")`` on a
+    bracket in the authority. Not a plausible endpoint -> ``None``, never an exception.
+    """
+    try:
+        return urlsplit(url)
+    except ValueError:
+        return None
 
 
 def clean_url(raw: str) -> str | None:
@@ -146,54 +143,63 @@ def clean_url(raw: str) -> str | None:
     # near-dupe endpoint ``…6379804837\`` alongside the clean one; quotes/brackets are code syntax).
     url = raw.strip().strip("\\\"'`)]}>,")
     # If the token does not START with a known scheme but CONTAINS one, a stray byte was glued on
-    # (``Bhttp://`` -> ``http://``); cut to the known scheme. If it has no known scheme at all, or
-    # an unknown scheme at the very start (``rbQHC://`` binary garbage), it is rejected below.
-    m = _SCHEME_RE.match(url)
-    if m is None or m.group(1).lower() not in _ALLOWED_SCHEMES:
-        found = _KNOWN_SCHEME_RE.search(url)
-        if found is None:
-            return None
-        url = url[found.start() :]
-        m = _SCHEME_RE.match(url)
-    if m is None:
+    # (``Bhttp://`` -> ``http://``); cut to the known scheme. No known scheme at all -> rejected.
+    cut = _strip_to_scheme(url)
+    if cut is None:
         return None
-    scheme = m.group(1).lower()
-    if scheme not in _ALLOWED_SCHEMES:
+    url = cut
+    parts = safe_urlsplit(url)
+    if parts is None or parts.scheme.lower() not in _ALLOWED_SCHEMES:
         return None
-    rest = m.group(2)
-    # Authority = up to the first / ? # — must look like a real host[:port].
-    authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
-    hostport = authority.split("@")[-1]
-    host = hostport.split(":")[0]
-    has_port = ":" in hostport and hostport.rsplit(":", 1)[-1].isdigit()
+    try:
+        host = parts.hostname
+        has_port = parts.port is not None
+    except ValueError:
+        return None
     if not host:
         return None
-    if _is_placeholder_label(host):  # literal template-variable label (``servername.com``) — structural
+    if _is_placeholder_label(
+        host
+    ):  # literal template-variable label (``servername.com``) — structural
         return None
     # Templated host (``%1``, ``URLTOSERVER``) -> not a concrete endpoint.
-    if "%" in host or host.lower() in _PLACEHOLDER_TOKENS:
+    if "%" in host or host in _PLACEHOLDER_TOKENS:
         return None
-    # A pure dotted-numeric host is fine ONLY if it is a valid dotted-quad IP (not a version). An
-    # explicit ``:port`` is a strong IP signal (a version token never carries one → 194.81.91.114:1626
-    # is a server, not ``1.9.4.81`` version noise), so skip the version guard when a port is present.
-    if re.fullmatch(r"[\d.]+", host):
+    # A dotted-numeric host is fine ONLY if it is a valid dotted-quad IP (not a version). An explicit
+    # ``:port`` is a strong IP signal (a version token never carries one → 194.81.91.114:1626 is a
+    # server, not ``1.9.4.81`` version noise), so skip the version guard when a port is present.
+    ip = _ipv4(host)
+    if ip is not None:
         if not has_port and is_version_dotted(host):
             return None
-        octs = host.split(".")
-        # Guard every octet with isdigit() BEFORE int(): a host like ``1..2.3`` passes
-        # the [\d.]+ match yet has an empty octet, and int("") would raise ValueError
-        # (uncaught, aborting the whole graph build).
-        if len(octs) != 4 or any(not o.isdigit() or int(o) > 255 for o in octs):
-            return None
-        # Not a routable DESTINATION: 0.0.0.0/8 (``this host``, incl. the bind-all 0.0.0.0:80 the
-        # scan mistook for an endpoint) and 255.255.255.255 (broadcast) are never artwork servers.
-        if int(octs[0]) == 0 or host == "255.255.255.255":
+        # Not a routable DESTINATION: 0.0.0.0/8 (``this host``, incl. the bind-all 0.0.0.0:80 the scan
+        # mistook for an endpoint) and 255.255.255.255 (broadcast) are never artwork servers.
+        if ip.packed[0] == 0 or ip == ipaddress.IPv4Address("255.255.255.255"):
             return None
         return url
-    # Otherwise require a DNS-shaped authority (a dot + a non-numeric TLD).
-    if _AUTHORITY_RE.match(host) is None:
+    if _is_numeric_dotted(host):
+        # all-digits-and-dots but NOT a valid dotted-quad (``5.12.01.701``) → a version, not a host.
+        return None
+    # Otherwise require a DNS-SHAPED authority (a dot + valid labels + a non-numeric final label).
+    # STRUCTURAL only (no public-suffix list): unlike :func:`clean_host`, a URL with a scheme already
+    # signals intent, so a well-formed but non-PSL TLD (``real.example``) is kept for the analyst.
+    if not _is_dns_shaped(host):
         return None
     return url
+
+
+def _is_dns_shaped(host: str) -> bool:
+    """A DNS-shaped authority: >= 2 valid labels, the final (TLD) label non-numeric and >= 2 chars.
+
+    Mirrors the dropped ``_AUTHORITY_RE`` structurally (no regex, no TLD list) — the final label must
+    start with a letter so ``5.12.01.701`` / ``foo.123`` never pass as a URL host."""
+    labels = host.split(".")
+    if len(labels) < 2:
+        return False
+    tld = labels[-1]
+    if len(tld) < 2 or not (tld[0].isascii() and tld[0].isalpha()):
+        return False
+    return all(_is_dns_label(lbl) for lbl in labels)
 
 
 def clean_host(raw: str) -> str | None:
@@ -202,7 +208,8 @@ def clean_host(raw: str) -> str | None:
     Returns the lowercased host or ``None``. STRUCTURAL only: single-label / single-char registrable
     labels (``x.com``) and literal template tokens (``URLTOSERVER``) are dropped. A well-formed domain
     that is merely a documentation example (``command.com``, ``example.com``) is KEPT — the analyst
-    judges whether it is a real endpoint (``origin=placeholder``), not this function.
+    judges whether it is a real endpoint (``origin=placeholder``), not this function. The TLD is
+    validated against the public-suffix list (:mod:`tldextract`), not a hand-maintained frozenset.
     """
     if not raw:
         return None
@@ -214,14 +221,14 @@ def clean_host(raw: str) -> str | None:
     labels = host.split(".")
     if len(labels) < 2:
         return None
-    tld = labels[-1]
-    if tld not in _VALID_TLDS:
+    ext = _EXTRACT(host)
+    if not ext.suffix or not ext.domain:
         return None
-    sld = labels[-2]
-    # The registrable label must be a plausible name (>= 2 chars; ``x.com`` is a placeholder).
-    if len(sld) < 2:
+    # The registrable label must be a plausible name (>= 2 chars; ``x.com`` is a placeholder) and a
+    # well-formed DNS label; every label must be DNS-shaped.
+    if len(ext.domain) < 2 or not _is_dns_label(ext.domain):
         return None
-    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?", sld):
+    if not all(_is_dns_label(lbl) for lbl in labels):
         return None
     return host
 

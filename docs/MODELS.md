@@ -3,7 +3,7 @@
 **Status:** research catalog · **Date:** 2026-06-23 · loop-pattern sections updated 2026-07-19
 **For:** the `artwork-autopsy` standalone module (born-digital-art analysis service).
 **Context doc:** [`design/agentic-investigation-design.md`](design/agentic-investigation-design.md) — the shipped **analyst session loop** (the June "Phases 0–5 static↔think↔reflect" pipeline is superseded; see `DESIGN.md`'s status banner).
-**Capabilities → tiers today** (`reason/tiers.py`): `CLASSIFY` → **fast** · `NAVIGATE` → **fast** · `INVESTIGATE` (the analyst) → **fast** · `REFLECT` (understand narration) → **think** · `VISION` → **vision** · `CODE` → **code**. Aliases: `analysis/fast` · `analysis/think` · `analysis/vision` · `analysis/code`.
+**Capabilities → tiers today** (`ai/tiers.py`): `CLASSIFY` → **fast** · `NAVIGATE` → **fast** · `INVESTIGATE` (the analyst) → **fast** · `REFLECT` (understand narration) → **think** · `VISION` → **vision** · `CODE` → **code**. Aliases: `analysis/fast` · `analysis/think` · `analysis/vision` · `analysis/code`.
 
 All model access is via **LiteLLM** (OpenAI-compatible `/v1`). The module runs **standalone** (bundle its own LiteLLM + models) **or** fleet-embedded (point at the fleet gateway). Ethos: **access-first, "use any tool, make it run again"** — not precious preservation. So this catalog leans **self-hostable open weights** for reproducibility/offline, while listing strong API fallbacks per job.
 
@@ -20,7 +20,7 @@ All model access is via **LiteLLM** (OpenAI-compatible `/v1`). The module runs *
 | **vision** | **Gemma 4 12B/31B-it** [GWDG] / **Qwen3-VL-8B** (open) · API: **Claude Opus 4.8 / Gemini** | Read on-screen text/UI, "does it render", identify assets; Gemma = clean Apache OCR, Qwen3-VL = GUI agent. (Avoid Llama-3.2-Vision — EU license.) |
 | **code** | **Qwen3-Coder-30B-A3B-Instruct** [GWDG] (open) · API: **Claude Sonnet 4.6 / Opus 4.8** | Decompiled C, scripts, configs, binary-structure reasoning; 262K ctx, one 24GB GPU. |
 | **MCP tools** | **GhidraMCP** (RE) + **filesystem** + **shell/command-runner** + **binwalk/format** + **memory/RAG** | Decompile/xref legacy PE/ELF; walk/extract; run characterization binaries; carry KB across rounds. |
-| **framework** | **PydanticAI** (primary) · **PocketFlow / Atomic Agents** (lightweight runner-up) | LiteLLM-native, typed, MCP client; carries the shipped **analyst tool loop** (`reason/investigate.py`: one agent + domain tools + a `UsageLimits` step cap). ("pi framework" turned out to be JS — see §3.) |
+| **framework** | **PydanticAI** (primary) · **PocketFlow / Atomic Agents** (lightweight runner-up) | LiteLLM-native, typed, MCP client; carries the shipped **analyst tool loop** (`ai/investigate/loop.py`: one agent + domain tools + an optional `UsageLimits` runaway backstop). ("pi framework" turned out to be JS — see §3.) |
 
 (Full rationale below; the deeper write-up of each slot follows.)
 
@@ -187,7 +187,8 @@ There is **no single flagship binwalk MCP**. Best paths:
 > **superseded by the analyst**
 > ([`design/agentic-investigation-design.md`](design/agentic-investigation-design.md)): a
 > **single pydantic-ai `Agent`** with navigation / graph / extraction tools over the evidence
-> workspace, bounded only by a `UsageLimits(request_limit=…)` **step cap** (no token/cost
+> workspace, unbounded by default — `UsageLimits(request_limit=…)` is only an optional
+> **runaway backstop** (no token/cost
 > budgets), run in a thin deterministic session loop (≤ 3 sessions, partial-report seeding via
 > the `note_finding` accumulator). The framework verdict below **still stands** — PydanticAI
 > carries the analyst — but the winning features shifted: tool-arg repair, `output_type`
@@ -227,7 +228,7 @@ Ratings ★(poor)–★★★★★(excellent), criteria: (1) LiteLLM/OpenAI-com
 
 **Primary: PydanticAI.** The only framework that hits **all six** criteria without compromise. Native `LiteLLMProvider` + arbitrary `base_url`; trivial 2-tier model swapping (instantiate a fast model + a think model, pick per step); **native MCP client** (servers = toolsets); and the decisive feature — **`Agent.iter` / `AgentRun.next()` + `pydantic_graph`** — gives genuine node-by-node control to interleave deterministic static rounds with LLM reflect rounds, while validation-retry gives reflection for free. The accumulating KB lives in graph state / agent deps. Heavier than PocketFlow but company-backed, type-safe, production-ready, low-churn — the right call for a maker who values low upkeep.
 
-**Concrete shape (as shipped, 2026-07):** alias-addressed `OpenAIChatModel`s behind one OpenAI-compatible gateway (capability → tier routing in `reason/tiers.py`), and **one analyst `Agent`** (`reason/investigate.py`) whose tools are the domain: `list_tree`/`grep_sources`/`read_slice` (read-only, path-jailed), the reused graph accessors (`entry_candidates`/`top_by_rank`/`get_node`/`neighbors`), `unpack`/`deep_read` (the existing deterministic extraction code, sequenced by the agent), and `note_finding` (the partial-results accumulator). The only bound is `UsageLimits(request_limit=Settings.investigate.max_steps)` — loop-termination insurance, deliberately not a budget. The deterministic pipeline calls it in a thin session loop (≤ `max_sessions`, died/incomplete sessions reseeded with the partial report). No hand-rolled `Agent.iter` round choreography remains.
+**Concrete shape (as shipped, 2026-07):** alias-addressed `OpenAIChatModel`s behind one OpenAI-compatible gateway (capability → tier routing in `ai/tiers.py`), and **one analyst `Agent`** (`ai/investigate/loop.py`) whose tools are the domain: `list_tree`/`grep_sources`/`read_slice` (read-only, path-jailed), the reused graph accessors (`entry_candidates`/`top_by_rank`/`get_node`/`neighbors`), `unpack`/`deep_read` (the existing deterministic extraction code, sequenced by the agent), and `note_finding` (the partial-results accumulator). `UsageLimits(request_limit=…)` is only an **optional runaway backstop** — `max_steps=None` (the default) passes `request_limit=None`, i.e. unlimited; the honest bound is the wall-clock deadline checked in every tool. The deterministic pipeline calls it in a thin session loop (≤ `max_sessions`, died/incomplete sessions reseeded with the partial report). No hand-rolled `Agent.iter` round choreography remains.
 
 **Runner-up: PocketFlow** (with **Atomic Agents** as the close alternative). If you want to embody the **pi philosophy** — own every line, near-zero deps, Shared Store *is* the KB — PocketFlow's 100-line graph is the most honest lightweight choice (BYO LiteLLM + MCP). Pick **Atomic Agents** instead for the same lightweight/own-the-loop feel *with* structured Pydantic schemas + ready MCP examples (middle ground between PocketFlow's blank canvas and PydanticAI's full framework).
 
@@ -256,7 +257,7 @@ A single, concrete pick per slot — bias to **self-hostable open weights** for 
 - **Memory MCP** (structured per-artwork facts) + **Chroma MCP** (semantic recall) = the accumulating KB across rounds.
 - *Bootstrap shortcut:* fork **mrphrazer/agentic-malware-analysis** and swap in pyghidra.
 
-**Framework:** **PydanticAI** — LiteLLM-native, tier swap trivial, native MCP client; it carries the shipped **analyst tool loop** (`reason/investigate.py`: one agent, domain tools, `UsageLimits` step cap, tool-arg repair + `output_type` validation retries, `FunctionModel`/`TestModel` for stub-LLM tests — see the §3 note). Runner-up **PocketFlow** (or **Atomic Agents**) if you want to fully embody the "pi" own-every-line, near-zero-dep philosophy.
+**Framework:** **PydanticAI** — LiteLLM-native, tier swap trivial, native MCP client; it carries the shipped **analyst tool loop** (`ai/investigate/loop.py`: one agent, domain tools, an optional `UsageLimits` runaway backstop, tool-arg repair + `output_type` validation retries, `FunctionModel`/`TestModel` for stub-LLM tests — see the §3 note). Runner-up **PocketFlow** (or **Atomic Agents**) if you want to fully embody the "pi" own-every-line, near-zero-dep philosophy.
 
 **Deploy-time re-verify:** live GWDG `/v1/models` list (rotates); exact Gemini-Pro-thinking ID; whether GLM-5.x weights are open vs GLM-4.6/4.7; pyghidra-mcp + Chroma MCP version pins.
 

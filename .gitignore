@@ -33,3 +33,11 @@ web/dist/
 .vscode/
 .claude/
 .corpus-rerun/
+
+# local Lingo eval corpus (real decompiled artwork .ls — not committed)
+tests/lingo_samples/
+
+# vmctl-core vendored into the build context by the bench auto-updater (docker/Dockerfile COPYs
+# ./vmctl-core; the build context is `.`). It is the sibling repo's checkout -- never committed here.
+# NOTE: kept OUT of .dockerignore on purpose -- the image build needs it inside the context.
+/vmctl-core/

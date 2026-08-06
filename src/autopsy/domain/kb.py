@@ -14,6 +14,7 @@ from __future__ import annotations
 from autopsy.domain.behavior import behavior_diagram_mermaid
 from autopsy.domain.model import Finding, IntakeReport, KBBundle, KBDoc, Layer
 from autopsy.domain.runtime_graph import NodeRole, RunGraph
+from autopsy.textutil import readable_text
 
 
 def _overview_md(kb: IntakeReport) -> str:
@@ -143,7 +144,7 @@ def run_diagram_mermaid(graph: RunGraph) -> str:
         if n.id.startswith("__"):
             continue
         open_b, close_b = _MERMAID_SHAPE.get(n.role, ("[", "]"))
-        label = (n.label or n.id).replace('"', "'")
+        label = readable_text(n.label or n.id).replace('"', "'")
         star = "*" if n.important else ""
         lines.append(f'    {_mermaid_id(n.id)}{open_b}"{label}{star}"{close_b}')
     for e in graph.edges:
@@ -229,7 +230,9 @@ def _dependencies_md(kb: IntakeReport) -> str:
 
     deps = dependency_manifest(kb)
     if not deps:
-        return "# Dependencies\n\nNo bundled runtimes, required runtimes, or network endpoints found."
+        return (
+            "# Dependencies\n\nNo bundled runtimes, required runtimes, or network endpoints found."
+        )
     lines = [
         "# Dependencies — what the artwork brings with it",
         "",
@@ -239,8 +242,11 @@ def _dependencies_md(kb: IntakeReport) -> str:
     by_class: dict[str, list[dict[str, object]]] = {}
     for d in deps:
         by_class.setdefault(d["class"], []).append(d)
-    titles = {"bundled": "Bundled (shipped inside the work)", "required": "Required runtimes",
-              "network": "Network endpoints (phones home)"}
+    titles = {
+        "bundled": "Bundled (shipped inside the work)",
+        "required": "Required runtimes",
+        "network": "Network endpoints (phones home)",
+    }
     for cls in ("bundled", "required", "network"):
         rows = by_class.get(cls)
         if not rows:
@@ -266,7 +272,9 @@ def _assets_md(kb: IntakeReport) -> str:
 
     cat = asset_catalogue(kb)
     if not cat:
-        return "# Asset catalogue\n\nNo catalogued assets (deterministic format-ID found nothing yet)."
+        return (
+            "# Asset catalogue\n\nNo catalogued assets (deterministic format-ID found nothing yet)."
+        )
     total = sum(len(v) for v in cat.values())
     lines = [
         "# Asset catalogue — what is in the piece",
@@ -302,16 +310,19 @@ def _artist_hand_md(kb: IntakeReport) -> str:
         "author/copyright strings, and contact URLs/emails. Raw evidence for an art-historical "
         "reading — verbatim, not interpreted.",
     ]
-    titles = {"comment": "Comments (the artist's notes in the code)",
-              "copyright": "Authorship / copyright", "contact": "Contact / URLs"}
+    titles = {
+        "comment": "Comments (the artist's notes in the code)",
+        "copyright": "Authorship / copyright",
+        "contact": "Contact / URLs",
+    }
     for kind in ("comment", "copyright", "contact"):
         rows = by_kind.get(kind)
         if not rows:
             continue
         lines += ["", f"## {titles[kind]} ({len(rows)})"]
         for f in rows[:200]:
-            text = str(f.detail.get("text", "")).replace("\n", " ")
-            lines.append(f"- {text}  \n  <sub>`{f.target_path}`</sub>")
+            text = readable_text(str(f.detail.get("text", "")).replace("\n", " "))
+            lines.append(f"- {text}  \n  <sub>`{readable_text(f.target_path or '')}`</sub>")
         if len(rows) > 200:
             lines.append(f"- … and {len(rows) - 200} more")
     return "\n".join(lines)

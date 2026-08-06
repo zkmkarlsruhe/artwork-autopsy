@@ -1,0 +1,25 @@
+{
+  "name": "tree-sitter-lingo",
+  "version": "0.1.0",
+  "description": "Lingo (Adobe/Macromedia Director) grammar for tree-sitter, vendored for artwork-autopsy.",
+  "main": "grammar.js",
+  "scripts": {
+    "generate": "tree-sitter generate",
+    "test": "tree-sitter test",
+    "parse": "tree-sitter parse"
+  },
+  "keywords": ["tree-sitter", "parser", "lingo", "director", "macromedia", "adobe"],
+  "author": "Marc Schütze <mschuetze@zkm.de>",
+  "license": "MIT",
+  "type": "commonjs",
+  "devDependencies": {
+    "tree-sitter-cli": "^0.25.10"
+  },
+  "tree-sitter": [
+    {
+      "scope": "source.lingo",
+      "file-types": ["ls"],
+      "injection-regex": "^lingo$"
+    }
+  ]
+}

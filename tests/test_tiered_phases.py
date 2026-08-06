@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from autopsy.ai.pydanticai import StubReasoner
 from autopsy.domain.model import Finding, IntakeReport, Layer, SourceInfo
 from autopsy.domain.pipeline import (
     _deep_read_phase,
@@ -18,9 +19,9 @@ from autopsy.domain.pipeline import (
     _sample_members,
     _text_members,
 )
+from autopsy.domain.ports import Limits
 from autopsy.domain.runtime_graph import NodeRole, RunGraph
-from autopsy.reason.ghidra import GhidraDeepReader, NullDeepReader
-from autopsy.reason.pydanticai import StubReasoner
+from autopsy.readers.ghidra import GhidraDeepReader, NullDeepReader
 
 
 def _kb() -> IntakeReport:
@@ -168,7 +169,7 @@ async def test_ghidra_reader_unreachable_degrades_to_note() -> None:
 
 def test_ghidra_reader_refuses_system_lib() -> None:
     """System DLLs are never decompiled (defence-in-depth alongside the graph role filter)."""
-    from autopsy.reason.ghidra import _is_system_lib
+    from autopsy.readers.ghidra import _is_system_lib
 
     assert _is_system_lib("kernel32.dll") is True
     assert _is_system_lib("opengl32.dll") is True
@@ -263,7 +264,11 @@ async def test_investigate_failure_does_not_abort_pipeline(tmp_path: Path) -> No
     )
 
     kb = await run_pipeline(
-        job, reasoner=_BoomReasoner(), storage=storage, deep_reader=None, member_cap=2000
+        job,
+        reasoner=_BoomReasoner(),
+        storage=storage,
+        deep_reader=None,
+        limits=Limits(member_cap=2000),
     )
 
     # The pipeline finished (did NOT raise) and returned an accumulated KB; every session was

@@ -9,9 +9,9 @@ from pathlib import Path
 
 import pytest
 
+from autopsy.ai.investigate import run_investigation
 from autopsy.config import Settings
 from autopsy.domain.model import IntakeReport, SourceInfo, Workspace, WorkspaceRoot
-from autopsy.reason.investigate import run_investigation
 
 pytest.importorskip("pydantic_ai")
 

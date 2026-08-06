@@ -1,0 +1,110 @@
+{
+  "components": {
+    "schemas": {
+      "Body_decompile_decompile_post": {
+        "properties": {
+          "file": {
+            "contentMediaType": "application/octet-stream",
+            "description": "the artifact bytes to decompile",
+            "title": "File",
+            "type": "string"
+          },
+          "filename": {
+            "default": "",
+            "description": "original artifact name (tools may key on extension)",
+            "title": "Filename",
+            "type": "string"
+          },
+          "options": {
+            "default": "{}",
+            "description": "optional per-runtime JSON, e.g. {'obfuscated':true}",
+            "title": "Options",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "title": "Body_decompile_decompile_post",
+        "type": "object"
+      },
+      "HealthResponse": {
+        "properties": {
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "runtime": {
+            "title": "Runtime",
+            "type": "string"
+          },
+          "tool_version": {
+            "default": "",
+            "title": "Tool Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "runtime"
+        ],
+        "title": "HealthResponse",
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "summary": "Stateless decompile side-car: POST an artifact, get its recovered source tree as a tar.",
+    "title": "artwork-autopsy director deep-read side-car",
+    "version": "1.0.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/decompile": {
+      "post": {
+        "description": "Decompile the uploaded artifact; return its recovered source tree as an ``application/x-tar``\nstream. ``X-Sidecar-Version`` / ``X-Sidecar-Status`` ride in headers; the (multiline) tool log\nis a ``_meta.json`` member at the tar root.",
+        "operationId": "decompile_decompile_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_decompile_decompile_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-tar": {}
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "not this format"
+          }
+        },
+        "summary": "Decompile"
+      }
+    },
+    "/health": {
+      "get": {
+        "operationId": "health_health_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Health"
+      }
+    }
+  }
+}

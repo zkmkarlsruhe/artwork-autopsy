@@ -13,9 +13,10 @@ from pathlib import Path
 
 import pytest
 
+from autopsy.ai.pydanticai import StubReasoner
 from autopsy.domain.model import Job, JobContext, JobStatus, SourceInfo
 from autopsy.domain.pipeline import _member_scan_ticker, run_pipeline
-from autopsy.reason.pydanticai import StubReasoner
+from autopsy.domain.ports import NullSessionHost
 
 
 class RecordingProgress:
@@ -86,7 +87,9 @@ async def test_pipeline_emits_progress_events(tmp_path: Path) -> None:
     job = _stage_bundle(storage, "job-progress")
     sink = RecordingProgress()
 
-    kb = await run_pipeline(job, reasoner=StubReasoner(), storage=storage, progress=sink)
+    kb = await run_pipeline(
+        job, reasoner=StubReasoner(), storage=storage, host=NullSessionHost(sink)
+    )
 
     # Every phase_trace line surfaced as an event, phases parsed from the message prefix.
     assert sink.events, "no progress events emitted"
@@ -103,7 +106,7 @@ async def test_raising_progress_sink_never_fails_pipeline(tmp_path: Path) -> Non
     job = _stage_bundle(storage, "job-raising")
 
     kb = await run_pipeline(
-        job, reasoner=StubReasoner(), storage=storage, progress=RaisingProgress()
+        job, reasoner=StubReasoner(), storage=storage, host=NullSessionHost(RaisingProgress())
     )
 
     assert kb.phase_trace  # analysis ran to completion despite the broken sink

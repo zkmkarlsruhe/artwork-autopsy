@@ -36,6 +36,11 @@
 #   re_runner         {modern:[...], original:[...]} engines (Ruffle/DirPlayer/X_ITE/CheerpJ/…)
 #   fidelity_notes    identity-defining experiential risks for THIS runtime (variable-media)
 #   known_endpoints   the runtime's known (now-dead) servers → network layer / wayback proxy
+#   transport_prior   per-RUN-MODE net-transport prior {projector|standalone: raw_socket, plugin|
+#                     browser: proxy_aware} — the autopsy→rvmc handoff hint. Keyed on RUN MODE, NOT
+#                     format (anti set-fitting): the SAME engine is raw_socket as a projector and
+#                     proxy_aware as a browser plugin. Analyst sets the work-level verdict; this is a
+#                     prior. See reason/net_probe.py (NET_TRANSPORT / transport_hint).
 #   notes             caveats / disambiguation
 
 version: 2
@@ -105,6 +110,14 @@ modules:
     known_endpoints:
       - {host: "download.macromedia.com",  use: "Director Xtras on-demand auto-download + Shockwave CABs", status: "dead → wayback/pywb proxy"}
       - {host: "fpdownload.macromedia.com", use: "Shockwave/Flash component CABs", status: "dead"}
+    transport_prior:
+      # Director net Xtras (getNetText via INetURL/NetLingo, Multiuser Xtra) do their OWN DNS + raw
+      # socket, IGNORING the WinInet proxy → a projector needs a TRANSPARENT intercept. The SAME movie
+      # as a Shockwave browser plugin is mediated by the browser's WinInet stack → proxy_aware.
+      projector:  raw_socket
+      standalone: raw_socket
+      plugin:     proxy_aware   # Shockwave plugin in a browser
+      browser:    proxy_aware
     notes: >
       Folklore "PC=RIFX, Mac=XFIR" is BACKWARDS in many sources — endianness tracks the authoring
       CPU, not Win-vs-Mac. Treat both magics as "a Director container"; decide format from the
@@ -167,6 +180,13 @@ modules:
     known_endpoints:
       - {host: "fpdownload.macromedia.com", use: "Flash auto-update masterversion.xml + installers", status: "dead/kill-switched → proxy"}
       - {host: "fpdownload2.macromedia.com", use: "swflash.cab express-install / version-gate", status: "dead"}
+    transport_prior:
+      # AS3 Socket/URLLoader in a standalone Flash PROJECTOR open raw sockets → transparent intercept.
+      # The SAME .swf embedded in a browser page is proxied by the browser's WinInet stack.
+      projector:  raw_socket
+      standalone: raw_socket
+      plugin:     proxy_aware
+      browser:    proxy_aware
     notes: ".spl (FutureSplash) shares FWS magic — distinguish by ext + low version byte + MIME application/futuresplash."
     investigation_hints: >
       The logic is the ActionScript — read the decompiler export (analysis/flash/): frame scripts
@@ -475,7 +495,7 @@ modules:
     analysis_plan:
       - {tool: "Ghidra (pyghidra-mcp)", action: "decompile", extract: ["C-like decompile", "imports", "referenced resources/files (exe→config edges)", "strings/URLs", "call graph"], url: "https://github.com/NationalSecurityAgency/ghidra"}
       - {tool: "capa", action: "capability triage", extract: ["high-level capabilities before deep RE"], url: "https://github.com/mandiant/capa"}
-      - {tool: "pefile/LIEF", action: "header parse", extract: ["subsystem (GUI/console)", "import DLL list → dll_runtime_map", "CLR dir 14 → .NET"]}
+      - {tool: "LIEF", action: "header parse", extract: ["subsystem (GUI/console)", "import DLL list → dll_runtime_map", "CLR dir 14 → .NET"]}
     env_recipe:
       - {layer: host,  step: "Provision a period Windows VM per era hint (3.1 / 98 / XP). Install original GPU drivers IN the VM for OpenGL."}
       - {layer: guest, step: "Install the runtime(s) the import map named: VB6 runtime, VC redist, .NET Framework version, MFC, QuickTime (if QTMLClient)."}
@@ -747,6 +767,183 @@ modules:
       - {layer: host, risk: "cycle-count timing (too fast/slow); VGA/CRT mode-13h palette look; PC speaker/Adlib/SB audio."}
     known_endpoints: []
     notes: "Upstream DOSBox abandoned (no release since 2010) — use DOSBox-X / Staging."
+
+  # ═══════════════════════════════════════════ CONSOLE / HANDHELD ROM ══════════════════════════
+  - name: Console / handheld ROM image (emulator-hosted)
+    id: console_rom
+    aliases: [rom, nes, famicom, snes, super famicom, game boy, gameboy, gba, genesis, mega drive, megadrive, nintendo 64, n64, retroarch, libretro, cartridge, emulator]
+    layer: guest
+    extensions: [".nes", ".fds", ".unf", ".sfc", ".smc", ".gb", ".gbc", ".gba", ".md", ".gen", ".smd", ".bin", ".z64", ".n64", ".v64", ".a26", ".nds", ".pce", ".ws", ".wsc"]
+    magic_bytes:
+      - {offset: 0,   hex: "4E 45 53 1A", ascii: "NES\\x1a", note: "iNES / NES 2.0 header (NES\\x1a) — decisive; the byte-4 flags carry mapper low-nibble + mirroring + trainer"}
+      - {offset: 256, hex: "53 45 47 41", ascii: "SEGA", note: "Sega Genesis / Mega Drive cartridge header 'SEGA' @ 0x100"}
+      - {offset: 0,   hex: "80 37 12 40", note: "Nintendo 64 ROM, big-endian .z64 (byteswapped .n64/.v64 carry 37 80 40 12 / 40 12 37 80)"}
+    container: {detect: "iNES header @0 (mapper/PRG/CHR sizing); or a fixed console cartridge header (SEGA @0x100, N64 magic @0, GB Nintendo-logo @0x104). Headered SNES .smc = 512-byte copier header before the image."}
+    embedded_strings: {}
+    pronom:
+      - {puid: "fmt/1029", desc: "Nintendo Entertainment System ROM image (iNES)"}
+    confidence: high     # iNES magic @0 is decisive; extension alone (a bare .bin/.md) = medium, confirm by header
+    require_magic: true  # .md (Sega Mega Drive) collides with Markdown, .bin with any blob — a lone
+                         # extension is NOT a decision; the iNES/SEGA/N64 magic above is the only one.
+                         # (A Markdown RESEARCHER-NOTES.md is not a ROM.)
+    era_os_hint:
+      eras:
+        - {era: "8-bit 1983-1994 (NES/SMS/GB)",           os: "emulator on any host (RetroArch/Mesen/FCEUX)"}
+        - {era: "16-bit 1990-1999 (SNES/Genesis/GBA)",    os: "emulator on any host (snes9x/bsnes/Genesis Plus GX/mGBA)"}
+        - {era: "N64/handheld 1996-2005",                 os: "emulator on any host (Mupen64Plus/melonDS)"}
+      base_vm: linux-debian   # NOT an OS the art ran on — the emulator is a TOOL on the Linux host (marc 2026-07-25 decision)
+    analysis_plan:
+      - {tool: "ines-header-parse", action: "parse-only header read", extract: ["console/system", "mapper number", "PRG-ROM / CHR-ROM sizes", "mirroring", "TV region (NTSC/PAL)", "trainer/battery flags"], note: "no execution — a ROM is opaque data, the header sizes and mapper decide emulator compatibility"}
+    env_recipe:
+      - {layer: host,  step: "Provision the Linux golden (debian13); no legacy OS VM is needed — the console is EMULATED, not virtualised."}
+      - {layer: guest, step: "Install RetroArch + the matching libretro core (NES: Mesen/FCEUX/Nestopia; SNES: snes9x/bsnes; Genesis: Genesis Plus GX; GB/GBA: mGBA/SameBoy; N64: Mupen64Plus; NDS: melonDS)."}
+      - {layer: guest, step: "Load the ROM in the core with the CORRECT region (NTSC vs PAL — it changes speed AND palette) and mapper support; original ROM untouched."}
+    re_runner:
+      modern:   ["RetroArch (libretro cores — the canonical supply-the-engine move for ROMs)", "standalone Mesen (NES/SNES, cycle-accurate)"]
+      original: ["real cartridge on original hardware", "FPGA re-implementation (MiSTer / Analogue) for hardware-accurate replay"]
+    fidelity_notes:
+      - {layer: host,  risk: "CRT-vs-LCD look — scanlines / phosphor / aperture-grille; 8-bit palettes were tuned for a CRT (the CRT is a SIGNIFICANT PROPERTY, cf. JODI Untitled Game / SOD)."}
+      - {layer: host,  risk: "PAL vs NTSC — 50 Hz vs 60 Hz changes both playback SPEED and the palette; the wrong region silently alters the work's timing."}
+      - {layer: guest, risk: "input latency + controller mapping — run-and-gun/rhythm behaviour depends on frame-tight input; emulator input lag is an identity risk."}
+      - {layer: guest, risk: "audio chip emulation (NES 2A03 APU, SNES SPC700, Genesis YM2612) — core-dependent accuracy; expansion audio (VRC6/FDS) needs core support."}
+    known_endpoints: []
+    notes: >
+      A ROM carries NO OS — it is machine code for the console CPU (6502/65816/Z80/68000/…) run
+      under an emulator; the base VM is the emulator HOST, not a period desktop OS. The iNES byte-4
+      flags + header sizes give the mapper (compatibility-critical). Headerless SNES (.sfc) vs
+      headered (.smc, 512-byte copier header) must be told apart; a bare .bin/.md needs the @0x100
+      SEGA / @0 magic to confirm. NES 2.0 is a backward-compatible header superset of iNES.
+    investigation_hints: >
+      The ROM is opaque data; behaviour lives in the console CPU machine code, not in readable
+      strings — do NOT expect source. Read the header (system, mapper, region, PRG/CHR sizing) to
+      pick the emulator + core; only disassemble (Ghidra + the matching CPU processor module, or a
+      system-specific tool like Mesen's debugger) when the artwork's logic itself must be recovered.
+
+  # ═══════════════════════════════════════════ SCRIPT / INTERPRETER (POSIX) ════════════════════
+  - name: Interpreted script (Perl / Python / Ruby / shell / Tcl / Lua)
+    id: script_interpreter
+    aliases: [perl, python, python2, python3, ruby, shell script, bash, posix shell, sh, tcl, lua, php cli, awk, interpreter, script]
+    layer: guest
+    extensions: [".pl", ".pm", ".py", ".pyw", ".rb", ".sh", ".bash", ".zsh", ".ksh", ".tcl", ".lua", ".php", ".awk"]
+    magic_bytes: []   # scripts are TEXT — no fixed magic; the shebang is a content marker, not a byte signature
+    container: {detect: "a text member whose first line is a #! shebang naming a POSIX interpreter, or a bare interpreter-extension source file"}
+    embedded_strings: {}
+    # Shebang lines (pre-lowercased at load; substring-matched over the head). A #! naming an
+    # interpreter is decisive; the extension layer also fires (MEDIUM) for an ext-only source file.
+    content_markers:
+      - "#!/usr/bin/perl"
+      - "#!/usr/bin/env perl"
+      - "#!/usr/bin/python"
+      - "#!/usr/bin/env python"
+      - "#!/bin/sh"
+      - "#!/bin/bash"
+      - "#!/usr/bin/env bash"
+      - "#!/usr/bin/ruby"
+      - "#!/usr/bin/env ruby"
+      - "#!/usr/bin/tclsh"
+      - "#!/usr/bin/lua"
+      - "#!/usr/bin/env lua"
+      - "#!/usr/bin/php"
+    pronom:
+      - {puid: "fmt/938", desc: "Python script"}
+      - {puid: "x-fmt/408", desc: "Perl script"}
+    confidence: high     # a shebang is decisive; a bare interpreter-extension source alone = medium
+    era_os_hint:
+      eras:
+        - {era: "any (POSIX scripting)", os: "the interpreter on any POSIX host (Linux/BSD/macOS)"}
+      base_vm: linux-debian   # POSIX scripts run their interpreter on the debian13 golden; NOT a period desktop OS
+    analysis_plan:
+      - {tool: "shebang + source read", action: "parse-only", extract: ["interpreter + MAJOR version from the #! line", "import/require/use/source dependency graph", "shelled-out binaries (system()/backticks/subprocess)", "embedded URLs / network idioms"], note: "a script IS its own source — no decompiler; read it directly"}
+    env_recipe:
+      - {layer: host,  step: "Provision the Linux golden (debian13); scripts are OS-portable — no legacy desktop VM needed."}
+      - {layer: guest, step: "Install the interpreter at the MATCHING major version (Python 2 vs 3, Perl 5.x, Ruby 1.8/2.x) — a wrong major silently changes semantics."}
+      - {layer: guest, step: "Resolve dependencies from a period package archive (CPAN / PyPI / RubyGems); FLAG any dead index or yanked version → serve from wayback/a local mirror. Original script untouched."}
+      - {layer: guest, step: "SANDBOX destructive/uncontained scripts (fork bombs, rm, network floods) — run under cgroups/ulimit CPU+PID caps in a throwaway namespace; the behaviour may BE the artwork but must not escape the host."}
+    re_runner:
+      modern:   ["the interpreter at its era-matching major on a modern Linux host", "a container pinned to the period interpreter + deps"]
+      original: ["the interpreter version named in the shebang / packaging metadata"]
+    fidelity_notes:
+      - {layer: guest, risk: "interpreter-version behaviour drift — Python 2→3 (print, str/bytes, division), Perl feature/deprecation shifts, Ruby 1.8→1.9 string/encoding; the wrong major runs but misbehaves."}
+      - {layer: guest, risk: "dead dependency indexes / yanked package versions — a script that pip/cpan-installs at runtime breaks when the index or version is gone (→ mirror/wayback)."}
+      - {layer: guest, risk: "locale / encoding + line-ending assumptions (LANG, LC_*, ASCII-vs-UTF-8) that were implicit on the author's box."}
+    known_endpoints: []   # per-script; the dependency + URL scan surfaces them into the network layer
+    notes: >
+      Scoped to POSIX interpreters (Perl/Python/Ruby/shell/Tcl/Lua/PHP-CLI). Windows-only scripting
+      (.bat/.cmd/.ps1/.vbs/.wsf) is a Windows-host concern, not this module. Multi-runtime is normal:
+      a script that drives a bundled binary co-fires with that binary's module. A script's meaning is
+      in its SOURCE — the artwork is the code itself (cf. runme.org code-art / forkbomb).
+    investigation_hints: >
+      The behaviour lives in the readable source — read it top to bottom. Follow the import/require/
+      use/source graph for the module structure, and shell-out points (system/exec/backticks/
+      subprocess/os.popen) for external tools. Network idioms: LWP/HTTP::Tiny (Perl), urllib/requests/
+      socket (Python), Net::HTTP/open-uri (Ruby), curl/wget shell-outs — check whether a URL is a
+      literal or assembled at runtime. Destructive intent (fork bombs, rm -rf, floods) is often the
+      POINT of the work — note it, do not neutralise it, but sandbox the run.
+
+  # ═══════════════════════════════════════════ Max/MSP/Jitter (Cycling '74 dataflow) ═══════════
+  - name: Max/MSP/Jitter patch (Cycling '74 dataflow environment)
+    id: max_msp
+    aliases: [max, maxmsp, max/msp, jitter, cycling74, cycling '74, maxpat, patcher, gen~, rnbo]
+    layer: guest
+    extensions: [".maxpat", ".mxf", ".mxb", ".maxhelp", ".pat"]   # .maxpat = JSON graph; .mxf/.mxb = frozen binary; .pat = legacy Max 4; .maxhelp = help patch
+    magic_bytes:
+      - {offset: 0, hex: "6d 78 40 63", ascii: "mx@c", note: ".mxf frozen Max Binary Format — prefer the .maxpat JSON sidecar when present"}
+      - {offset: 4, hex: "70 6d 61 78", ascii: "pmax", note: ".mxb frozen Max 4/5 binary patch — unfreeze with demxf or re-save as .maxpat"}
+      - {offset: 0, hex: "(text)", ascii: "{ \"patcher\" :", note: ".maxpat is plain JSON — NO reverse-engineering; read the object graph directly"}
+    container:
+      structure: "a patcher = boxes[] (objects) wired by lines[] (patchlines: source [id,outlet] → destination [id,inlet]). appversion pins the Max MAJOR. newobj.text's first token is the object class; message boxes carry DATA (e.g. 'download http://…'), not a class. box.patcher = a nested subpatcher; box.name on a bpatcher/abstraction = a sibling patch dependency."
+      network_objects: "the artwork reaches out through a small known object set: jit.uldl / maxurl (HTTP), jit.net.send|recv (Jitter over TCP), udpsend / udpreceive / sadam.udp* (OSC/UDP), serial (hardware → Arduino), mxj (Java), shell / aka.shell (spawn). Presence = capability; the URL/host is mined from object+message text and the LLM judges what it MEANS."
+      externals: "object classes outside the stock Max/MSP/Jitter (jit.*, mc.*) vocabulary are candidate third-party externals (a package the patch won't open without) — surfaced as candidates, not asserted."
+    embedded_strings:
+      maxpat: ["\"patcher\"", "\"maxclass\"", "\"appversion\"", "\"patchline\"", "\"boxes\""]
+    content_markers:
+      - '"maxclass"'
+      - '"patcher"'
+      - '"appversion"'
+      - '"patchline"'
+    pronom: []
+    confidence: high     # a .maxpat's "maxclass"/"patcher" JSON keys (or the .mxf mx@c magic) are decisive
+    era_os_hint:
+      eras:
+        - {era: "Max 4 (2003-2006)", os: "Mac OS X 10.3-10.4 / Windows XP"}
+        - {era: "Max 5 (2008-2011)", os: "Mac OS X 10.5-10.6 / Windows XP-7"}
+        - {era: "Max 6-8 (2011-2023)", os: "macOS / Windows — modern Max still opens Max 5 patches with drift"}
+      base_vm: any   # the runtime anchor is the Max APP + version, not the desktop OS; revival often re-implements the dataflow and drops Max entirely
+    analysis_plan:
+      - {tool: "max_patch (json-walker)", action: "parse-only", extract: ["appversion (Max major)", "object class inventory + patchline graph", "net/hardware capability objects (jit.uldl/udpsend/serial/mxj/shell)", "literal URLs + host:port from object/message text → network layer", "candidate third-party externals + referenced abstractions"], note: ".maxpat is JSON — read it directly; a lone .mxf degrades to a strings URL scan + a point at the missing .maxpat sidecar"}
+    env_recipe:
+      - {layer: host,  step: "Provision the OS matching the Max major's era (Max 5 → 10.6 / Win7), OR use modern Max — it opens Max 4/5 patches with some object drift."}
+      - {layer: guest, step: "Install Max at the era-matching major (a Max 5 patch in Max 8 mostly loads but some deprecated objects/UI drift); OR run the free Max Runtime for playback-only."}
+      - {layer: guest, step: "Resolve third-party EXTERNALS from the Package Manager / period archives (e.g. sadam, CNMAT-OSC, cv.jit); a missing external opens the patch with a broken red object box → dead patch."}
+      - {layer: guest, step: "Wire hardware: serial objects expect a named port at a baud rate (Arduino/microcontroller); jit.uldl/udp objects expect a live endpoint — see the network layer."}
+      - {layer: network, step: "For each mined endpoint: an http:// download may now 301→https and break a redirect-blind fetcher (jit.uldl) — serve from archive/proxy (wbc/pywb) or repoint. Screen-scraper patches (jit.str.regexp over an HTML page) also break on any page redesign."}
+    re_runner:
+      modern:   ["modern Max 8/9 (opens Max 4-5 patches with drift; free Max Runtime for playback)", "re-implement the dataflow in Python/SuperCollider/Pd when Max licensing or a dead external blocks a faithful run — the extracted object graph + endpoint contract IS the spec"]
+      original: ["the Max major named in appversion (Max 4 / 5 / 6) on a period OS, with the original externals installed"]
+    fidelity_notes:
+      - {layer: guest, risk: "Max-major object drift — a Max 5 patch in Max 8 loads but deprecated objects, default fonts/UI, and timing can shift; verify per patch in rvmc."}
+      - {layer: guest, risk: "missing third-party externals — a patch opens with a broken (red) object box and silently does nothing; the external + its version is identity-defining."}
+      - {layer: network, risk: "dead/redirected data feeds — a live-data artwork (jit.uldl over http://) silently freezes when the endpoint dies or 301→https; an HTML-screen-scraper (jit.str.regexp) also breaks on page redesign. The offline/_recorded patch variant is the artist's own fallback and should be preserved alongside."}
+      - {layer: host,  risk: "hardware coupling — serial/DAC/sensor objects assume specific peripherals (Arduino, servo controller, multichannel audio); without the rig the patch runs but produces no physical output."}
+    known_endpoints: []   # per-patch; the URL + host:port scan surfaces them into the network layer
+    notes: >
+      Max/MSP/Jitter is a recurring media-art runtime (ZKM holds many Max works). The saved patch needs
+      NO reverse-engineering: .maxpat is plain JSON (parse-never-execute, like web_probe over HTML), and
+      even frozen .mxf usually ships its .maxpat sidecar. Multi-runtime is normal: a Max patch that shells
+      out or drives a bundled binary co-fires with that binary's module. Live-data / networked Max works
+      (a Max/MSP installation pulling live sensor/buoy data; OSC-networked installations) are the net-art-
+      adjacent case — the endpoint is the fragility, and the artist's own _recorded/offline patch is a
+      first-class preservation artifact.
+    investigation_hints: >
+      Read the object graph, not pixels. newobj.text's first token is the object class; follow patchlines
+      (source→destination) for the dataflow. Network reach lives in a SMALL known object set: jit.uldl /
+      maxurl (HTTP), jit.net.send|recv, udpsend / udpreceive / sadam.udp* (OSC/UDP), serial (hardware),
+      mxj (Java), shell (spawn) — presence = capability, then find the literal URL / 'host port' in object
+      or message text (it may be assembled from a message box + prepend, so check message contents too).
+      A jit.str.regexp chain downstream of jit.uldl = an HTML SCREEN-SCRAPER (fragile to page redesign,
+      and to http→https redirects a redirect-blind fetcher won't follow). Unrecognised object classes are
+      candidate third-party externals — verify against the Max Package Manager. A '_recorded'/offline
+      sibling patch is the artist's own dead-feed fallback: preserve it.
 
   # ═══════════════════════════════════════════ ScummVM-engine multimedia ═══════════════════════
   - name: ScummVM-engine multimedia (mTropolis / MediaStation / Groovie)
