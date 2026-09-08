@@ -49,6 +49,8 @@ SEAMS: dict[str, tuple[str, ...]] = {
     ),
     # the web framework — the REST API + HTMX UI adapters only
     "fastapi": ("api/", "web/"),
+    # the Amiga container parser (hunk executables) — the amiga adapter owns it, nothing else
+    "amitools": ("static/tools/amiga.py",),
 }
 
 

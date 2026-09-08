@@ -407,6 +407,59 @@ modules:
       data-reference atoms pointing off-bundle. Fidelity: Mac-vs-Win gamma and the period codec's
       own artifacts are part of the look; a transcode stacks a second lossy pass.
 
+  # ═══════════════════════════════════════════ DVD-VIDEO ════════════════════════════════════════
+  - name: DVD-Video (interactive disc)
+    id: dvd_video
+    aliases: [dvd, dvd-video, dvdvideo, video dvd, interactive dvd, video_ts, dvd player]
+    layer: guest
+    extensions: [".ifo", ".bup", ".vob"]
+    magic_bytes:
+      - {offset: 0, hex: "(text)", ascii: "DVDVIDEO-VMG", note: "VIDEO_TS.IFO — Video Manager info (navigation root). DEFINITIVE."}
+      - {offset: 0, hex: "(text)", ascii: "DVDVIDEO-VTS", note: "VTS_xx_0.IFO — Title Set info (PGCs, VM commands, chapters). DEFINITIVE."}
+      # NB: no magic for .vob on purpose — a VOB is plain MPEG-PS (00 00 01 BA), which would
+      # false-fire on every .mpg; the .vob EXTENSION plus a sibling IFO decides.
+    container:
+      layout: "VIDEO_TS/ dir: VIDEO_TS.IFO+BUP (VMG) · VTS_nn_0.IFO+BUP (title set) · VTS_nn_0.VOB (menu) · VTS_nn_1..9.VOB (titles). Usually inside a UDF/ISO9660 bridge disc image."
+      program: "IFOs carry a VM PROGRAM: PGCs with pre/post commands over 16 GPRMs — conditional jumps, RANDOM sets (Set opcode 8 'rnd', uniform 1..N inclusive; aleatoric works), menu buttons in VOB NAV packs (PCI hli). Jump-group conditions compare reg-to-reg ONLY — authoring tools preload GPRMs with constants."
+    pronom:
+      - {puid: "x-fmt/419", desc: "DVD data file and backup data file (.ifo + .bup)"}
+      - {puid: "fmt/425",   desc: "Video Object File (MPEG-2 subset, .vob) — priority over fmt/660 MPEG-2 PS"}
+      - {puid: "fmt/1739",  desc: "UDF-ISO 9660 Bridge Disc (the usual DVD-Video image carrier; plain UDF = fmt/1738)"}
+    confidence: high     # DVDVIDEO-VMG/VTS magic is decisive; .vob/.bup ext alone = medium
+    era_os_hint:
+      eras:
+        - {era: "1997-2008 authored DVD-Video (Toast/DVD Studio Pro/Scenarist era)", os: "any — the disc targets a set-top player, not a computer OS"}
+      base_vm: any        # supply a NAVIGATION ENGINE (VLC/libdvdnav), not a period OS VM
+    analysis_plan:
+      - {tool: "dvd_ifo (built-in)", action: "IFO navigation walk", extract: ["titles/chapters (TT_SRPT/VTS_PTT_SRPT)", "PGC inventory + pre/post VM command decode", "aleatoric/self-loop/infinite-still verdicts", "NAV-pack button scan"]}
+      - {tool: "dvdunauthor (dvdauthor suite)", action: "decompile navigation to dvdauthor XML", extract: ["VM commands in readable dvdvm syntax — the FOSS nav decompiler"], url: "https://dvdauthor.sourceforge.net/doc/dvdunauthor.html"}
+      - {tool: "lsdvd / dvd_info", action: "cross-check nav structure", extract: ["title/chapter/cell/audio/palette listing (no VM commands)"], url: "https://github.com/beandog/dvd_info"}
+      - {tool: "ffprobe / ffmpeg -f dvdvideo", action: "stream + title extraction (FFmpeg 7+, libdvdnav-backed)", extract: ["MPEG-2 video attrs (PAL/NTSC, aspect)", "audio streams", "non-interactive reference derivatives"], url: "https://www.ffmpeg.org/ffmpeg-formats.html"}
+    env_recipe:
+      - {layer: host,  step: "No period VM needed — keep the ISO (UDF/ISO9660 bridge) as the archival master (LoC/FADGI practice) and present it READ-ONLY."}
+      - {layer: guest, step: "Play the UNMODIFIED ISO through a NAVIGATION engine: VLC `dvd:///path/to.iso` (libdvdnav 7.x) — menus, VM commands and random branching only execute in the nav VM."}
+      - {layer: guest, step: "NOT mpv (DVD menu support removed — dvdnav:// is title-playback only) and NOT a linear rip (HandBrake/ffmpeg-concat executes ONE traversal and discards the program)."}
+      - {layer: guest, step: "Exhibition with visitor interaction: a set-top player + IR remote (period consumer deck, or Pioneer DVD-V7400/V8000-class pro deck with RS-232 control) from a burned DVD-R of the image; or Kodi (libdvdnav fork) with a CEC/IR remote for kiosk HTPCs."}
+      - {layer: guest, step: "Pressed/CSS-encrypted editions only: libdvdcss (1.6+, covers CSS/CPPM/CPRM). Artist-burned DVD-Rs cannot carry CSS — usually nothing to decrypt."}
+    re_runner:
+      modern:   ["VLC 3.x `dvd://` (libdvdnav 7.x — the canonical FOSS DVD VM)", "Kodi (own libdvdnav fork; remote-friendly kiosk frontend)"]
+      original: ["set-top DVD player + TV + IR remote (the authored target — remote keys ARE the interface)", "period software players (Apple DVD Player on Mac OS 9/X, PowerDVD/WinDVD on Win98/XP) in a period VM for fidelity comparison"]
+      extract_only: ["ffmpeg -f dvdvideo (title/chapter demux — preservation-grade but NOT interactive)"]
+    fidelity_notes:
+      - {layer: guest, risk: "the navigation PROGRAM is the work — GPRM randomness (aleatoric branching), self-loops, still timeouts; ANY flattening to a linear video destroys it. Document behavior from the IFO decode (variable-media questionnaire style)."}
+      - {layer: guest, risk: "player VM differences — libdvdnav: rnd is uniform 1..N (libc rand, per-open srand) but combined Compare/Set/Link command types 5/6 carry acknowledged-WRONG semantics (decoder.c FIXMEs) and the navigation timer (SetNVTMR) is stored, never fired; mpv skips FINITE stills entirely (only 0xFF honored); hardware decks follow spec. Verify branching behavior against the IFO command decode."}
+      - {layer: guest, risk: "the remote control is the interface — chapter/menu/arrow keys; a keyboard/mouse access copy changes the interaction affordance (curatorial call)."}
+      - {layer: host,  risk: "PAL/NTSC interlaced 4:3 on CRT — deinterlacing, overscan and scaling on modern displays alter the look; pixel aspect (720x576/480 non-square) must be honored."}
+    known_endpoints: []   # DVD-Video is fully self-contained — no network layer
+    notes: >
+      Detection: DVDVIDEO-VMG/VTS magic in the IFOs is definitive; the VIDEO_TS/ layout inside a
+      UDF (often ISO9660-bridge) image is the carrier. Mac-authored discs (Adaptec Toast /
+      Astarte-era tools) show authoring idioms like register-to-register comparisons with
+      constant-preloaded GPRMs. BUPs must hash-match their IFOs (a divergence is itself a
+      finding). The interactivity often has NO on-screen buttons — remote chapter keys drive
+      random/branching works; that behavior is invisible to stream-level tools and only
+      recoverable from the IFO VM program.
+
   # ═══════════════════════════════════════════ VRML / X3D ═══════════════════════════════════════
   - name: VRML / X3D (3D web)
     id: vrml_x3d
@@ -880,15 +933,61 @@ modules:
       literal or assembled at runtime. Destructive intent (fork bombs, rm -rf, floods) is often the
       POINT of the work — note it, do not neutralise it, but sandbox the run.
 
+  # ═══════════════════════════════════════════ Amiga (AmigaOS / Workbench, m68k) ═══════════════
+  - name: AmigaOS program or media (Workbench, m68k)
+    id: amiga
+    aliases: [amiga, amigaos, workbench, commodore amiga, amiga 2000, a2000, hunk, ilbm, iff, kickstart]
+    layer: guest
+    extensions: [".info", ".iff", ".ilbm", ".lbm", ".8svx", ".anim", ".adf"]   # AmigaDOS needs NO extension — executables and images are routinely bare names; magic decides
+    magic_bytes:
+      - {offset: 0, hex: "00 00 03 f3", ascii: "(HUNK_HEADER)", note: "AmigaDOS loadable: executable, library, device or handler. m68k. DEFINITIVE."}
+      - {offset: 0, hex: "00 00 03 e7", ascii: "(HUNK_UNIT)", note: "AmigaDOS object/library unit (linker input). DEFINITIVE."}
+      - {offset: 0, hex: "e3 10 00 01", ascii: "(DiskObject)", note: "Workbench .info icon — carries the DEFAULT TOOL and TOOLTYPES, i.e. the launch wiring. DEFINITIVE."}
+      - {offset: 0, hex: "46 4f 52 4d", ascii: "FORM", note: "IFF container; the FORM type at offset 8 decides — ILBM/PBM (bitmap), 8SVX (sample), ANIM (animation), SMUS (music). AIFF/AIFC are NOT Amiga media."}
+    container:
+      structure: "HUNK: header (0x3F3) with a resident-library name list, hunk size table (top 2 bits = memory flags), then CODE/DATA/BSS blocks each followed by RELOC32 and END. IFF: 4-char chunk id + big-endian length, odd lengths padded; ILBM carries BMHD (geometry, bitplanes, ByteRun1 compression), CMAP (palette) and CAMG (Amiga viewport mode). .info: 78-byte DiskObject, optional 56-byte DrawerData, one or two struct Image blocks (20-byte header + word-aligned planar data), then the DefaultTool and ToolTypes strings."
+      display_mode: "CAMG is identity-defining, not cosmetic: hires (0x8000), lace (0x4), HAM (0x800), EHB (0x80). The same frames shown at the wrong mode are the wrong work — 736x482 hires+lace is NTSC overscan, 736x574 would be PAL."
+      hardware: "Amiga artwork is usually welded to hardware: genlock, framebuffer/video boards (e.g. the Orpheus video system), MIDI interfaces, digitisers. The executables name the libraries they need; the boards leave no trace in the files."
+    pronom:
+      - {puid: "fmt/1054", desc: "Amiga Hunk executable"}
+      - {puid: "x-fmt/376", desc: "IFF Interleaved Bitmap (ILBM)"}
+      - {puid: "fmt/337",   desc: "IFF 8-bit sampled voice (8SVX)"}
+    confidence: high     # all three magics are decisive
+    era_os_hint:
+      eras:
+        - {era: "1985-1996 AmigaOS 1.x-3.x", os: "AmigaOS on m68k (A500/A2000/A3000/A4000)"}
+      base_vm: amiga-workbench    # emulate with UAE-class hardware emulation, not a period PC VM
+    analysis_plan:
+      - {tool: "amiga_hunk (built-in)", action: "hunk walk", extract: ["hunk inventory + code/data/bss sizes", "the *.library / *.device names opened at run time (a *.device is the hardware port the program speaks through)", "m68k arch confirmation"]}
+      - {tool: "amiga m68k deep-read (pyghidra side-car)", action: "decompile", extract: ["control flow of the entry code"], note: "SUPPLEMENT ONLY: HUNK code is compiled and stripped, so the recovered C carries no authored names or comments — unlike a Max patcher or Director movie, where the authored text is merely encoded. The load-bearing facts come from the static walk above."}
+      - {tool: "amiga_iff (built-in)",  action: "IFF chunk walk", extract: ["ILBM geometry + bitplanes + palette", "CAMG display mode (hires/lace/HAM/EHB)", "8SVX sample rate"]}
+      - {tool: "amiga_icon (built-in)", action: "DiskObject read", extract: ["icon type", "default tool (which program opens a document)", "tooltypes = start-up parameters"]}
+      - {tool: "amiga m68k decompile (ghidra via pyghidra-mcp)", action: "relocate the HUNK segments into one memory image, wrap it in an m68k ELF (Ghidra ships no HUNK loader), decompile", extract: ["pseudo-C source per recovered function, persisted as analysis/amiga/<artifact>/src/*.c and read by the causal pass", "segment layout + load base", "strings/endpoints across the relocated image"]}
+    env_recipe:
+      - {layer: host,  step: "Provide an Amiga hardware emulation (UAE class) with the right Kickstart ROM and chipset for the era; a generic VM cannot run m68k AmigaOS."}
+      - {layer: guest, step: "Reproduce the Workbench layout: the .info default tools and tooltypes ARE the launch configuration; without them a bare executable is started differently than the artist started it."}
+      - {layer: guest, step: "Match the display mode from CAMG (hires/lace/HAM, NTSC vs PAL geometry) — the emulator's default screen mode is usually wrong."}
+    re_runner: {modern: ["UAE-class emulator (FS-UAE/WinUAE/vAmiga)"], original: ["period Amiga hardware with the original expansion boards"]}
+    fidelity_notes:
+      - {layer: guest, risk: "display mode drift — the same ILBM frames at the wrong CAMG mode (PAL instead of NTSC, no interlace) change geometry and flicker; verify against CAMG per frame set."}
+      - {layer: guest, risk: "missing resident library — the loader resolves *.library before the program runs; an absent one fails the launch silently in an emulator with a stock system."}
+      - {layer: host,  risk: "expansion hardware (genlock, framebuffer/video board, MIDI interface) leaves no trace in the files and is not emulated; without it the program runs but produces no video/MIDI output."}
+    known_endpoints: []
+    notes: >
+      AmigaDOS files carry no extension by convention, so extension-driven dispatch misses them
+      entirely — every routing here is by magic. The three readers are deterministic walkers
+      (parse-never-execute) and report what bytes settle; what the hardware did is for the analyst.
+
   # ═══════════════════════════════════════════ Max/MSP/Jitter (Cycling '74 dataflow) ═══════════
   - name: Max/MSP/Jitter patch (Cycling '74 dataflow environment)
     id: max_msp
     aliases: [max, maxmsp, max/msp, jitter, cycling74, cycling '74, maxpat, patcher, gen~, rnbo]
     layer: guest
-    extensions: [".maxpat", ".mxf", ".mxb", ".maxhelp", ".pat"]   # .maxpat = JSON graph; .mxf/.mxb = frozen binary; .pat = legacy Max 4; .maxhelp = help patch
+    extensions: [".maxpat", ".mxf", ".mxb", ".maxhelp", ".pat", ".mxt"]   # .maxpat = JSON graph; .mxf = frozen collective; .mxb/'pmax' = binary patcher (Max 2.x/3.x, often extension-less); .mxt/.pat = text patcher; .maxhelp = help patch
     magic_bytes:
       - {offset: 0, hex: "6d 78 40 63", ascii: "mx@c", note: ".mxf frozen Max Binary Format — prefer the .maxpat JSON sidecar when present"}
-      - {offset: 4, hex: "70 6d 61 78", ascii: "pmax", note: ".mxb frozen Max 4/5 binary patch — unfreeze with demxf or re-save as .maxpat"}
+      - {offset: 4, hex: "70 6d 61 78", ascii: "pmax", note: "BINARY patcher (header 02 00 00 00 'pmax'): Max 2.x/3.x era, tokenised form of the 'max v2;' language — walked directly by max_patch. Mac files carry type/creator maxb/max2 and usually NO extension. Max 4+ cannot open these; only Max 3 converts. DEFINITIVE."}
+      - {offset: 0, hex: "(text)", ascii: "max v2;", note: "TEXT patcher (.mxt/.pat, also extension-less on Mac) — same statement language in ASCII. DEFINITIVE."}
       - {offset: 0, hex: "(text)", ascii: "{ \"patcher\" :", note: ".maxpat is plain JSON — NO reverse-engineering; read the object graph directly"}
     container:
       structure: "a patcher = boxes[] (objects) wired by lines[] (patchlines: source [id,outlet] → destination [id,inlet]). appversion pins the Max MAJOR. newobj.text's first token is the object class; message boxes carry DATA (e.g. 'download http://…'), not a class. box.patcher = a nested subpatcher; box.name on a bpatcher/abstraction = a sibling patch dependency."

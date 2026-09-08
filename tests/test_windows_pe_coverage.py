@@ -2,7 +2,7 @@
 
 A Unity Windows build (roaming.zip) fell through to ``_fallback`` in a live run; Unity is only one
 instance. This suite pins the general behaviour of the MZ/PE ladder end to end — detection
-(``runtime/models.py`` ``_pe_class`` / ``_mz_layer``), dispatch (``runtime/dispatch.py``), and
+(``runtime/models.py`` ``pe_class`` / ``_mz_layer``), dispatch (``runtime/dispatch.py``), and
 deep-read routing (``readers/routing.py``) — for EVERY Windows-PE flavour a born-digital artwork
 ships: native win32, managed .NET, real-mode DOS, 16-bit NE, and a marker-bearing projector /
 game-engine PE.
@@ -186,7 +186,7 @@ async def test_native_pe_routes_to_ghidra(tmp_path: Path) -> None:
 
 def test_ne_16bit_is_characterised(kb: IntakeReport, tmp_path: Path) -> None:
     """A 16-bit NE (Win 3.x) exe is a native Windows binary — it must get native_pe, not fall to
-    _fallback. (_mz_layer maps _pe_class 'ne' → native_pe; Ghidra can load NE, DOSBox can't.)"""
+    _fallback. (_mz_layer maps pe_class 'ne' → native_pe; Ghidra can load NE, DOSBox can't.)"""
     (tmp_path / "win16.exe").write_bytes(_ne())
     ids = _dispatch_ids(tmp_path, kb)
     assert ids == ["native_pe"], f"16-bit NE exe left uncharacterised: {ids}"

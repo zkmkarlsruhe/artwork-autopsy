@@ -236,6 +236,22 @@ def _path_trigger(member: str) -> str:
     return f"enterFrame({m.group(1)})" if m else ""
 
 
+def _declarator_name(func: Any) -> Any | None:
+    """The identifier of a C-family ``function_definition``, which has no ``name`` field.
+
+    The C/C++ grammars nest the name under ``declarator`` (through pointer/array declarators), so
+    without this every function in a Ghidra pseudo-C decompilate is an anonymous invoker and the
+    causal graph loses the one thing it can name in recovered native code. Returns ``None`` for any
+    grammar that does not use declarators (those already answer via the ``name`` field).
+    """
+    node = func.child_by_field_name("declarator")
+    for _ in range(4):  # bounded descent: declarators nest a couple of levels at most
+        if node is None or node.type == "identifier":
+            return node
+        node = node.child_by_field_name("declarator")
+    return None
+
+
 def causal(parsed: P.ParsedSource, member: str, trigger_hint: str = "") -> list[CodeFact]:
     """Seam-first invocation causality: for every URL/file-ref seam literal, the static path UP to it —
     trigger (why) → invoker (by-what) → mechanism (how) → seam. Generic across all grammars; the
@@ -261,7 +277,7 @@ def causal(parsed: P.ParsedSource, member: str, trigger_hint: str = "") -> list[
             if not mech and cur.type in (_CALL_TYPES | _ASSIGN_TYPES | _DECL_TYPES):
                 mech = _callee(parsed, cur)
             if not inv and cur.type in _FUNC_TYPES:
-                nm = cur.child_by_field_name("name")
+                nm = cur.child_by_field_name("name") or _declarator_name(cur)
                 inv = parsed.text(nm).strip() if nm is not None else "anon"
                 if not trig:
                     trig = _trigger_of(parsed, cur)

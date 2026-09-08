@@ -385,6 +385,8 @@ def authored(parsed: P.ParsedSource, member: str) -> list[CodeFact]:
     return AC.comment_notes(parsed, member)
 
 
-ANALYZERS: dict[str, list[Any]] = {"tcl": [network_calls, shells_out, input_sources, file_io, authored]}
+ANALYZERS: dict[str, list[Any]] = {
+    "tcl": [network_calls, shells_out, input_sources, file_io, authored]
+}
 
 __all__ = ["ANALYZERS", "file_io", "input_sources", "network_calls", "shells_out"]

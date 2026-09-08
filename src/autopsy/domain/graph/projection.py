@@ -272,6 +272,61 @@ def _project_host(kb: IntakeReport) -> None:
                 host.arch = "x64"
     if is_dotnet and ".NET Framework" not in kb.layers.guest.runtime:
         kb.layers.guest.runtime = sorted({*kb.layers.guest.runtime, ".NET Framework"})
+    if host.arch is None:
+        host.arch = _arch_from_findings(kb)
+    if host.resolution is None:
+        host.resolution, host.display = _display_from_findings(kb)
+
+
+def _arch_from_findings(kb: IntakeReport) -> str | None:
+    """The processor architecture the READERS already established, PE or not.
+
+    The PE branch above only knows x86/x64, so a work for any other machine reported
+    ``Arch: unknown`` in the host chapter while every one of its findings carried the answer:
+    ``mac_resource`` decides 68k vs ppc from the CODE/cfrg resource types, ``amiga_hunk`` reports
+    m68k. Several architectures in one bundle is a FACT about the work (a two-machine installation
+    is Mac 68k plus Amiga m68k), so they are all named rather than a majority picked.
+    """
+    seen: dict[str, int] = {}
+    for f in kb.findings:
+        arch = f.detail.get("arch")
+        if isinstance(arch, str) and arch and arch != "unknown":
+            seen[arch] = seen.get(arch, 0) + 1
+    if not seen:
+        return None
+    # m68k and 68k are the same processor under two reader vocabularies — say it once.
+    if "m68k" in seen and "68k" in seen:
+        seen["68k"] += seen.pop("m68k")
+    return ", ".join(sorted(seen, key=lambda a: (-seen[a], a)))
+
+
+def _display_from_findings(kb: IntakeReport) -> tuple[str | None, str | None]:
+    """``(resolution, display)`` from the image findings — the geometry the work was made for.
+
+    Identity-defining rather than decorative: the same frames at the wrong geometry or without
+    interlace are a different work, and a revival has to reproduce the mode. Taken from the DOMINANT
+    geometry across the bundle's images (an artwork's own frames outnumber stray icons), with the
+    display note carried from whatever mode flags the reader reported (Amiga CAMG: hires/lace/HAM).
+    """
+    geometries: dict[tuple[int, int], int] = {}
+    modes: dict[tuple[int, int], list[str]] = {}
+    for f in kb.findings:
+        w, h = f.detail.get("width"), f.detail.get("height")
+        if not isinstance(w, int) or not isinstance(h, int) or w < 16 or h < 16:
+            continue
+        key = (w, h)
+        geometries[key] = geometries.get(key, 0) + 1
+        found = f.detail.get("display_modes")
+        if isinstance(found, list) and found and key not in modes:
+            modes[key] = [str(m) for m in found]
+    if not geometries:
+        return None, None
+    top = max(geometries, key=lambda k: (geometries[k], k[0] * k[1]))
+    resolution = f"{top[0]}x{top[1]}"
+    if geometries[top] > 1:
+        resolution += f" ({geometries[top]} images)"
+    display = "+".join(modes[top]) if top in modes else None
+    return resolution, display
 
 
 def _imported_dlls(kb: IntakeReport) -> set[str]:

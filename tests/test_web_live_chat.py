@@ -20,11 +20,24 @@ def _render(tpl: str, **ctx) -> str:
 
 
 def test_live_wrapper_is_append_only_with_stable_input() -> None:
-    events = [{"id": 3, "message": "listing files under the workspace",
-               "members_done": None, "members_total": None}]
+    events = [
+        {
+            "id": 3,
+            "message": "listing files under the workspace",
+            "members_done": None,
+            "members_total": None,
+        }
+    ]
     html = _render(
-        "_live.html", job_id="job-1", poll_seconds=2, status="running", progress=None,
-        error=None, events=events, chat=[], open_question=None,
+        "_live.html",
+        job_id="job-1",
+        poll_seconds=2,
+        status="running",
+        progress=None,
+        error=None,
+        events=events,
+        chat=[],
+        open_question=None,
     )
     # a small polled head + APPEND-ONLY log & chat (hx-swap beforeend), no whole-body swap
     assert 'id="live-head"' in html
@@ -51,16 +64,25 @@ def test_log_line_classes_reasoning_result_action() -> None:
 
 
 def test_chat_msg_bubble_carries_id() -> None:
-    html = _render("_chat_msg.html",
-                   m={"id": 7, "sender": "analyst", "kind": "question", "body": "which launcher?"})
+    html = _render(
+        "_chat_msg.html",
+        m={"id": 7, "sender": "analyst", "kind": "question", "body": "which launcher?"},
+    )
     assert 'data-id="7"' in html and "msg-analyst" in html and "kind-question" in html
     assert "which launcher?" in html
 
 
 def test_head_shows_blocked_prompt_and_terminal_reload() -> None:
     open_q = {"id": 7, "sender": "analyst", "kind": "question", "body": "is the API dead?"}
-    running = _render("_live_head.html", job_id="job-1", terminal=False, status="running",
-                      progress=None, error=None, open_question=open_q)
+    running = _render(
+        "_live_head.html",
+        job_id="job-1",
+        terminal=False,
+        status="running",
+        progress=None,
+        error=None,
+        open_question=open_q,
+    )
     assert "waiting on you" in running and "is the API dead?" in running
     # a terminal job's head returns the one-shot trigger that loads the report into #status
     done = _render("_live_head.html", job_id="job-1", terminal=True)

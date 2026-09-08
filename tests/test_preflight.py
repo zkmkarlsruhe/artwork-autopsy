@@ -67,8 +67,11 @@ def test_installer_detected_but_extraction_failed_still_asks() -> None:
             kind="re-deep-read",
             layer=Layer.GUEST,
             summary="installer:wise clau.exe not extracted: extractor failed",
-            detail={"target": "ZKM/Director MX 2004/clau.exe", "container": "installer:wise",
-                    "status": "flagged"},
+            detail={
+                "target": "ZKM/Director MX 2004/clau.exe",
+                "container": "installer:wise",
+                "status": "flagged",
+            },
             evidence="e",
             source_tool="unpack",
         )

@@ -336,14 +336,18 @@ class PydanticAIReasoner(Reasoner):
 
         raw = server.url or ""
         if raw.rstrip("/").endswith("/sse"):
-            return MCPToolset(raw)  # /sse suffix -> SSE transport (deprecated upstream)
+            return MCPToolset(
+                raw, process_tool_call=_refuse_commodity_binary
+            )  # /sse suffix -> SSE transport (deprecated upstream)
         url = streamable_http_url(raw)
         # Rewrite the Host header to localhost:<port> (via an httpx event hook in local_host_client)
         # so a side-car whose MCP SDK froze a localhost-only DNS-rebinding allowlist (pyghidra-mcp)
         # accepts the request instead of 421-ing mid-session; TCP still routes via the URL's real
         # host. None (no port / no httpx) → the default transport client.
         client = local_host_client(url)
-        return MCPToolset(url, http_client=client) if client is not None else MCPToolset(url)  # type: ignore[arg-type]  # client is an httpx.AsyncClient (httpx import-banned here)
+        if client is not None:
+            return MCPToolset(url, http_client=client, process_tool_call=_refuse_commodity_binary)  # type: ignore[arg-type]  # client is an httpx.AsyncClient (httpx import-banned here)
+        return MCPToolset(url, process_tool_call=_refuse_commodity_binary)
 
     # -- agents (built once, memoized) --------------------------------------
 
@@ -808,6 +812,33 @@ class _FindingOutput(BaseModel):
 #: How long to wait for a side-car TCP connect before treating it as unreachable (a quick liveness
 #: probe — the toolset is optional, so a down side-car must not stall agent construction).
 _SIDECAR_PROBE_TIMEOUT_S = 0.75
+
+
+async def _refuse_commodity_binary(
+    ctx: Any, call_tool: Any, name: str, tool_args: dict[str, Any]
+) -> Any:
+    """Gate every MCP tool call that would push a binary into a decompiler side-car.
+
+    The analyst agent holds the pyghidra-mcp toolset FLAT (``import_binary`` is one tool call away),
+    so the deterministic adapter's refusal in ``readers.ghidra`` never saw those imports: on
+    2026-08-05 the agent fed 38 managed ``System.*``/``Unity.*`` assemblies to the side-car and one
+    of them wedged a Ghidra ``decompile`` child at 100% CPU for 29 days. This routes the AGENT's
+    calls through the SAME ``refuse_reason`` gate, so both paths share one rule.
+
+    A refusal is returned as the tool RESULT (a plain string the agent reads and reasons about), not
+    raised — the agent must be able to move on to the right reader, not lose its run.
+    """
+    from autopsy.readers.ghidra import refuse_reason
+
+    # Only ``import_binary`` takes a path — the per-program tools address an ALREADY-imported
+    # binary by name, so there is nothing left to gate by then.
+    target = tool_args.get("binary_path")
+    if isinstance(target, str) and target:
+        reason = refuse_reason(target)
+        if reason:
+            _log.info("MCP %s REFUSED %s — %s", name, Path(target).name, reason)
+            return f"REFUSED: {Path(target).name} was not imported — {reason}."
+    return await call_tool(name, tool_args)
 
 
 def _toolset_endpoint(server: MCPServer) -> str:

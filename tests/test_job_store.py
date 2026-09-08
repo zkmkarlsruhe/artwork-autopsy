@@ -335,7 +335,9 @@ def test_preflight_pause_resume_is_non_terminal_and_unclaimable(store: JobStore)
     assert claimed is not None and claimed["job_id"] == job.job_id
     store.mark_running(job.job_id)
 
-    store.mark_awaiting(job.job_id, result={"status": "awaiting-confirmation", "preflight": {"x": 1}})
+    store.mark_awaiting(
+        job.job_id, result={"status": "awaiting-confirmation", "preflight": {"x": 1}}
+    )
     row = store.get_job(job.job_id)
     assert row["status"] == "awaiting-confirmation"
     assert row["finished_at"] is None  # NOT terminal
@@ -542,7 +544,9 @@ def test_resubmit_and_resume_clear_cancel_flag(store: JobStore) -> None:
         store.finish(c["job_id"], "failed", error="drained by test")
     assert store.get_job(job.job_id)["status"] == "failed"
     store.submit(job, timeout_s=60)
-    assert store.is_cancel_requested(job.job_id) is False, "resubmit must clear the stale cancel flag"
+    assert store.is_cancel_requested(job.job_id) is False, (
+        "resubmit must clear the stale cancel flag"
+    )
 
     # resume (confirm after a preflight pause) also clears a cancel set while paused.
     claimed = store.claim("cancel-runner")

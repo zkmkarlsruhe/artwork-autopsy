@@ -11,6 +11,7 @@ append ``/mcp/`` to the configured base URL and keep the degrade-to-flagged-note
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -296,3 +297,261 @@ async def test_analysis_timeout_degrades_to_flagged_note(
     assert out[0].kind == "re-deep-read"
     assert "did not complete" in out[0].detail["reason"]
     assert "import_binary" in calls  # it did try to import before timing out
+
+
+# ---------------------------------------------------------------------------
+# The shared refusal gate — both the deterministic reader and the analyst agent's MCP toolset ask
+# it before a binary reaches the side-car (2026-08-05: 38 agent-imported managed assemblies, one of
+# which wedged a Ghidra decompile child at 100% CPU for 29 days).
+# ---------------------------------------------------------------------------
+
+
+def _pe_bytes(*, dotnet: bool) -> bytes:
+    """A minimal-but-valid-enough PE32 header; ``dotnet`` sets data-directory 14 (CLR)."""
+    import struct
+
+    buf = bytearray(b"\x00" * 1024)
+    buf[0:2] = b"MZ"
+    e_lfanew = 0x80
+    buf[0x3C:0x40] = struct.pack("<I", e_lfanew)
+    buf[e_lfanew : e_lfanew + 4] = b"PE\x00\x00"
+    oh = e_lfanew + 4 + 20
+    buf[oh : oh + 2] = struct.pack("<H", 0x10B)
+    if dotnet:
+        clr_off = oh + 96 + 14 * 8
+        buf[clr_off : clr_off + 8] = struct.pack("<II", 0x2000, 0x48)
+    return bytes(buf)
+
+
+def test_refuse_reason_managed_pe_native_pe_and_missing(tmp_path: Any) -> None:
+    """Managed PE refused, native PE allowed, unreadable path fails OPEN (waste guard, not a gate)."""
+    from autopsy.readers.ghidra import refuse_reason
+
+    managed = tmp_path / "Unity.Recorder.Base.dll"
+    managed.write_bytes(_pe_bytes(dotnet=True))
+    native = tmp_path / "artwork.exe"
+    native.write_bytes(_pe_bytes(dotnet=False))
+
+    assert "managed" in (refuse_reason(str(managed)) or "")
+    assert refuse_reason(str(native)) is None
+    assert refuse_reason(str(tmp_path / "gone.exe")) is None
+    assert "system library" in (refuse_reason(str(tmp_path / "kernel32.dll")) or "")
+
+
+@pytest.mark.asyncio
+async def test_agent_mcp_call_refuses_managed_binary(tmp_path: Any) -> None:
+    """The agent's ``import_binary`` is gated by the same rule — refused as a tool RESULT, no call."""
+    from autopsy.ai.pydanticai import _refuse_commodity_binary
+
+    called: list[str] = []
+
+    async def _call_tool(name: str, args: dict[str, Any], **_kw: Any) -> str:
+        called.append(name)
+        return "imported"
+
+    managed = tmp_path / "System.Xml.dll"
+    managed.write_bytes(_pe_bytes(dotnet=True))
+    out = await _refuse_commodity_binary(
+        None, _call_tool, "import_binary", {"binary_path": str(managed)}
+    )
+    assert isinstance(out, str) and out.startswith("REFUSED")
+    assert called == []  # never reached the side-car
+
+    native = tmp_path / "artwork.exe"
+    native.write_bytes(_pe_bytes(dotnet=False))
+    assert (
+        await _refuse_commodity_binary(
+            None, _call_tool, "import_binary", {"binary_path": str(native)}
+        )
+        == "imported"
+    )
+    assert called == ["import_binary"]
+
+
+# ---------------------------------------------------------------------------
+# Pseudo-C recovery. Until now this reader asked the side-car for imports and strings and never for
+# CODE, so a native artwork yielded a DLL list, a few URLs and nothing readable — while
+# `decompile_function` sat available in the same side-car.
+# ---------------------------------------------------------------------------
+
+
+class _FakeSideCar:
+    """Records the tool calls a decompile makes and answers them like pyghidra-mcp 0.2.x."""
+
+    def __init__(self, symbols: list[str]) -> None:
+        self.symbols = symbols
+        self.decompiled: list[str] = []
+
+    async def __call__(self, tool: str, args: dict) -> object:
+        if tool == "search_symbols_by_name":
+            return SimpleNamespace(
+                content=[
+                    SimpleNamespace(
+                        text=json.dumps({"symbols": [{"name": n} for n in self.symbols]})
+                    )
+                ]
+            )
+        if tool == "decompile_function":
+            names = args.get("name_or_address") or []
+            self.decompiled += list(names)
+            rows = [{"name": n, "code": f"void {n}(void) {{ /* … */ }}"} for n in names]
+            return SimpleNamespace(content=[SimpleNamespace(text=json.dumps(rows))])
+        return SimpleNamespace(content=[SimpleNamespace(text="{}")])
+
+
+@pytest.mark.asyncio
+async def test_named_functions_are_decompiled_before_anonymous_ones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A symbol that survived the build carries more meaning per byte of budget than FUN_<addr>."""
+    reader = _reader()
+    side_car = _FakeSideCar(["FUN_00401000", "DrawFrame", "FUN_00402000", "main"])
+    monkeypatch.setattr(type(reader), "_call", lambda self, tool, args: side_car(tool, args))
+
+    work = tmp_path / "w.zip.unpacked"
+    work.mkdir()
+    binary = work / "art.exe"
+    binary.write_bytes(b"MZ\x00\x00")
+
+    out = await reader._recover_pseudo_c(str(binary), "art.exe-abcd")
+    assert side_car.decompiled[:2] == ["DrawFrame", "main"], side_car.decompiled
+
+    dec = next(f for f in out if f.kind == "decompile")
+    assert dec.detail["named_functions"] == 2  # DrawFrame + main; FUN_* are not names
+    assert dec.detail["functions_decompiled"] == 4
+    assert Path(dec.detail["path"]).read_text().count("void ") == 4
+    assert "not for the artist's hand" in dec.detail["note"]
+
+
+@pytest.mark.asyncio
+async def test_no_functions_means_no_decompile_finding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An empty symbol list is not a failure worth a note — the imports/strings above still stand."""
+    reader = _reader()
+    side_car = _FakeSideCar([])
+    monkeypatch.setattr(type(reader), "_call", lambda self, tool, args: side_car(tool, args))
+
+    binary = tmp_path / "art.exe"
+    binary.write_bytes(b"MZ\x00\x00")
+    assert await reader._recover_pseudo_c(str(binary), "art.exe-abcd") == []
+
+
+@pytest.mark.asyncio
+async def test_a_side_car_error_costs_only_the_decompile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The structural facts already gathered must survive a decompile that falls over."""
+    reader = _reader()
+
+    async def _boom(self, tool: str, args: dict) -> object:
+        raise RuntimeError("side-car gone")
+
+    monkeypatch.setattr(type(reader), "_call", _boom)
+    binary = tmp_path / "art.exe"
+    binary.write_bytes(b"MZ\x00\x00")
+    assert await reader._recover_pseudo_c(str(binary), "art.exe-abcd") == []
+
+
+def test_function_ranking_puts_the_work_before_the_runtime() -> None:
+    """Counter-intuitive on purpose: an anonymous FUN_* outranks a NAMED runtime helper.
+
+    Ghidra's signature databases recognise the C runtime and MFC precisely and the artwork's own code
+    not at all — so a recovered name is evidence of COMMODITY, not of authorship. The first version of
+    this ranking sorted named-first and spent its whole budget on `_memset` and `AfxGetThread`.
+    """
+    from autopsy.readers.ghidra import _rank_functions
+
+    ranked = _rank_functions(
+        ["_memset", "FUN_00401710", "DrawFrame", "AfxGetThread", "FUN_00402000", "~CWnd", "main"]
+    )
+    assert ranked[:2] == ["DrawFrame", "main"], ranked
+    assert ranked[2:4] == ["FUN_00401710", "FUN_00402000"], ranked
+    assert set(ranked[4:]) == {"AfxGetThread", "_memset", "~CWnd"}, ranked
+
+
+def test_ghidra_generated_labels_are_not_mistaken_for_symbols() -> None:
+    """`Catch_00414c24` / `Unwind_0043b950` LOOK named and are not: Ghidra labels compiler-emitted
+    exception machinery by address. Ranked as symbols they filled the entire decompile budget —
+    measured on a real MFC artwork, 200 of 200 selected functions were unwind stubs.
+    """
+    from autopsy.readers.ghidra import _rank_functions
+
+    ranked = _rank_functions(
+        [
+            "Catch_00414c24",
+            "_memset",
+            "FUN_00401710",
+            "CheckError",
+            "Unwind_0043b950",
+            "OpenRequest",
+        ]
+    )
+    assert ranked[:2] == ["CheckError", "OpenRequest"], ranked
+    assert set(ranked[2:5]) == {"Catch_00414c24", "FUN_00401710", "Unwind_0043b950"}, ranked
+    assert ranked[-1] == "_memset", ranked
+
+
+def test_symbols_are_listed_before_they_are_ranked() -> None:
+    """Regression: listing only `_MAX_FUNCTIONS` symbols ranked an already-truncated slice.
+
+    A small MFC artwork has 2506 functions; asking for 200 and then sorting them never let the
+    selection see what it was choosing between.
+    """
+    from autopsy.readers.ghidra import _MAX_FUNCTIONS, _SYMBOL_LIMIT
+
+    assert _SYMBOL_LIMIT > _MAX_FUNCTIONS * 10
+
+
+def test_recovered_context_makes_an_anonymous_function_readable() -> None:
+    """The compiler destroyed the name; what the function TOUCHES survives and is what is needed."""
+    from autopsy.readers.ghidra import annotate_pseudo_c
+
+    code = (
+        "void FUN_00401710(void) {\n"
+        '  HANDLE h = CreateFileA("movie.mov", 0x80000000);\n'
+        '  if (h == 0) MessageBoxA(0, "Cannot open movie file", 0, 0);\n'
+        "}"
+    )
+    out = annotate_pseudo_c(code, "FUN_00401710")
+    assert '"movie.mov"' in out and '"Cannot open movie file"' in out
+    assert "CreateFileA, MessageBoxA" in out
+    assert code in out, "the pseudo-C itself must be untouched"
+
+    # nothing to say -> nothing added
+    plain = "void FUN_1(void) { return; }"
+    assert annotate_pseudo_c(plain, "FUN_1") == plain
+
+
+def test_the_summary_counts_symbols_the_way_the_ranking_does() -> None:
+    """One definition, two users. Counting Ghidra's address labels as symbols made the summary claim
+    200 named functions for a binary that has two — a plausible-looking number that was wrong.
+    """
+    from autopsy.readers.ghidra import _has_real_symbol
+
+    assert _has_real_symbol("CheckError") and _has_real_symbol("_memset")
+    for generated in ("FUN_00401710", "Catch_00414c24", "Unwind_0043b950", "thunk_FUN_1"):
+        assert not _has_real_symbol(generated), generated
+
+
+def test_context_header_names_reachable_work_not_syntax() -> None:
+    """`calls: while` is worse than saying nothing — it spends the reader's attention on syntax.
+
+    Seen in the first live m68k run: an Amiga MIDI module's functions were annotated with `while`
+    and with calls to other anonymous functions, neither of which says anything about purpose. What
+    belongs here is what the function reaches OUTSIDE itself: literals and named APIs.
+    """
+    from autopsy.readers.ghidra import annotate_pseudo_c
+
+    code = (
+        "uint FUN_00021188(void) {\n"
+        '  while (iVar2 != 0) { bVar1 = OpenDevice("serial.device", 0); }\n'
+        "  if (bVar1) thunk_FUN_0002324c(0);\n"
+        "  return DoIO(0);\n"
+        "}"
+    )
+    out = annotate_pseudo_c(code, "FUN_00021188")
+    assert '"serial.device"' in out
+    assert "OpenDevice, DoIO" in out
+    for noise in ("while", "if", "return", "thunk_FUN_", "FUN_0002324c"):
+        assert f"calls:  {noise}" not in out and f", {noise}" not in out, noise

@@ -86,7 +86,9 @@ def preflight(kb: IntakeReport, members: list[str]) -> PreflightReport:
     # Members that live UNDER an installer subtree (its dest dir) — the redundant-runtime payload.
     dests = [d for d, _, _ in trees if d]
     installer_members = sum(
-        1 for m in members if any(d and (d in m or m.startswith(d.rsplit("/", 1)[-1])) for d in dests)
+        1
+        for m in members
+        if any(d and (d in m or m.startswith(d.rsplit("/", 1)[-1])) for d in dests)
     )
     report.installer_members = installer_members
     share = (installer_members / total) if total else 0.0

@@ -129,7 +129,9 @@ def asset_catalogue(kb: IntakeReport) -> dict[str, list[dict[str, str]]]:
         if tail in seen or _under_any(tail, opaque) or is_generated_file(tail):
             continue
         seen.add(tail)
-        fmt = str(f.detail.get("format") or f.detail.get("label") or f.detail.get("mime_type") or f.kind)
+        fmt = str(
+            f.detail.get("format") or f.detail.get("label") or f.detail.get("mime_type") or f.kind
+        )
         kind = "casts/movies" if f.kind == "director-cast" else _asset_group(f.detail)
         groups[kind].append({"path": tail, "format": fmt})
     return {k: sorted(v, key=lambda e: e["path"]) for k, v in sorted(groups.items())}

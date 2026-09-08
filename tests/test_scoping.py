@@ -69,7 +69,9 @@ def test_unpacked_installer_exe_is_auto_opaque_installer() -> None:
     assert s.root == "Downloads/Shockwave_Installer_Full_12.3.5.205.exe.unpacked"
     # the installer stub is excluded; the real artwork is not under any auto-opaque root
     assert is_under_opaque(members[2], subs) == s.root  # SWDNLD.EXE
-    assert is_under_opaque(members[3], subs) == s.root  # $PLUGINSDIR (collapsed into the .unpacked root)
+    assert (
+        is_under_opaque(members[3], subs) == s.root
+    )  # $PLUGINSDIR (collapsed into the .unpacked root)
     assert is_under_opaque("Wrapper.app/Contents/MacOS/wrapped-Director", subs) is None
     assert is_under_opaque("Projector.exe", subs) is None
 
@@ -125,7 +127,9 @@ def test_dense_subtree_with_artwork_source_is_not_a_candidate() -> None:
     Here a backend dir of 15 .php/.sh source files + 290 cached scraped assets stays a candidate-free
     tree, while a genuine vendored tree of the same size still collapses."""
     src = [f"work/backend/btn/handler{i}.php" for i in range(12)] + [
-        "work/backend/btn/getImages.sh", "work/backend/btn/getMp3.sh", "work/backend/btn/xml.php"
+        "work/backend/btn/getImages.sh",
+        "work/backend/btn/getMp3.sh",
+        "work/backend/btn/xml.php",
     ]
     backend = src + [f"work/backend/btn/cache/scrape{i}.html" for i in range(290)]
     subs = detect_opaque_subtrees(["work/index.html", *backend])
@@ -207,9 +211,7 @@ def test_commodity_signal_content_primary_maven_coordinate() -> None:
     v = commodity_signal("lib/guava-33.4.0-jre.jar", maven_coordinate="com.google.guava/guava")
     assert v.confidence == "confident" and "Maven coordinate" in v.reason
     # even if the NAME matched the work, a non-work coordinate reaching here is a third-party lib.
-    v2 = commodity_signal(
-        "SB-1.2.jar", maven_coordinate="com.other/thing", authored_anchor=True
-    )
+    v2 = commodity_signal("SB-1.2.jar", maven_coordinate="com.other/thing", authored_anchor=True)
     assert v2.confidence == "confident"
 
 
@@ -234,7 +236,9 @@ def test_commodity_signal_name_fallback_bare_jar() -> None:
     work → CONFIDENT (antlr, too old for Maven); name == work → AMBIGUOUS (researcher)."""
     antlr = commodity_signal("lib/antlr-2.7.7.jar")  # bare, non-anchor
     assert antlr.confidence == "confident" and "bare version-named" in antlr.reason
-    art = commodity_signal("SurfaceBrowser-1.2.jar", authored_anchor=True)  # bare, name matches work
+    art = commodity_signal(
+        "SurfaceBrowser-1.2.jar", authored_anchor=True
+    )  # bare, name matches work
     assert art.confidence == "ambiguous" and "plausible authored anchor" in art.reason
     # non-jar confident structural signals unchanged.
     subs = detect_opaque_subtrees(["w/main.js", "w/node_modules/x/i.js"])
@@ -253,7 +257,10 @@ def test_coordinate_matches_work() -> None:
 
 def test_is_authored_anchor_matches_bundle_coordinate() -> None:
     root = sole_bundle_root(
-        ["SurfaceBrowser-1.25/lib/SurfaceBrowser-1.25.jar", "SurfaceBrowser-1.25/lib/antlr-2.7.7.jar"]
+        [
+            "SurfaceBrowser-1.25/lib/SurfaceBrowser-1.25.jar",
+            "SurfaceBrowser-1.25/lib/antlr-2.7.7.jar",
+        ]
     )
     assert root == "SurfaceBrowser-1.25"
     assert is_authored_anchor("SurfaceBrowser-1.25/lib/SurfaceBrowser-1.25.jar", root)
@@ -391,7 +398,15 @@ async def test_scope_phase_specialist_verdict_promotes_ambiguous_tree(tmp_path: 
     ws = _tree_with_archive(tmp_path)
     kb = _kb(entry="site/index.html")
     reasoner = _FakeReasoner(
-        [ScopeVerdict(root="site/_archive", opaque=True, kind="web-archive", confidence="high", reason="mirror")]
+        [
+            ScopeVerdict(
+                root="site/_archive",
+                opaque=True,
+                kind="web-archive",
+                confidence="high",
+                reason="mirror",
+            )
+        ]
     )
     await _scope_phase(kb, ws, reasoner=reasoner)
 
@@ -418,7 +433,9 @@ async def test_scope_phase_no_llm_falls_back_to_deterministic_auto(tmp_path: Pat
 
 
 def test_python_venv_fingerprint_is_auto_opaque() -> None:
-    subs = detect_opaque_subtrees(["art/main.py", "art/env/pyvenv.cfg", "art/env/lib/python3.11/site-packages/x/__init__.py"])
+    subs = detect_opaque_subtrees(
+        ["art/main.py", "art/env/pyvenv.cfg", "art/env/lib/python3.11/site-packages/x/__init__.py"]
+    )
     roots = {s.root: s for s in subs}
     assert "art/env" in roots and roots["art/env"].auto  # pyvenv.cfg fingerprint
 
@@ -482,5 +499,7 @@ def test_is_generated_file_names_and_content() -> None:
     # minified by mean-line-length
     assert is_generated_file("app/min.js", b"var a=1;" * 40)  # one long line
     # the artist's own hand — NOT generated
-    assert not is_generated_file("sketch.js", b"// my artwork\nfunction setup(){\n  createCanvas(800,600);\n}\n")
+    assert not is_generated_file(
+        "sketch.js", b"// my artwork\nfunction setup(){\n  createCanvas(800,600);\n}\n"
+    )
     assert not is_generated_file("main.py", b"import os\n\n\ndef run():\n    print('art')\n")

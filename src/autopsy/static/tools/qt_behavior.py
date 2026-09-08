@@ -217,8 +217,13 @@ def qt_behavior(target: str, context: IntakeReport) -> list[Finding]:
 
 def _behavior(member: str, kind_label: str, summary: str, ev: str, **detail: object) -> Finding:
     return Finding(
-        kind="behavior", layer=Layer.GUEST, target_path=member, confidence=Confidence.HIGH,
-        source_tool=_SRC, evidence=ev, summary=summary,
+        kind="behavior",
+        layer=Layer.GUEST,
+        target_path=member,
+        confidence=Confidence.HIGH,
+        source_tool=_SRC,
+        evidence=ev,
+        summary=summary,
         detail={"behavior_kind": kind_label, **detail},
     )
 
@@ -250,11 +255,15 @@ def _analyze_mov(target: str, member: str) -> list[Finding]:
         if "chap" in t["refs"]:
             has_chapter = True
     ev = f"moov atom walk: {len(state['tracks'])} trak(s), top-level {state['top']}"
-    findings.append(_behavior(
-        member, "media-track",
-        f"QuickTime movie plays {len(state['tracks'])} track(s): " + "; ".join(named) + ".",
-        ev, tracks=named,
-    ))
+    findings.append(
+        _behavior(
+            member,
+            "media-track",
+            f"QuickTime movie plays {len(state['tracks'])} track(s): " + "; ".join(named) + ".",
+            ev,
+            tracks=named,
+        )
+    )
 
     # 2) INTERACTIVE tracks — the identity-defining part of interactive QuickTime art.
     ints = list(interactive)
@@ -263,12 +272,17 @@ def _analyze_mov(target: str, member: str) -> list[Finding]:
     if has_text and urls:
         ints.append(f"HREF/text track with {len(urls)} clickable URL(s)")
     if ints:
-        findings.append(_behavior(
-            member, "interactive",
-            "Interactive QuickTime (a runtime, not linear playback): " + "; ".join(ints)
-            + " — wired/navigable behaviour that a plain video transcode discards.",
-            ev, features=ints,
-        ))
+        findings.append(
+            _behavior(
+                member,
+                "interactive",
+                "Interactive QuickTime (a runtime, not linear playback): "
+                + "; ".join(ints)
+                + " — wired/navigable behaviour that a plain video transcode discards.",
+                ev,
+                features=ints,
+            )
+        )
 
     # 3) EMBEDDED URLs -> a network-call behaviour + a per-host fetch-mechanism endpoint.
     findings.extend(_network_findings(member, ev, urls, streamed=True))
@@ -278,25 +292,39 @@ def _analyze_mov(target: str, member: str) -> list[Finding]:
 def _network_findings(member: str, ev: str, urls: list[str], *, streamed: bool) -> list[Finding]:
     if not urls:
         return []
-    out: list[Finding] = [_behavior(
-        member, "network-call",
-        ("Movie references/streams external media over the net: " if streamed
-         else "Media-link points at external media over the net: ") + ", ".join(urls[:6])
-        + (" …" if len(urls) > 6 else "") + ".",
-        ev, urls=urls,
-    )]
+    out: list[Finding] = [
+        _behavior(
+            member,
+            "network-call",
+            (
+                "Movie references/streams external media over the net: "
+                if streamed
+                else "Media-link points at external media over the net: "
+            )
+            + ", ".join(urls[:6])
+            + (" …" if len(urls) > 6 else "")
+            + ".",
+            ev,
+            urls=urls,
+        )
+    ]
     for host in dict.fromkeys(_host_of(u) for u in urls):
         if not host:
             continue
         hurls = [u for u in urls if _host_of(u) == host]
-        out.append(Finding(
-            kind="fetch-mechanism", layer=Layer.NETWORK, target_path=member,
-            confidence=Confidence.HIGH, source_tool=_SRC,
-            evidence=f"external reference(s) to {host}: {', '.join(hurls[:4])}",
-            summary=f"Streams/references external media from {host} (a live net dependency; "
-                    "a dead source host is often WHY such a movie no longer plays).",
-            detail={"host": host, "mechanism": "quicktime-media-reference", "urls": hurls},
-        ))
+        out.append(
+            Finding(
+                kind="fetch-mechanism",
+                layer=Layer.NETWORK,
+                target_path=member,
+                confidence=Confidence.HIGH,
+                source_tool=_SRC,
+                evidence=f"external reference(s) to {host}: {', '.join(hurls[:4])}",
+                summary=f"Streams/references external media from {host} (a live net dependency; "
+                "a dead source host is often WHY such a movie no longer plays).",
+                detail={"host": host, "mechanism": "quicktime-media-reference", "urls": hurls},
+            )
+        )
     return out
 
 
@@ -308,14 +336,23 @@ def _analyze_qtl(target: str, member: str) -> list[Finding]:
     urls: list[str] = []
     for m in re.finditer(r'src\s*=\s*["\']([^"\']+)["\']', text, re.IGNORECASE):
         src = m.group(1).strip()
-        if src.startswith(("http://", "https://", "rtsp://", "rtmp://", "mms://")) and src not in urls:
+        if (
+            src.startswith(("http://", "https://", "rtsp://", "rtmp://", "mms://"))
+            and src not in urls
+        ):
             urls.append(src)
     ev = f"{member}: QuickTime media-link (.qtl) src attribute(s)"
     if not urls:
-        return [Finding(
-            kind="note", layer=Layer.GUEST, target_path=member, confidence=Confidence.MEDIUM,
-            source_tool=_SRC, evidence=ev,
-            summary=f"{member}: QuickTime media-link (.qtl) — points at media, no absolute net URL found.",
-            detail={"format": "qtl-media-link"},
-        )]
+        return [
+            Finding(
+                kind="note",
+                layer=Layer.GUEST,
+                target_path=member,
+                confidence=Confidence.MEDIUM,
+                source_tool=_SRC,
+                evidence=ev,
+                summary=f"{member}: QuickTime media-link (.qtl) — points at media, no absolute net URL found.",
+                detail={"format": "qtl-media-link"},
+            )
+        ]
     return _network_findings(member, ev, urls, streamed=False)

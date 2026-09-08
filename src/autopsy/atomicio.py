@@ -52,7 +52,9 @@ async def stream_bytes_atomic(
                 fh.write(chunk)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp, 0o644)  # mkstemp forces 0600; match a plain write's 0644 (see write_bytes_atomic)
+        os.chmod(
+            tmp, 0o644
+        )  # mkstemp forces 0600; match a plain write's 0644 (see write_bytes_atomic)
         os.replace(tmp, p)
     except BaseException:
         with contextlib.suppress(OSError):

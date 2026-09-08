@@ -288,3 +288,66 @@ def test_member_target_basename_fallback(tmp_path: Path) -> None:
     resolved = _member_target(tmp_path, "launcher.jar")
     assert resolved.endswith("mrj-work/launcher.jar")
     assert Path(resolved).is_file()
+
+
+@pytest.mark.asyncio
+async def test_deep_read_records_a_reader_that_answers_nothing(tmp_path: Path) -> None:
+    """A reader that accepts a node and hands back an empty list must not vanish into the report.
+
+    "We looked and found nothing" and "nobody looked" produce the same silence otherwise — and
+    telling those two apart is the whole job. Observed live: 10 binaries went through the side-car
+    and left no output and no reason, which read like "nothing there".
+    """
+    from autopsy.domain.model import IntakeReport, SourceInfo
+    from autopsy.domain.phases.deepread import _deep_read_phase
+    from autopsy.domain.runtime_graph import NodeRole, RunGraph
+
+    class MuteReader:
+        available = True
+
+        async def deep_read_binary(self, target: str, kb: IntakeReport) -> list:
+            return []  # the contract says "a degraded path hands back a flagged note"
+
+    from autopsy.domain.runtime_graph import GraphNode
+
+    kb = IntakeReport(job_id="j", source=SourceInfo(key="local", filename="a.zip"))
+    kb.run_graph = RunGraph(nodes=[GraphNode(id="app.exe", role=NodeRole.ENTRY, important=True)])
+    (tmp_path / "app.exe").write_bytes(b"MZ\x00\x00")
+
+    await _deep_read_phase(kb, tmp_path, deep_reader=MuteReader())
+
+    gap = [t for t in kb.phase_trace if "COVERAGE GAP" in t]
+    assert gap, kb.phase_trace
+    assert "MuteReader" in gap[0]
+    notes = [f for f in kb.findings if f.source_tool == "deep-read (coverage guard)"]
+    assert notes and notes[0].detail["status"] == "flagged"
+
+
+def test_deep_read_follows_an_empty_data_fork_to_its_resource_sidecar(tmp_path: Path) -> None:
+    """A classic-Mac program's code lives in the RESOURCE fork; the data fork is 0 bytes.
+
+    Border Patrol's entry point is exactly that: `MAXplay 3.0` is empty, `MAXplay 3.0.rsrc` is
+    589 KB. Resolving the member literally handed the decompiler an empty file — every routing
+    decision correct, nothing to find, an empty list back, and a silent hole where the report had
+    just named the entry point.
+    """
+    from autopsy.domain.phases._shared import deep_read_carrier
+
+    husk = tmp_path / "MAXplay 3.0"
+    husk.write_bytes(b"")
+    fork = tmp_path / "MAXplay 3.0.rsrc"
+    fork.write_bytes(b"\x00" * 64)
+
+    assert deep_read_carrier(str(husk)) == str(fork)
+
+    # a file with content of its own is read as itself, sidecar or not
+    real = tmp_path / "app.exe"
+    real.write_bytes(b"MZ\x00\x00")
+    (tmp_path / "app.exe.rsrc").write_bytes(b"\x00" * 8)
+    assert deep_read_carrier(str(real)) == str(real)
+
+    # no sidecar, no redirect — and no crash on a missing path
+    lone = tmp_path / "empty"
+    lone.write_bytes(b"")
+    assert deep_read_carrier(str(lone)) == str(lone)
+    assert deep_read_carrier(str(tmp_path / "gone")) == str(tmp_path / "gone")

@@ -46,16 +46,22 @@ cp .env.example .env
 #      AUTOPSY_LLM__API_KEY=sk-...
 #    (the capability→alias names — analysis/fast, analysis/agent, … — must exist on that endpoint.)
 
-# 3. bring up the stack — the default is db (Postgres) + api + runner.
+# 3. vendor the sibling vmctl-core into the image build context. The Compose build context is
+#    this directory, but vmctl-core is a SIBLING submodule (../vmctl-core), and the Dockerfile
+#    installs it (the 'drive' storage backend). CI vendors it the same way.
+./docker/vendor-core.sh
+
+# 4. bring up the stack — the default is db (Postgres) + api + runner.
 #    (The decompiler / RE side-cars are profile-gated: add `--profile re --profile sidecars`
 #     for them; without them each deep-reader degrades to a flagged note — that's expected.)
 docker compose up -d --build
+#    (`make up` does steps 3 + 4 in one go.)
 
-# 4. submit a born-digital work. A ready-made sample ships in this repo:
+# 5. submit a born-digital work. A ready-made sample ships in this repo:
 curl -F file=@examples/sample-netart.zip -F mode=intake http://localhost:8099/jobs
 #    -> {"job_id":"job-…","status":"queued"}     (or use your own zip / disc image / bundle)
 
-# 5. watch it and read the report
+# 6. watch it and read the report
 #    web UI:  http://localhost:8099/ui/jobs/<job_id>   (the rendered report page + live progress)
 #    or API:  GET http://localhost:8099/jobs/<job_id>            (status + verdict)
 #             GET http://localhost:8099/jobs/<job_id>/artifacts  (JSON: kb, runbook, suggestions)
@@ -88,6 +94,39 @@ running the decompiler side-cars. State (the Postgres job store + `/state` artif
 > outbound internet, nothing else). It is **not** a caching/serve-from-archive proxy. Actually
 > *replaying* an archived server back to a running artwork is a **revival-time** concern that lives
 > in `research-vm-controller`, not here — analysis only asks the question, it does not serve the answer.
+
+## How this software was written: AI vibe-coded, on purpose
+
+**This codebase was written by AI agents, directed by one conservator at ZKM.** Not assisted,
+not autocompleted — the code, the tests and most of this documentation were produced by agents
+working from prompts and reviewed by a human. You should know that before you weigh anything this
+tool tells you about an artwork.
+
+**Why we work this way.** Media-art conservation has an enormous surface and a tiny workforce.
+Every work is a different decade, a different runtime, a different undocumented format: a Max 2.x
+binary patcher, an Amiga video system, a DVD whose navigation program *is* the artwork. Covering
+that surface by hand, at the pace works are decaying, is not something a one-person team does. The
+honest comparison is not "AI-written tool vs. hand-written tool" — it is "this tool vs. no tool",
+and meanwhile the disks keep failing.
+
+**What we do about the obvious risk.** An agent that writes confident nonsense is worse than no
+tool at all, so the design pushes judgement out of the generated code and onto evidence:
+
+- **Deterministic extraction, agentic judgement.** Tools read bytes and report facts; an agent
+  interprets them. A finding without a byte behind it is a bug, not a feature.
+- **Every finding carries its evidence** — the file, the offset, the magic, the string. You can
+  check any claim against the artwork yourself.
+- **Coverage is reported honestly.** A walk that only got halfway says so ("partial, N bytes not
+  interpreted") instead of presenting a fragment as a whole.
+- **Tests are the contract**, and they run on synthetic bytes rather than a lucky fixture, so a
+  parser that works by accident fails visibly.
+- **Formats we reverse-engineer get written down** under `docs/formats/`, so a finding can be
+  re-derived by someone who does not trust us.
+
+**What this does not fix.** Generated code carries generated blind spots, and reviews by the same
+family of models share them. Anything this tool asserts about an artwork is a starting point for a
+conservator, never a verdict — which is also why the pipeline separates what bytes prove from what
+a model concluded, and marks the latter as needing human verification.
 
 ## Stance: access-first, not precious
 

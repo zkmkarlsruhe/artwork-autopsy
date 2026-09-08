@@ -38,6 +38,12 @@ _LINE_COMMENT: dict[str, str] = {
     ".tsx": "//",
     ".php": "//",
     ".php3": "//",
+    # VRML / X3D scene text: '#' line comments, and a 1990s web-3D work carries its author's notes
+    # nowhere else. Listing it here also admits it to _SOURCE_EXTS below, which is derived from this
+    # table — one entry, both effects.
+    ".wrl": "#",
+    ".x3d": "#",
+    ".x3dv": "#",
     ".php4": "//",
     ".php5": "//",
     ".phtml": "//",
@@ -83,7 +89,12 @@ _COPYRIGHT = re.compile(
 
 #: Source extensions we read (decompiled + hand-authored). HTML/text carry displayed words + notes.
 _SOURCE_EXTS = frozenset(
-    set(_LINE_COMMENT) | {".html", ".htm", ".xml", ".txt", ".md", ".css", ".json", ".ini"}
+    set(_LINE_COMMENT)
+    | {".html", ".htm", ".xml", ".txt", ".md", ".css", ".json", ".ini"}
+    # ``.mxt`` = a Max patcher recovered as text. Its comment boxes ARE the artist's annotations
+    # ("headtracking on/off", "evasiveness sensitivity") and are the only prose a 1990s Max work
+    # carries; ``_comments`` picks them up via the ``#P comment`` marker below.
+    | {".mxt"}
 )
 
 # Bounds (a giant tree must not flood the KB / stall the pass).
@@ -134,6 +145,17 @@ def _comments(text: str, ext: str) -> list[str]:
         out.append(m)
     for m in _HTML_COMMENT.findall(text):
         out.append(m)
+    if ext == ".mxt":
+        # A Max patcher has no comment syntax: annotation is a BOX in the patch, serialised as
+        # '#P comment <x> <y> <w> <font> the text;'. Strip the geometry, keep what the artist wrote.
+        boxes: list[str] = []
+        for line in text.splitlines():
+            if not line.startswith("#P comment "):
+                continue
+            body = line[len("#P comment ") :].rstrip(";").split(maxsplit=4)
+            if len(body) == 5 and len(body[4]) >= _MIN_COMMENT_LEN:
+                boxes.append(body[4].strip())
+        return boxes
     lead = _LINE_COMMENT.get(ext)
     if lead:
         for line in text.splitlines():
@@ -165,8 +187,23 @@ def _note(kind: str, text: str, source: str) -> Finding:
     )
 
 
+def _harvest_roots(workspace: Path) -> list[Path]:
+    """The trees to scan: the unpacked artwork AND the sibling ``analysis/`` decompile output.
+
+    On the drive backend ``unpacked/`` and ``analysis/`` are SIBLINGS (``storage/drive.py``), so
+    scanning only the workspace missed every decompiled tree — which is what this harvest exists for.
+    The symptom was a permanently empty "the artist's hand" chapter even for works that WERE
+    decompiled: the recovered Lingo/Java/C#/patcher source sat one directory over, unread.
+    """
+    roots = [workspace]
+    analysis = workspace.parent / "analysis"
+    if analysis.is_dir() and analysis not in roots:
+        roots.append(analysis)
+    return roots
+
+
 def harvest_artist_hand(workspace: Path, exclude_roots: list[str] | None = None) -> list[Finding]:
-    """Scan the workspace's source (decompiled ``analysis/`` output + the unpacked tree) for the
+    """Scan the artwork's source (the unpacked tree + the decompiled ``analysis/`` output) for the
     artist's hand — comments, author/copyright strings, contact emails/URLs — as ``artist-note``
     findings. Bounded (``_MAX_FILES``/``_MAX_BYTES``/``_MAX_NOTES``); skips opaque-dependency subtrees.
     """
@@ -174,13 +211,19 @@ def harvest_artist_hand(workspace: Path, exclude_roots: list[str] | None = None)
     findings: list[Finding] = []
     seen: set[str] = set()
     files = sorted(
-        f for f in workspace.rglob("*") if f.is_file() and f.suffix.lower() in _SOURCE_EXTS
+        f
+        for root in _harvest_roots(workspace)
+        for f in root.rglob("*")
+        if f.is_file() and f.suffix.lower() in _SOURCE_EXTS
     )
     scanned = 0
     for f in files:
         if scanned >= _MAX_FILES or len(findings) >= _MAX_NOTES:
             break
-        rel = f.relative_to(workspace).as_posix()
+        # Relative to whichever root the file came from: a decompiled file lives under the sibling
+        # analysis/ tree, so relative_to(workspace) would raise on it.
+        base = workspace if workspace in f.parents else workspace.parent
+        rel = f.relative_to(base).as_posix()
         # skip our own analysis JSON sidecars' noise but KEEP decompiled source; skip opaque subtrees
         if any(rel == r or f"/{r}/" in f"/{rel}" or rel.startswith(r + "/") for r in exclude):
             continue

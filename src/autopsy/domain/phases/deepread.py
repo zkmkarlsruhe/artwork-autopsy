@@ -11,8 +11,8 @@ from __future__ import annotations
 from pathlib import Path
 
 from autopsy.domain.graph import deep_read_targets
-from autopsy.domain.model import IntakeReport
-from autopsy.domain.phases._shared import _member_target
+from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
+from autopsy.domain.phases._shared import _member_target, deep_read_carrier
 from autopsy.domain.phases.codesem import _routes_to_deep_reader
 from autopsy.domain.phases.findings import _add_findings
 from autopsy.domain.phases.static import _run_static_tools
@@ -59,6 +59,7 @@ async def _deep_read_phase(
         return 0
     added = 0
     binaries_read = 0
+    silent: list[str] = []  # nodes a deep reader accepted and returned nothing for
     for node_id in targets:
         # network nodes are endpoints, not files — nothing to read from disk. Guard by ROLE, not by
         # an ``http`` id prefix: scheme-less network ids (``example.com``, ``192.168.122.1`` — see
@@ -69,12 +70,21 @@ async def _deep_read_phase(
             if node is not None:
                 node.deep_read = True
             continue
-        abspath = _member_target(workspace, node_id)
+        # A classic-Mac member's content may live in its .rsrc sidecar (empty data fork) — read the
+        # carrier, not the husk.
+        abspath = deep_read_carrier(_member_target(workspace, node_id))
         if _routes_to_deep_reader(node_id, node.role) and deep_reader is not None:
             # OWN binary / runtime container -> the routed DeepReader (Ghidra/ProjectorRays/JADX);
             # degrades to a flagged note when the side-car is absent (charter guard).
             try:
-                added += _add_findings(kb, await deep_reader.deep_read_binary(abspath, kb))
+                out = await deep_reader.deep_read_binary(abspath, kb)
+                added += _add_findings(kb, out)
+                if not out:
+                    # A reader that touches a node and returns NOTHING is the worst outcome: the
+                    # report then reads "nothing found" where the truth is "nobody looked, and no
+                    # one said why". Every degraded path in a reader is supposed to hand back a
+                    # flagged note; silence means that contract was broken, so record it here.
+                    silent.append(node_id)
             except Exception as exc:  # belt-and-braces: the deep-reader must never crash the loop
                 kb.phase_trace.append(f"deep-read: binary deep-read failed on {node_id}: {exc}")
             binaries_read += 1
@@ -107,7 +117,10 @@ async def _deep_read_phase(
         for node in sorted(extra, key=lambda n: n.id)[: limits.decompile_target_cap]:
             try:
                 added += _add_findings(
-                    kb, await deep_reader.deep_read_binary(_member_target(workspace, node.id), kb)
+                    kb,
+                    await deep_reader.deep_read_binary(
+                        deep_read_carrier(_member_target(workspace, node.id)), kb
+                    ),
                 )
             except Exception as exc:  # a cast must never crash the loop (charter guard)
                 kb.phase_trace.append(f"deep-read: cast deep-read failed on {node.id}: {exc}")
@@ -124,4 +137,38 @@ async def _deep_read_phase(
     kb.phase_trace.append(
         f"deep-read: {len(targets)} node(s), {added} new finding(s){suffix}{cast_note}"
     )
+    if silent:
+        reader = type(deep_reader).__name__ if deep_reader is not None else "?"
+        shown = ", ".join(Path(n).name for n in silent[:5])
+        more = f" (+{len(silent) - 5} more)" if len(silent) > 5 else ""
+        kb.phase_trace.append(
+            f"deep-read: COVERAGE GAP — {reader} returned nothing for {len(silent)} node(s) "
+            f"and gave no reason: {shown}{more}"
+        )
+        _add_findings(kb, [_silent_reader_note(reader, silent)])
     return added
+
+
+def _silent_reader_note(reader: str, nodes: list[str]) -> Finding:
+    """One flagged note for a deep reader that produced neither findings nor an explanation.
+
+    Not a cosmetic warning: the difference between "we looked and found nothing" and "nobody
+    looked" is the difference this whole tool exists to keep straight. A conservator reading a
+    report must be able to tell which one they are holding.
+    """
+    return Finding(
+        kind="note",
+        layer=Layer.GUEST,
+        summary=f"deep-read produced NO output for {len(nodes)} binary node(s) "
+        f"({reader}) — not a verdict of 'nothing there', a gap in the analysis",
+        detail={
+            "status": "flagged",
+            "reason": "reader returned no findings and no degraded note",
+            "reader": reader,
+            "nodes": nodes[:50],
+            "handling": "check the side-car is reachable and the reader's routing/refusal path",
+        },
+        evidence="deep-read phase: reader accepted the node, handed back an empty list",
+        source_tool="deep-read (coverage guard)",
+        confidence=Confidence.LOW,
+    )

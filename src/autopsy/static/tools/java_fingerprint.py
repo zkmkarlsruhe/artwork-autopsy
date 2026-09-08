@@ -9,7 +9,7 @@ Handles ``.jar``/``.class``/``.jnlp``/``.war``/``.ear``. From the zip namelist +
 ``.class`` version words it emits normalized ``Finding`` objects covering:
 
   * NATIVE LIBS (``.dll``/``.so``/``.jnilib``/``.dylib``) with arch/bitness (PE/ELF/Mach-O header
-    arithmetic — mirrors ``runtime.models._pe_class`` but extended to ELF/Mach-O + 32-vs-64) → a
+    arithmetic — mirrors ``runtime.models.pe_class`` but extended to ELF/Mach-O + 32-vs-64) → a
     32-bit native lib PINS a 32-bit JRE (a hard host/guest fact).
   * BUNDLED JARS + MEDIA ASSETS (``reads`` edges — the referenced-resource surface).
   * MANIFEST EXTRAS: SplashScreen-Image, Sealed, Implementation-*/Specification-*, Application-Name/

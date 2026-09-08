@@ -22,12 +22,20 @@ from autopsy.domain.runtime_graph import NodeRole, RunGraph
 
 def _meta(member: str, *, coord: str | None = None, manifest: dict | None = None) -> Finding:
     """A java_fingerprint ``metadata`` finding carrying the jar's self-declared CONTENT signal."""
-    detail: dict = {"from": member.rsplit("/", 1)[-1], "manifest": manifest or {}, "via": "manifest"}
+    detail: dict = {
+        "from": member.rsplit("/", 1)[-1],
+        "manifest": manifest or {},
+        "via": "manifest",
+    }
     if coord:
         detail["maven_coordinate"] = coord
     return Finding(
-        kind="metadata", layer=Layer.GUEST, summary=f"{member}: manifest",
-        detail=detail, evidence="MANIFEST.MF", source_tool="java_fingerprint (python)",
+        kind="metadata",
+        layer=Layer.GUEST,
+        summary=f"{member}: manifest",
+        detail=detail,
+        evidence="MANIFEST.MF",
+        source_tool="java_fingerprint (python)",
         target_path=member,
     )
 
@@ -38,7 +46,9 @@ def _kb() -> IntakeReport:
     (guava/byte-buddy) + a bare old lib (antlr) + a node_modules member + a minified vendor file."""
     kb = IntakeReport(job_id="j", source=SourceInfo(key="local", filename="w.zip"))
     kb.entry_point = EntryPoint(
-        path="SB-1.0/bin/Work", kind="executable-guess", authority=Authority.LLM_FALLBACK,
+        path="SB-1.0/bin/Work",
+        kind="executable-guess",
+        authority=Authority.LLM_FALLBACK,
         evidence="launcher",
     )
     g = RunGraph()
@@ -151,8 +161,10 @@ def test_authored_anchor_jar_flagged_ambiguous() -> None:
     g.upsert("SurfaceBrowser-1.2/lib/guava-33.4.0-jre.jar", NodeRole.DATA)
     kb.run_graph = g
     kb.entry_point = EntryPoint(
-        path="SurfaceBrowser-1.2/bin/SurfaceBrowser", kind="executable-guess",
-        authority=Authority.LLM_FALLBACK, evidence="x",
+        path="SurfaceBrowser-1.2/bin/SurfaceBrowser",
+        kind="executable-guess",
+        authority=Authority.LLM_FALLBACK,
+        evidence="x",
     )
     v = classify_commodity_members(kb)
     anchor = v["SurfaceBrowser-1.2/lib/SurfaceBrowser-1.2.jar"]

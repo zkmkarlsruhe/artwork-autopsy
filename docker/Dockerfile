@@ -44,9 +44,10 @@ COPY src ./src
 # before `poetry install`, which compiles it into the .venv.
 COPY vendor ./vendor
 # The shared vmctl-core schema — the 'drive' storage backend (storage.backend='drive', the
-# analysis->drive handoff to rvmc) needs it. The CI build job vendors it into the context at
-# ./vmctl-core (clone with CI_JOB_TOKEN); a local-checkout build should do the same. Copying it to
-# /vmctl-core also satisfies pyproject's ../vmctl-core path-dep (WORKDIR /app -> ../ is /).
+# analysis->drive handoff to rvmc) needs it. It is a SIBLING checkout (../vmctl-core), i.e. outside
+# this build context, so it has to be vendored to ./vmctl-core first: CI does that in
+# prepare:vmctl-core, a local build does it with `./docker/vendor-core.sh` (or `make up`). Copying
+# it to /vmctl-core also satisfies pyproject's ../vmctl-core path-dep (WORKDIR /app -> ../ is /).
 COPY vmctl-core /vmctl-core
 # Install runtime deps into the in-project .venv, then build + install the app wheel itself, then
 # the vmctl-core schema from the vendored path. --no-deps: its deps (pydantic/pyyaml/jinja2/

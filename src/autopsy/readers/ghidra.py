@@ -28,8 +28,53 @@ from pathlib import Path
 
 from autopsy.config import Settings
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
+from autopsy.domain.phases.causal import record_decompile_results
 
 _log = logging.getLogger(__name__)
+
+#: Side-car-side budget for ONE function (the tool's own ``timeout_sec``).
+_FUNC_TIMEOUT_S = 30
+#: How many symbols to LIST before ranking. A real program has thousands (2506 in a small MFC
+#: artwork), and listing only the first ``_MAX_FUNCTIONS`` of them meant ranking an already-truncated
+#: slice — the selection never saw the functions it was supposed to choose between.
+_SYMBOL_LIMIT = 5000
+
+#: Name shapes Ghidra recovers for LIBRARY code, which is exactly what a conservation read does not
+#: need: C runtime (``_memset``, ``__ftol``), MFC (``Afx*``, ``~CWnd``), and compiler-emitted
+#: helpers. Ghidra's signature databases name these well and name the artwork's own code not at all,
+#: so "has a name" is close to the OPPOSITE of "is the work" — the 857 named functions in that MFC
+#: binary were almost entirely runtime. Ranked last, never dropped: a revival may still need to see
+#: which runtime the work was built against.
+_COMMODITY_FUNC_PREFIXES = ("_", "__", "afx", "~c", "std::", "operator", "@")
+
+#: Labels GHIDRA generates when there is no symbol: not names at all, whatever they look like.
+#: ``Catch_00414c24`` and ``Unwind_0043b950`` are compiler-emitted exception machinery that Ghidra
+#: labels by address, and they arrived ranked as "named" — filling the entire decompile budget with
+#: unwind stubs while the work's own code waited behind them. Measured on an MFC artwork: 200 of the
+#: 200 selected functions were these.
+_GENERATED_NAME_PREFIXES = (
+    "fun_",
+    "lab_",
+    "sub_",
+    "catch_",
+    "unwind_",
+    "thunk_",
+    "switchd_",
+    "cased_",
+    "j_",
+)
+_COMMODITY_FUNC_SUBSTRINGS = ("::__", "_CxxThrow", "_amsg_", "crt", "malloc", "free", "memcpy")
+
+#: Cap on functions asked of the side-car per binary — recon, not a full decompilation.
+_MAX_FUNCTIONS = 200
+#: Functions per decompile call: enough to amortise the round-trip, small enough that one bad batch
+#: costs little.
+_BATCH = 16
+#: Wall-clock budget for the whole decompile of ONE binary. Ghidra can spend minutes on a single
+#: pathological function; the watchdog restarts a wedged side-car, this stops us waiting for it.
+_DECOMPILE_BUDGET_S = 240.0
+#: Cap on recovered text kept per binary.
+_MAX_SOURCE_CHARS = 2 * 1024 * 1024
 
 #: Obvious Windows/system libraries we refuse to decompile even if asked (defence-in-depth — the
 #: graph already routes only OWN binaries here; this is a second guard, DESIGN §4 "don't decompile
@@ -56,6 +101,46 @@ _SYSTEM_LIB_PREFIXES = (
 def _is_system_lib(name: str) -> bool:
     low = Path(name).name.lower()
     return any(low.startswith(p) for p in _SYSTEM_LIB_PREFIXES)
+
+
+#: Enough of the front of a file to reach the PE Optional-Header data directories (e_lfanew is a few
+#: hundred bytes in even for oddly-linked images).
+_PE_HEAD_BYTES = 4096
+
+
+def refuse_reason(target: str) -> str | None:
+    """Why ``target`` must NOT be handed to Ghidra — ``None`` when it may.
+
+    THE shared gate in front of the pyghidra-mcp side-car: the deterministic ``GhidraDeepReader``
+    asks it before decompiling, the Amiga m68k deep reader asks it before its ELF hand-off, and the
+    analyst agent's MCP toolset asks it before an ``import_binary`` tool call reaches the side-car
+    (``ai.pydanticai``). One gate, so a new call site cannot forget the rule. Both refusals are generic
+    — a name prefix and header arithmetic, no artwork-specific knowledge:
+
+      * an obvious Windows system library (``_SYSTEM_LIB_PREFIXES``) — commodity, never authored;
+      * a MANAGED (.NET/CLR) PE — Ghidra sees only the tiny native stub, the real code is CIL and
+        belongs to ``DotNetDeepReader``. Feeding one in is pure waste AND can wedge the side-car:
+        on 2026-08-05 a managed Unity assembly the agent imported spun a Ghidra ``decompile`` child
+        at 100% CPU for 29 days (the compose watchdog now restarts the side-car; this stops it
+        being asked in the first place).
+
+    An unreadable/absent path returns ``None`` — FAIL OPEN. This is a waste guard, not a trust
+    boundary, and the side-car reads paths on its OWN filesystem, which need not be visible here.
+    """
+    if _is_system_lib(target):
+        return "looks like a system library"
+    try:
+        with open(target, "rb") as fh:
+            head = fh.read(_PE_HEAD_BYTES)
+    except OSError:
+        return None
+    if head[:2] != b"MZ":
+        return None
+    from autopsy.runtime.models import pe_class
+
+    if pe_class(head) == "pe.net":
+        return "managed .NET PE — Ghidra sees only the native stub; the .NET deep-read owns this"
+    return None
 
 
 def _flag_note(target: str, reason: str) -> list[Finding]:
@@ -132,12 +217,16 @@ class GhidraDeepReader:
                 "ghidra: no pyghidra-mcp side-car configured — %s deferred", Path(target).name
             )
             return _flag_note(target, "no pyghidra-mcp side-car configured")
-        if _is_system_lib(target):
-            _log.info("ghidra deep-read REFUSED %s — system library", Path(target).name)
-            return _flag_note(target, "refused: looks like a system library")
+        refused = refuse_reason(target)
+        if refused:
+            _log.info("ghidra deep-read REFUSED %s — %s", Path(target).name, refused)
+            return _flag_note(target, f"refused: {refused}")
         _log.info("ghidra deep-read START %s via %s", Path(target).name, self._mcp_url())
         try:
             findings = await self._decompile(target)
+            # The typed decompile→causal channel: a `decompile` finding alone is invisible to the
+            # causal pass, so the recovered tree would be written and never read.
+            record_decompile_results(kb, findings)
         except (
             Exception
         ) as exc:  # unreachable side-car / no client / tool error — DEGRADE, never crash
@@ -170,6 +259,103 @@ class GhidraDeepReader:
         ``target`` is passed through verbatim. Output is normalized into ``Finding`` objects the
         graph projects into imports / connects / reads edges.
         """
+        name = await self._import_and_wait(target)
+        if name is None:
+            return _flag_note(target, "side-car analysis did not complete in time")
+
+        findings: list[Finding] = []
+        imports = await self._call("list_imports", {"binary_name": name, "limit": _IMPORTS_LIMIT})
+        findings += _imports_to_findings(target, imports)
+        findings += await self._harvest_strings(target, name)
+        findings += await self._recover_pseudo_c(target, name)
+        if not findings:
+            _log.warning("ghidra: side-car returned no structural facts for %s", Path(target).name)
+            return _flag_note(target, "side-car returned no structural facts")
+        _log.info("ghidra deep-read on %s produced %d finding(s)", Path(target).name, len(findings))
+        return findings
+
+    async def _recover_pseudo_c(self, target: str, binary: str) -> list[Finding]:
+        """Decompile the binary into a persisted pseudo-C tree -> the ``decompile`` handback.
+
+        Until now this reader asked the side-car for imports and strings and never for CODE, so a
+        native artwork yielded a list of DLLs, a handful of URLs, and nothing readable — while
+        ``decompile_function`` sat available in the same side-car. The recovered tree enters the
+        source inventory (``phases/causal.py``) like any other decompiled output.
+
+        What it is and is not: a compiler destroyed the authored names and comments, so this is
+        Ghidra's reading of the machine code — ``FUN_00401000``, ``iVar1`` — and it will never
+        return the artist's vocabulary the way a Max patcher or a Director movie does. It is worth
+        having for control flow, for what the entry point actually reaches, and as something a
+        conservator can read at all. Named functions are decompiled FIRST: a symbol that survived
+        (an export, a debug name) carries more meaning per byte of budget than an anonymous one.
+
+        Bounded three ways (function count, wall clock, recovered text) and degrading: a side-car
+        that refuses or times out costs this step, never the imports and strings above.
+        """
+        try:
+            functions = await self._function_names(binary)
+        except Exception as exc:  # the structural facts already gathered must survive this
+            _log.warning("ghidra: could not list functions for %s (%s)", Path(target).name, exc)
+            return []
+        if not functions:
+            return []
+        functions = _rank_functions(functions)[:_MAX_FUNCTIONS]
+        try:
+            source, decompiled = await self._pseudo_c(binary, functions)
+        except Exception as exc:
+            _log.warning("ghidra: decompile failed for %s (%s)", Path(target).name, exc)
+            return []
+        if not source.strip():
+            return []
+        from autopsy.readers._analysis_root import analysis_root
+
+        try:
+            srcdir = analysis_root(target, "native") / "src"
+            srcdir.mkdir(parents=True, exist_ok=True)
+            out = srcdir / (Path(target).name + ".c")
+            out.write_text(source, encoding="utf-8")
+        except OSError as exc:
+            _log.warning("ghidra: could not persist pseudo-C for %s (%s)", Path(target).name, exc)
+            return []
+        # Count with the SAME rule the ranking uses: a Ghidra address label (`Catch_00414c24`) is
+        # not a symbol, and counting it as one made the summary claim 200 named functions for a
+        # binary that has two.
+        named = sum(1 for f in functions if _has_real_symbol(f))
+        return [
+            Finding(
+                kind="decompile",
+                layer=Layer.GUEST,
+                summary=f"{Path(target).name}: Ghidra recovered {decompiled} function(s) of "
+                f"pseudo-C ({named} with a surviving symbol name, the rest anonymous) "
+                f"into {srcdir.name}/",
+                detail={
+                    "from": Path(target).name,
+                    "outdir": str(srcdir),
+                    "path": str(out),
+                    "runtime": "native",
+                    "tool": "ghidra (pseudo-C via pyghidra-mcp)",
+                    "functions_listed": len(functions),
+                    "functions_decompiled": decompiled,
+                    "named_functions": named,
+                    "note": "compiled code: the authored names and comments were destroyed at build "
+                    "time. Read this for control flow and reachability, not for the artist's hand.",
+                },
+                evidence=f"decompile_function over {len(functions)} symbol(s)",
+                source_tool="ghidra-deep-read (pseudo-C)",
+                confidence=Confidence.MEDIUM,
+                target_path=target,
+            )
+        ]
+
+    async def _import_and_wait(self, target: str) -> str | None:
+        """Import ``target`` into the side-car project and block until Ghidra has finished analysis +
+        string indexing -> the project's GENERATED binary id, or ``None`` if it never got there.
+
+        Shared by the native deep-read and the Amiga m68k path (:mod:`autopsy.readers.amiga`), which
+        must not re-implement the poll loop. Three ``None`` cases, all bounded: pyghidra-mcp refused
+        the file (no Ghidra loader advertises support), the analysis overran
+        :data:`_ANALYSIS_TIMEOUT_S`, or the project never listed it.
+        """
         # Each MCP call uses its OWN short-lived streamable-HTTP session. Holding ONE session open
         # across Ghidra's (~tens-of-seconds) first-import analysis poll makes the idle streamable-HTTP
         # connection drop → an anyio "unhandled errors in a TaskGroup" teardown. Short calls + a
@@ -180,45 +366,102 @@ class GhidraDeepReader:
         name = await self._project_binary_id(target, ready_only=True)
         if name is not None:
             _log.info("ghidra REUSE %s — already imported + analysed", Path(target).name)
-        else:
-            _log.info(
-                "ghidra IMPORT %s — queuing analysis (up to %.0fs)",
-                Path(target).name,
-                _ANALYSIS_TIMEOUT_S,
-            )
-            await self._call("import_binary", {"binary_path": target})
-            # Bound on WALL-CLOCK elapsed, not cumulative sleep: each _project_binary_id poll is an MCP
-            # round-trip that itself takes time, so summing _POLL_INTERVAL_S undercounts real elapsed and
-            # a slow analysis overruns the budget. time.monotonic() measures the true deadline.
-            start = time.monotonic()
-            while True:
-                name = await self._project_binary_id(target, ready_only=True)
-                waited = time.monotonic() - start
-                if name is not None:
-                    _log.info(
-                        "ghidra ANALYSED %s after %.0fs (id %s)", Path(target).name, waited, name
-                    )
-                    break
-                if waited >= _ANALYSIS_TIMEOUT_S:
-                    break
-                await asyncio.sleep(_POLL_INTERVAL_S)
-        if name is None:
+            return name
+        _log.info(
+            "ghidra IMPORT %s — queuing analysis (up to %.0fs)",
+            Path(target).name,
+            _ANALYSIS_TIMEOUT_S,
+        )
+        queued = await self._call("import_binary", {"binary_path": target})
+        # pyghidra-mcp SKIPS a file no Ghidra loader claims (a raw blob only ``BinaryLoader`` would
+        # take) and says so in the result. Without this check the poll below burns the full
+        # _ANALYSIS_TIMEOUT_S waiting for an import that was never queued. An unparseable result
+        # leaves queued_count None, which falls through to the poll — the old, safe behaviour.
+        if _tool_json(queued).get("queued_count") == 0:
             _log.warning(
-                "ghidra TIMEOUT %s — analysis did not complete in %.0fs",
+                "ghidra IMPORT REJECTED %s — no Ghidra loader supports this format",
                 Path(target).name,
-                _ANALYSIS_TIMEOUT_S,
             )
-            return _flag_note(target, "side-car analysis did not complete in time")
+            return None
+        # Bound on WALL-CLOCK elapsed, not cumulative sleep: each _project_binary_id poll is an MCP
+        # round-trip that itself takes time, so summing _POLL_INTERVAL_S undercounts real elapsed and
+        # a slow analysis overruns the budget. time.monotonic() measures the true deadline.
+        start = time.monotonic()
+        while True:
+            name = await self._project_binary_id(target, ready_only=True)
+            waited = time.monotonic() - start
+            if name is not None:
+                _log.info("ghidra ANALYSED %s after %.0fs (id %s)", Path(target).name, waited, name)
+                return name
+            if waited >= _ANALYSIS_TIMEOUT_S:
+                _log.warning(
+                    "ghidra TIMEOUT %s — analysis did not complete in %.0fs",
+                    Path(target).name,
+                    _ANALYSIS_TIMEOUT_S,
+                )
+                return None
+            await asyncio.sleep(_POLL_INTERVAL_S)
 
-        findings: list[Finding] = []
-        imports = await self._call("list_imports", {"binary_name": name, "limit": _IMPORTS_LIMIT})
-        findings += _imports_to_findings(target, imports)
-        findings += await self._harvest_strings(target, name)
-        if not findings:
-            _log.warning("ghidra: side-car returned no structural facts for %s", Path(target).name)
-            return _flag_note(target, "side-car returned no structural facts")
-        _log.info("ghidra deep-read on %s produced %d finding(s)", Path(target).name, len(findings))
-        return findings
+    async def _function_names(self, binary: str) -> list[str]:
+        """Every function symbol Ghidra recovered, capped at :data:`_MAX_FUNCTIONS`.
+
+        ``search_symbols_by_name`` takes a case-insensitive REGEX; ``.`` matches any symbol, which is
+        how the tool is asked for "all of them" (there is no bare list-functions tool). A stripped
+        Amiga binary has no symbol table, so these are Ghidra's own ``FUN_<addr>`` labels — generic,
+        which is the point: no name list, no format assumption.
+        """
+        res = await self._call(
+            "search_symbols_by_name",
+            {"binary_name": binary, "query": ".", "functions_only": True, "limit": _SYMBOL_LIMIT},
+        )
+        symbols = _tool_json(res).get("symbols")
+        names: list[str] = []
+        for sym in symbols if isinstance(symbols, list) else []:
+            if isinstance(sym, dict) and isinstance(sym.get("name"), str) and sym["name"]:
+                names.append(sym["name"])
+        return names[:_SYMBOL_LIMIT]
+
+    async def _pseudo_c(self, binary: str, functions: list[str]) -> tuple[str, int]:
+        """Decompile ``functions`` in batches -> ``(concatenated pseudo-C, functions recovered)``.
+
+        Three independent bounds, because this is the step that can run away: a per-function budget
+        the side-car enforces, a wall-clock budget across batches, and a cap on the text kept. A
+        batch that errors is skipped rather than sinking the whole tree — partial recovered source is
+        worth far more than none.
+        """
+        chunks: list[str] = []
+        total = 0
+        recovered = 0
+        started = time.monotonic()
+        for i in range(0, len(functions), _BATCH):
+            if time.monotonic() - started >= _DECOMPILE_BUDGET_S or total >= _MAX_SOURCE_CHARS:
+                _log.warning(
+                    "amiga: decompile budget reached after %d/%d function(s)",
+                    recovered,
+                    len(functions),
+                )
+                break
+            batch = functions[i : i + _BATCH]
+            try:
+                res = await self._call(
+                    "decompile_function",
+                    {
+                        "binary_name": binary,
+                        "name_or_address": batch,
+                        "timeout_sec": _FUNC_TIMEOUT_S,
+                    },
+                )
+            except Exception as exc:  # one bad batch never sinks the harvest
+                _log.debug("amiga: decompile batch %r failed (%s) — skipping", batch[:1], exc)
+                continue
+            for row in _tool_rows(res):
+                code = row.get("code")
+                if not isinstance(code, str) or not code.strip():
+                    continue  # a per-function error arrives as an empty body + an 'error' field
+                chunks.append(annotate_pseudo_c(code.rstrip(), str(row.get("name") or "")))
+                total += len(code)
+                recovered += 1
+        return "\n\n".join(chunks) + ("\n" if chunks else ""), recovered
 
     async def _call(self, tool: str, args: dict[str, object]) -> object:
         """One MCP tool call over a FRESH short-lived streamable-HTTP session (connect → call → close).
@@ -341,6 +584,126 @@ _POLL_INTERVAL_S = 2.0
 _CALL_TIMEOUT_S = 120.0
 
 
+#: String literals and API calls worth naming in a function header. Kept generic: any quoted literal
+#: and any CamelCase/underscore call that is not the function itself.
+_C_STRING_RE = re.compile(r'"([^"\\\n]{4,80})"')
+_C_CALL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{3,40})\s*\(")
+_CONTEXT_MAX = 6
+#: C keywords and decompiler idioms that LOOK like calls to a regex. Without this the context header
+#: of an anonymous function reads "calls: while", which is worse than saying nothing: it spends the
+#: reader's attention on syntax instead of on what the function reaches for.
+_C_NON_CALLS = frozenset(
+    {
+        "if",
+        "else",
+        "for",
+        "while",
+        "switch",
+        "case",
+        "return",
+        "sizeof",
+        "do",
+        "goto",
+        "break",
+        "continue",
+        "typedef",
+        "struct",
+        "union",
+        "enum",
+        "static",
+        "const",
+        "void",
+        "int",
+        "char",
+        "long",
+        "short",
+        "float",
+        "double",
+        "unsigned",
+        "signed",
+        "uint",
+        "undefined",
+        "undefined1",
+        "undefined2",
+        "undefined4",
+        "undefined8",
+        "code",
+        "halt_baddata",
+    }
+)
+
+
+def annotate_pseudo_c(code: str, name: str) -> str:
+    """Prefix one decompiled function with the literals and calls it uses.
+
+    The names a compiler destroyed cannot be recovered — but what a function TOUCHES survives in the
+    code, and that is usually what a conservator needs: ``FUN_00401710`` says nothing,
+    ``FUN_00401710`` next to ``"Cannot open movie file"`` and ``CreateFileA`` says what it is for.
+    Deterministic and additive: the pseudo-C itself is untouched, so nothing is invented and nothing
+    is renamed in the side-car's project.
+    """
+    strings = list(dict.fromkeys(_C_STRING_RE.findall(code)))[:_CONTEXT_MAX]
+    calls = [
+        c
+        for c in dict.fromkeys(_C_CALL_RE.findall(code))
+        if c != name and not c.isupper() and c.lower() not in _C_NON_CALLS
+    ]
+    # A call to another anonymous function is a fact about the graph, not about this function's
+    # purpose — the graph edge carries it better than a context line would.
+    calls = [c for c in calls if not c.lower().startswith(("fun_", "thunk_fun_"))][:_CONTEXT_MAX]
+    if not strings and not calls:
+        return code
+    header = [f"/* {name} — recovered context (literals + calls this function uses):"]
+    for lit in strings:
+        header.append(f' *   string: "{lit}"')
+    if calls:
+        header.append(f" *   calls:  {', '.join(calls)}")
+    header.append(" */")
+    return "\n".join(header) + "\n" + code
+
+
+def _is_commodity_function(name: str) -> bool:
+    """Whether a recovered function name looks like runtime/library code rather than the work."""
+    low = name.lower()
+    if any(low.startswith(p) for p in _COMMODITY_FUNC_PREFIXES):
+        return True
+    return any(sub.lower() in low for sub in _COMMODITY_FUNC_SUBSTRINGS)
+
+
+def _has_real_symbol(name: str) -> bool:
+    """Whether a function name came from the BINARY rather than from Ghidra labelling an address.
+
+    The distinction the ranking and the summary must share: `CheckError` survived the build,
+    `Catch_00414c24` and `FUN_00401710` did not exist until Ghidra invented them.
+    """
+    low = name.lower()
+    return not any(low.startswith(p) for p in _GENERATED_NAME_PREFIXES)
+
+
+def _rank_functions(names: list[str]) -> list[str]:
+    """Order functions by how likely they are to BE the artwork, best first.
+
+    Three tiers, and the middle one is counter-intuitive: an anonymous ``FUN_<addr>`` outranks a
+    named runtime helper. Ghidra's signature databases recognise the C runtime and MFC and name them
+    precisely; the artwork's own code has no signature to match and stays anonymous. So a name is
+    evidence of COMMODITY here, not of authorship — the opposite of the usual assumption, and worth
+    stating because the first version of this ranking sorted named-first and filled its whole budget
+    with ``_memset`` and ``AfxGetThread``.
+
+    1. named, not commodity — an export or surviving symbol from the work itself;
+    2. anonymous — ``FUN_*`` and every other GHIDRA-GENERATED label (``Catch_``, ``Unwind_``,
+       ``LAB_``, ``thunk_``…): unnamed code, and therefore probably the work's own;
+    3. named commodity — runtime and framework, kept last so a revival can still see them.
+    """
+
+    def tier(name: str) -> int:
+        if not _has_real_symbol(name):
+            return 1  # Ghidra made this label up; it is anonymous code, not a symbol
+        return 2 if _is_commodity_function(name) else 0
+
+    return sorted(names, key=lambda n: (tier(n), n))
+
+
 def _tool_text(result: object) -> str:
     """Best-effort flatten of an MCP CallToolResult's content into text (client-shape-agnostic)."""
     content = getattr(result, "content", None) or []
@@ -365,6 +728,35 @@ def _tool_json(result: object) -> dict[str, object]:
         _log.debug("ghidra: side-car returned non-JSON tool result (%s)", exc)
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _tool_rows(result: object) -> list[dict[str, object]]:
+    """Rows from an MCP tool result whose payload is a LIST of objects (``decompile_function``
+    returns one entry per requested function).
+
+    ``_tool_json`` only handles the single-object shape. A list-returning tool reaches the client in
+    one of two shapes depending on SDK version — a single content item holding a JSON array (possibly
+    wrapped as ``{"result": [...]}``), or one content item PER element — so parse each item on its own
+    instead of flattening to text first. Anything unparseable is skipped, never raised.
+    """
+    import json
+
+    rows: list[dict[str, object]] = []
+    for item in getattr(result, "content", None) or []:
+        text = getattr(item, "text", None)
+        if not isinstance(text, str) or not text.strip():
+            continue
+        try:
+            data = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(data, dict) and isinstance(data.get("result"), list):
+            data = data["result"]
+        if isinstance(data, dict):
+            rows.append(data)
+        elif isinstance(data, list):
+            rows.extend(r for r in data if isinstance(r, dict))
+    return rows
 
 
 def _same_binary(file_path: str, target: str) -> bool:
@@ -476,4 +868,4 @@ def build_deep_reader(settings: Settings) -> GhidraDeepReader | NullDeepReader:
     return NullDeepReader()
 
 
-__all__ = ["GhidraDeepReader", "NullDeepReader", "build_deep_reader"]
+__all__ = ["GhidraDeepReader", "NullDeepReader", "build_deep_reader", "refuse_reason"]

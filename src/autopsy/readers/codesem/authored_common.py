@@ -127,7 +127,13 @@ def comment_notes(
             if raw.lstrip().startswith("#!"):
                 continue
             clean = strip_lead(raw)
-            items.append((parsed.line(node), clean, classify(clean, is_doc=raw.lstrip().startswith(doc_prefixes))))
+            items.append(
+                (
+                    parsed.line(node),
+                    clean,
+                    classify(clean, is_doc=raw.lstrip().startswith(doc_prefixes)),
+                )
+            )
     return dedup_notes(items, member)
 
 

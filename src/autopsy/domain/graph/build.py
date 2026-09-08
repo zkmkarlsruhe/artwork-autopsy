@@ -267,6 +267,10 @@ def build_run_graph(
         entry_node.important = True
 
     # --- seed nodes for every member (so reads/contains can target them) ---
+    # function-level: the static-tools package self-registers every tool on import, and one of
+    # those imports this package back — a module-level import here is a cycle.
+    from autopsy.static.tools.amiga import hunk_kind
+
     for m in members:
         node = graph.upsert(m, _role_for_member(m), label=Path(m).name)
         # Content digest (sha256 of the member's bytes) — lets the report graph fold byte-identical
@@ -276,6 +280,13 @@ def build_run_graph(
             mp = _resolve_member_path(scan_root, m)
             if mp is not None:
                 node.digest = _digest_member(mp)
+                # AmigaDOS carries NO extension by convention, so a HUNK program seeds as a DATA node
+                # and the deep-read phase (which routes by role) would never send it to a decompiler.
+                # The magic is definitive — promote it to BINARY + important so it reaches one, the
+                # same escape hatch _DECOMPILE_CONTAINER_EXTS gives extension-bearing containers.
+                if node.role is NodeRole.DATA and hunk_kind(mp) == "executable":
+                    node.role = NodeRole.BINARY
+                    node.important = True
         # Runtime-specific decompilable containers (Director casts, Java/Flash bundles) are
         # deep-read TARGETS even though their role is ASSET (a ``.dir`` is not a PE) — mark them
         # important so the deep-read phase routes them to ProjectorRays/JADX (analysis-arsenal §2).

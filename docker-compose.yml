@@ -163,6 +163,18 @@ services:
       - "8765:8000"
     volumes:
       - state:/state:ro
+    # WATCHDOG, not a liveness probe. A Ghidra ``decompile`` child that blows past 2 GB RSS is wedged
+    # on a pathological function — 2026-08-05 one burned a full core for 29 days on a managed Unity
+    # assembly the analyst agent had fed to ``import_binary``. Killing the child alone does nothing:
+    # the JVM respawns it and re-enters the same function, so take PID 1 (pyghidra-mcp) down and let
+    # ``restart`` bring the side-car back with a clean project. Covers EVERY caller — the
+    # deterministic GhidraDeepReader and the analyst agent's unfiltered MCP toolset alike.
+    restart: unless-stopped
+    mem_limit: 12g
+    healthcheck:
+      test: ["CMD-SHELL", "ps -eo rss,comm | awk '$$2==\"decompile\" && $$1>2000000 {exit 1}' || kill 1"]
+      interval: 60s
+      timeout: 10s
 
   wayback-mcp:
     # The shared Internet Archive MCP (built from the sibling ../wayback-mcp repo). Streamable-HTTP

@@ -55,6 +55,32 @@ def _static_workers(configured: int) -> int:
     return min(32, (os.cpu_count() or 4) * 2)
 
 
+#: Bytes read to test a tool's ``handles_magic`` prefixes — a magic number lives at the very front.
+_MAGIC_PROBE_BYTES = 16
+
+
+def _tool_applies(target: str, handles: tuple[str, ...] | None, magic: tuple[bytes, ...]) -> bool:
+    """Whether a tool should run on ``target`` — by extension, or by CONTENT when it declares magic.
+
+    Extension alone is not enough for the classic-Mac corpus: those files carry their type in a
+    resource fork and are routinely named without a suffix, so an extension-only filter skipped them
+    entirely (a Max 2.x binary patcher reached no tool at all). A declared magic prefix is checked
+    against the head of the file; unreadable files simply fall back to the extension answer.
+    """
+    if not handles:
+        return True
+    if Path(target).suffix.lower() in handles:
+        return True
+    if not magic:
+        return False
+    try:
+        with open(target, "rb") as fh:
+            head = fh.read(_MAGIC_PROBE_BYTES)
+    except OSError:
+        return False
+    return any(head.startswith(m) for m in magic)
+
+
 def _run_static_one(spec: object, workspace: Path, target: str, kb: IntakeReport) -> list[Finding]:
     """Run ONE (tool, target) unit → its findings (never raises; a bad member yields []). Pure over
     the workspace (reads the file, reads ``kb`` for context) so it is safe to run in a worker thread —
@@ -93,7 +119,8 @@ def _run_static_tools(
     workers = max(1, max_workers)
     for spec in REGISTRY.for_phase(phase):
         handles = getattr(spec, "handles_ext", None)
-        applicable = [t for t in targets if not handles or Path(t).suffix.lower() in handles]
+        magic = getattr(spec, "handles_magic", ())
+        applicable = [t for t in targets if _tool_applies(t, handles, magic)]
         if not applicable:
             continue
         sequential = (

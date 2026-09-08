@@ -17,7 +17,12 @@ def _kinds(findings):
 
 
 def test_fork_bomb(tmp_path, empty_kb):
-    fs = _run(tmp_path, "forkbomb.pl", "#!/usr/bin/perl\nwhile (not fork) { fork while fork; }\n", empty_kb)
+    fs = _run(
+        tmp_path,
+        "forkbomb.pl",
+        "#!/usr/bin/perl\nwhile (not fork) { fork while fork; }\n",
+        empty_kb,
+    )
     proc = [f for f in fs if f.detail.get("behavior_kind") == "process-control"]
     assert proc and "FORK BOMB" in proc[0].summary
 
@@ -38,7 +43,9 @@ def test_network_url_emits_fetch_host(tmp_path, empty_kb):
 def test_exec_sink_names_the_invoked_script(tmp_path, empty_kb):
     fs = _run(tmp_path, "s.sh", '#!/bin/sh\nsystem "./getnews.sh"\n', empty_kb)
     ex = [f for f in fs if f.kind == "exec-sink"]
-    assert ex and (ex[0].detail.get("ref") == "./getnews.sh" or "getnews.sh" in ex[0].detail.get("command", ""))
+    assert ex and (
+        ex[0].detail.get("ref") == "./getnews.sh" or "getnews.sh" in ex[0].detail.get("command", "")
+    )
 
 
 def test_input_from_argv(tmp_path, empty_kb):

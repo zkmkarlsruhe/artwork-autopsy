@@ -383,6 +383,8 @@ def authored(parsed: P.ParsedSource, member: str) -> list[CodeFact]:
     return AC.comment_notes(parsed, member)
 
 
-ANALYZERS: dict[str, list[Any]] = {"lua": [network_calls, shells_out, input_reads, file_io, authored]}
+ANALYZERS: dict[str, list[Any]] = {
+    "lua": [network_calls, shells_out, input_reads, file_io, authored]
+}
 
 __all__ = ["ANALYZERS", "file_io", "input_reads", "network_calls", "shells_out"]

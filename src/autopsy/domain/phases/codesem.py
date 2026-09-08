@@ -25,6 +25,19 @@ _OWN_BINARY_ROLES = (NodeRole.ENTRY, NodeRole.BINARY)
 #: of these extensions routes to the ``DeepReader`` (the router dispatches to ProjectorRays/JADX/…).
 _DECOMPILE_EXTS = frozenset({".dir", ".dcr", ".dxr", ".cst", ".cxt", ".jar", ".class", ".swf"})
 #: Imperative-source members the code-semantics pass reads (dispatcher/sinks/RFI/deadness/behaviour).
+#:
+#: DELIBERATELY SHORTER than ``codesem.parse.LANG_BY_EXT``, which carries a grammar for 40 suffixes.
+#: The difference used to be accidental drift — ``.tcl``/``.awk``/``.ps1``/``.jsx`` had grammar,
+#: analyzers, queries, routes and passing tests, and were simply missing here, so none of it ever
+#: ran. It is now a stated selection:
+#:
+#:   * IN  — imperative source a work ships and executes, in any of the languages we can parse.
+#:   * OUT — ``.css`` / ``.xml``: parseable, but not imperative; nothing for this pass to say.
+#:   * OUT — ``.c``/``.h``/``.cpp``/``.cs``/``.java``/``.go``/``.rs``/``.ls``: these arrive as
+#:     DECOMPILED output and travel the causal pass (``_CAUSAL_EXTS``) with their provenance
+#:     attached. Admitting them here would also re-route a work that ships its own C sources away
+#:     from the deep reader (``_routes_to_deep_reader`` excludes this set) — a separate decision,
+#:     not a side effect of fixing a missing suffix.
 _SOURCE_EXTS = frozenset(
     {
         # php / bash (dispatcher / sink / RFI analyzers)
@@ -45,12 +58,18 @@ _SOURCE_EXTS = frozenset(
         ".js",
         ".mjs",
         ".cjs",
+        ".jsx",
+        ".ts",
+        ".tsx",
         ".as",
         ".py",
         ".pl",
         ".pm",
         ".rb",
         ".lua",
+        ".tcl",
+        ".awk",
+        ".ps1",
     }
 )
 

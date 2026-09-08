@@ -23,6 +23,7 @@ from autopsy.domain.model import (
     Layer,
     NetworkEndpoint,
 )
+from autopsy.domain.phases._shared import _under_any_root
 from autopsy.domain.runtime_graph import NodeRole
 
 #: Default cap on the static-1 all-files pass network endpoints: above this many distinct network
@@ -36,7 +37,16 @@ def deterministic_done_gate(kb: IntakeReport) -> bool:
     1. the entry point was resolved by a header/manifest (authority = deterministic), AND
     2. the dependency graph is closed (no 'open' edges; 'requires-execution' counts as flagged), AND
     3. every important node has been read deeply (or there are none), AND
-    4. network edges are resolved-or-flagged.
+    4. network edges are resolved-or-flagged, AND
+    5. the entry point is NOT inside a subtree that scoping collapsed as an opaque dependency.
+
+    (5) exists because the run that produced it looked complete. On 2026-09-06 the scoping specialist
+    collapsed a bundle's whole ``lc475`` tree — 274 files, the entire Mac half of a two-machine
+    installation — as "likely a bundled demo/sample", logged the contradiction itself
+    (``phases/scope.py``: "entry point … is inside an opaque dependency"), and this gate still
+    returned PASS. A report that silently drops half the work and calls itself done is worse than one
+    that admits it is partial: the reader has no way to tell. The contradiction was already recorded;
+    it just never reached the decision.
     """
     ep = kb.entry_point
     entry_resolved = ep is not None and ep.authority == Authority.DETERMINISTIC
@@ -52,7 +62,22 @@ def deterministic_done_gate(kb: IntakeReport) -> bool:
         if n.role is not NodeRole.NETWORK
     )
     net_ok = network_edges_resolved_or_flagged(graph)
-    return entry_resolved and graph_closed and important_read and net_ok
+    entry_visible = not _entry_inside_opaque(kb)
+    return entry_resolved and graph_closed and important_read and net_ok and entry_visible
+
+
+def _entry_inside_opaque(kb: IntakeReport) -> bool:
+    """Whether the entry point sits inside a subtree scoping collapsed as an opaque dependency.
+
+    Two readings of the same bundle cannot both be right: either the tree holding the entry point is
+    the artwork, or it is a bundled dependency to provision in the VM. While that stands unresolved
+    the analysis is PARTIAL, and saying so is the point.
+    """
+    ep = kb.entry_point
+    if ep is None:
+        return False
+    roots = [r.root for r in kb.opaque_subtrees if r.opaque]
+    return bool(roots) and _under_any_root(ep.path, roots)
 
 
 def kb_unchanged(before: int, after: int) -> bool:

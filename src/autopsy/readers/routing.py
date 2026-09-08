@@ -26,6 +26,7 @@ from autopsy.config import Settings
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
 from autopsy.domain.ports import DeepReader
 from autopsy.readers import net_probe
+from autopsy.readers.amiga import build_amiga_deep_reader
 from autopsy.readers.content_scan import build_content_scan_deep_reader
 from autopsy.readers.director import build_director_deep_reader
 from autopsy.readers.dotnet import build_dotnet_deep_reader
@@ -608,6 +609,9 @@ def build_routing_deep_reader_from_settings(settings: Settings) -> RoutingDeepRe
         # HyperCard is pure-Python (no side-car) — safe to wire unconditionally.
         "hypercard": build_hypercard_deep_reader(),
         "unity": build_unity_deep_reader(settings.sidecars.unity_deep_read_url),
+        # AmigaDOS m68k — rides the SAME pyghidra-mcp side-car as the native path (it wraps the
+        # relocated HUNK image in an m68k ELF Ghidra can load), so it needs no side-car of its own.
+        "amiga": build_amiga_deep_reader(settings),
         # imperative-source (PHP/shell/…) — pure-python code-semantics, no side-car.
         "server_script": build_source_code_deep_reader(),
     }

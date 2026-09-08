@@ -12,8 +12,14 @@ _TPL = Path(__file__).resolve().parents[1] / "src" / "autopsy" / "web" / "templa
 
 def _render(**ctx) -> str:
     env = Environment(loader=FileSystemLoader(str(_TPL)), autoescape=select_autoescape())
-    base = dict(status="done", behavior_diagram=None, run_diagram=None, job_id="j",
-                runbook=None, suggestions=None)
+    base = dict(
+        status="done",
+        behavior_diagram=None,
+        run_diagram=None,
+        job_id="j",
+        runbook=None,
+        suggestions=None,
+    )
     base.update(ctx)
     return env.get_template("_report.html").render(**base)
 
@@ -27,16 +33,28 @@ def test_card_renders_investigation_components_and_endpoint_origin() -> None:
             "complete": True,
             "grounding": {"citations_valid": 5, "citations_hallucinated": []},
             "components": [
-                {"name": "browser.ls", "role": "network client",
-                 "summary": "builds the fetch URL", "evidence": ["analysis:browser.ls:12"]}
+                {
+                    "name": "browser.ls",
+                    "role": "network client",
+                    "summary": "builds the fetch URL",
+                    "evidence": ["analysis:browser.ls:12"],
+                }
             ],
             "unknowns": ["exact host list not recoverable"],
             "unexplored": ["the asset cast members"],
         },
-        "layers": {"network": {"endpoints": [
-            {"url": "http://images.google.com/images?q=", "origin": "artwork",
-             "status": "likely-dead", "handling": "proxy"}
-        ]}},
+        "layers": {
+            "network": {
+                "endpoints": [
+                    {
+                        "url": "http://images.google.com/images?q=",
+                        "origin": "artwork",
+                        "status": "likely-dead",
+                        "handling": "proxy",
+                    }
+                ]
+            }
+        },
     }
     html = _render(manifest=manifest)
     assert "Investigation" in html

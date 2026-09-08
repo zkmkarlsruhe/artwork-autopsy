@@ -716,6 +716,8 @@ def render_report_html(
   details.graph-src pre {{ background: #f7f7f7; border: 1px solid #eee; border-radius: 6px;
                            padding: .6rem; overflow: auto; font-size: .8rem; }}
   details.diagram-run summary {{ cursor: pointer; color: #444; margin-top: 1rem; }}
+  p.ai-built {{ border-left: 3px solid #d8b25a; background: #fdfaf3; padding: .7rem .9rem;
+                margin: 1rem 0; font-size: .9rem; color: #4a4a4a; }}
 </style>
 </head>
 <body>
@@ -724,6 +726,11 @@ def render_report_html(
         html.escape(str(kb.confidence or "?"))
     }
      · rendered from the behavior map (understand-layer). Analysis-only — verify in rvmc.</p>
+  <p class="ai-built">This analysis software was written by AI agents, directed by a conservator,
+     because the alternative was no tool at all &mdash; media-art conservation has an enormous
+     surface and a tiny workforce. Findings are extracted deterministically and carry their
+     evidence, so every claim below can be checked against the artwork itself. A starting point for
+     conservation work, never a verdict.</p>
 
   {summary_html}
 

@@ -30,12 +30,15 @@ Finding (mirrors ``quicktime``/``web_probe``). Every read is bounded (byte cap +
 from __future__ import annotations
 
 import json
+import logging
 import re
 from pathlib import Path
 
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
 from autopsy.domain.url_hygiene import clean_url
 from autopsy.static.registry import register_tool
+
+_log = logging.getLogger(__name__)
 
 _SRC = "max_patch (python json-walker)"
 
@@ -228,6 +231,297 @@ def _walk(patcher: dict, budget: _Budget, state: dict, depth: int) -> None:
     state["patchlines"] += len(patcher.get("lines", []) or [])
 
 
+# ---------------------------------------------------------------------------
+# The 'pmax' binary patcher (Max 2.x / 3.x, Opcode era) — a TOKENISED form of the same language
+# the ``.mxt`` text format spells out. Max 4+ cannot open these at all (only Max 3 converts), so a
+# 1990s Max artwork is unreadable without this walker. Format, derived from the corpus and verified
+# byte-for-byte against the Max tutorial patch whose text form is known:
+#
+#   02 00 00 00 'pmax'   header
+#   a0                   statement terminator (statements are '#N …' / '#P …' lines)
+#   id >= 0x71           SYMBOL: consecutive ids from 0x71; FIRST mention carries the
+#                        NUL-terminated name (optionally behind a 0x01 flag byte), every later use
+#                        is the bare id. Ids past 0x7f escape as 0x31/0x32/0x33 + (id - 0x70) & 0xff.
+#   0x50..0x6f           inline small int (value = byte - 0x50)
+#   0x11/0x12/0x14/0x16  int with a 1- or 2-byte little-endian payload
+#
+# Ids start ABOVE the inline-int range on purpose — that is what makes the stream unambiguous.
+# ---------------------------------------------------------------------------
+
+#: Magic of a binary Max patcher; also the Mac type/creator pair ``maxb``/``max2`` (no extension).
+_PMAX_MAGIC = b"\x02\x00\x00\x00pmax"
+_PMAX_FIRST_ID = 0x71
+_PMAX_END = 0xA0
+_PMAX_INT_TAGS = {0x11: 1, 0x12: 2, 0x14: 2, 0x16: 1}
+_PMAX_ESC = (0x31, 0x32, 0x33)
+#: Statement heads seen across the corpus; anything else means the walk lost sync.
+_PMAX_HEADS = ("#N", "#P", "#K", "#X", "#T", "#B")
+#: Box types that are NOT an object class: their trailing tokens are DATA (text), not a class name.
+_PMAX_TEXT_BOXES = ("message", "comment", "comlet")
+#: Statement types that wire boxes together rather than declare one.
+_PMAX_LINKS = ("connect", "fasten", "hidden")
+#: Statement types that are patcher STRUCTURE, not a box (``pop`` closes a vpatcher, ``window``/
+#: ``flags`` carry editor state) — counting them as objects would invent classes that don't exist.
+_PMAX_NOT_BOXES = ("pop", "window", "flags", "nobox", "toolbarvisible")
+
+
+def _pmax_symbol_id(raw: bytes, i: int) -> tuple[int | None, int]:
+    """``(symbol_id, bytes_consumed)`` at offset ``i`` — ``(None, 0)`` when this is not a symbol."""
+    b = raw[i]
+    if b >= _PMAX_FIRST_ID:
+        return b, 1
+    if b in _PMAX_ESC and i + 1 < len(raw):
+        return 0x70 + (_PMAX_ESC.index(b) << 8) + raw[i + 1], 2
+    return None, 0
+
+
+def _pmax_statements(raw: bytes) -> tuple[list[list], int]:
+    """Walk the token stream into statements of symbols/ints. Bounded; never raises.
+
+    Returns ``(statements, resync_count)`` — ``resync_count`` counts bytes the walk could not
+    interpret, which is reported as honest coverage instead of being hidden.
+    """
+    syms: dict[int, str] = {}
+    out: list[list] = []
+    cur: list = []
+    i, n, nid, lost = len(_PMAX_MAGIC), len(raw), _PMAX_FIRST_ID, 0
+    while i < n and len(out) < _MAX_OBJECTS:
+        b = raw[i]
+        if b == _PMAX_END:
+            if cur:
+                out.append(cur)
+            cur = []
+            i += 1
+            continue
+        if b == 0x00:
+            i += 1
+            continue
+        if b in _PMAX_INT_TAGS:
+            w = _PMAX_INT_TAGS[b]
+            cur.append(int.from_bytes(raw[i + 1 : i + 1 + w], "little"))
+            i += 1 + w
+            continue
+        if 0x50 <= b <= 0x6F:
+            cur.append(b - 0x50)
+            i += 1
+            continue
+        sid, used = _pmax_symbol_id(raw, i)
+        if sid == nid:  # first mention: the name follows, NUL-terminated
+            k = i + used
+            if k < n and raw[k] == 0x01:  # some names carry a 0x01 flag byte first
+                k += 1
+            j = raw.find(b"\x00", k)
+            if j < 0:
+                break
+            syms[nid] = raw[k:j].decode("mac-roman", "replace")
+            cur.append(syms[nid])
+            nid += 1
+            i = j + 1
+        elif sid is not None and sid in syms:  # back-reference to an already-named symbol
+            cur.append(syms[sid])
+            i += used
+        else:
+            lost += 1
+            i += 1
+    if cur:
+        out.append(cur)
+    return out, lost
+
+
+def _pmax_to_text(statements: list[list]) -> str:
+    """Rebuild the ``max v2;`` TEXT patcher from the decoded token stream.
+
+    This is what lifts a 1990s Max artwork out of the "binary blob" class: the recovered text enters
+    the pipeline's SOURCE inventory (``phases/causal.py``), where comments become the artist's hand,
+    object wiring becomes causality, and the analyst can READ the work instead of inferring it from
+    finding fragments.
+
+    Faithful, but NOT byte-identical to what Max would save. Every statement, symbol and number of
+    the stream is reproduced in order — the binary form is the text form tokenised, so nothing is
+    summarised away. Two deliberate differences: numbers are written as the stream encodes them
+    (a font field may read ``9`` where Max's own writer packs a composite ``196617``), and lines end
+    with ``\n`` rather than the classic-Mac ``\r`` so every downstream text tool reads it as lines
+    instead of one 32 KB row. Treat the output as source to ANALYSE, not as a file to load back into
+    Max 3.
+    """
+    lines = ["max v2;"]
+    for st in statements:
+        if not st:
+            continue
+        if st[0] == "v2":  # the version token opens the file, already emitted
+            continue
+        lines.append(" ".join(str(tok) for tok in st) + ";")
+    return "\n".join(lines) + "\n"
+
+
+def _write_pmax_source(target: str, statements: list[list]) -> tuple[str, str] | None:
+    """Persist the reconstructed patcher next to the other decompiled trees. ``(outdir, path)``.
+
+    Never raises: a read-only drive or a path oddity must not cost the findings this tool already
+    produced (the decompile is a bonus, not the tool's contract).
+    """
+    from autopsy.readers._analysis_root import analysis_root
+
+    try:
+        outdir = analysis_root(target, "max")
+        outdir.mkdir(parents=True, exist_ok=True)
+        out = outdir / (Path(target).name + ".mxt")
+        out.write_text(_pmax_to_text(statements), encoding="utf-8")
+    except OSError as exc:
+        _log.warning("max_patch: could not persist recovered text for %s (%s)", target, exc)
+        return None
+    return str(outdir), str(out)
+
+
+def _decompile_finding(target: str, name: str, outdir: str, path: str, statements: int) -> Finding:
+    """The typed handback the causal pass consumes (``kind='decompile'`` + ``outdir``)."""
+    return Finding(
+        kind="decompile",
+        layer=Layer.GUEST,
+        summary=f"{name}: recovered the patcher as text ({statements} statement(s)) — "
+        f"Max 4+ cannot open the binary form at all",
+        detail={
+            "from": name,
+            "outdir": outdir,
+            "path": path,
+            "runtime": "max",
+            "tool": "max_patch-pmax",
+            "module_id": "max_msp",
+            "note": "faithful statement-for-statement reconstruction (analyse it; not a "
+            "byte-identical Max save file)",
+        },
+        evidence=f"pmax token stream -> max v2; text ({statements} statements)",
+        source_tool=_SRC,
+        confidence=Confidence.HIGH,
+        target_path=target,
+    )
+
+
+def _parse_pmax(raw: bytes) -> dict:
+    """Binary patcher -> the SAME ``state`` shape ``_parse_maxpat`` produces.
+
+    Feeding one shape means the capability / endpoint / externals findings below are shared by both
+    patch generations — a 1994 binary patch is mined for ``serial``/``udpsend``/URLs exactly like a
+    2024 ``.maxpat``.
+    """
+    statements, lost = _pmax_statements(raw)
+    state: dict = {
+        "_statements": statements,
+        "appversion": {},
+        "classes": [],
+        "texts": [],
+        "capability_objs": [],
+        "referenced_files": [],
+        "subpatchers": 0,
+        "patchlines": 0,
+        "pmax": True,
+        "statements": len(statements),
+        "resync_bytes": lost,
+        "complete": any(st[:2] == ["#P", "pop"] for st in statements),
+    }
+    for st in statements:
+        if len(st) < 2 or st[0] not in _PMAX_HEADS:
+            continue
+        kind = st[1]
+        if not isinstance(kind, str):
+            continue
+        if kind == "vpatcher":
+            state["subpatchers"] += 1
+            continue
+        if kind in _PMAX_LINKS:
+            state["patchlines"] += 1
+            continue
+        args = [t for t in st[2:] if isinstance(t, str)]
+        if kind == "newex":
+            # '#P newex x y w font CLASS args…' — the first symbol after the geometry is the class.
+            if args:
+                cls = args[0]
+                state["classes"].append(cls)
+                text = " ".join(args)
+                state["texts"].append(text)
+                if cls.lower() in _CAPABILITY_OBJECTS:
+                    state["capability_objs"].append(("?", cls, text))
+            continue
+        if kind in _PMAX_TEXT_BOXES:
+            if args:
+                state["texts"].append(" ".join(args))
+            continue
+        if kind in _PMAX_NOT_BOXES:
+            continue
+        state["classes"].append(kind)  # a UI box (number/toggle/button/…) — stock by definition
+    if state["subpatchers"]:
+        state["subpatchers"] -= 1  # the outermost vpatcher is the patch itself, not a subpatcher
+    return state
+
+
+#: A text patcher opens with this line (``max v2;``) — the same language ``pmax`` tokenises.
+_MXT_MAGIC = b"max v2;"
+
+
+def _parse_mxt(raw: bytes) -> dict:
+    """The ``.mxt``/``.pat`` TEXT patcher -> the same ``state`` shape.
+
+    Statements are ``;``-terminated, CR- or LF-separated (``#N vpatcher x y x y;`` /
+    ``#P newex x y w font class args;``). Same vocabulary as the binary form, so the two share every
+    downstream finding; only the tokenisation differs. Max wrote this format for cross-platform
+    transfer, and it is what an artwork's patch often survives as.
+    """
+    text = raw.decode("mac-roman", "replace")
+    state: dict = {
+        "appversion": {},
+        "classes": [],
+        "texts": [],
+        "capability_objs": [],
+        "referenced_files": [],
+        "subpatchers": 0,
+        "patchlines": 0,
+        "mxt": True,
+        "statements": 0,
+        "resync_bytes": 0,
+        "complete": True,
+    }
+    for chunk in text.split(";"):
+        toks = chunk.split()
+        if len(toks) < 2 or toks[0] not in _PMAX_HEADS:
+            continue
+        state["statements"] += 1
+        kind = toks[1]
+        if kind == "vpatcher":
+            state["subpatchers"] += 1
+            continue
+        if kind in _PMAX_LINKS:
+            state["patchlines"] += 1
+            continue
+        # geometry/font tokens are numeric; the first NON-numeric token is the class or the text
+        args = [t for t in toks[2:] if not _is_number(t)]
+        if kind == "newex":
+            if args:
+                state["classes"].append(args[0])
+                joined = " ".join(args)
+                state["texts"].append(joined)
+                if args[0].lower() in _CAPABILITY_OBJECTS:
+                    state["capability_objs"].append(("?", args[0], joined))
+            continue
+        if kind in _PMAX_TEXT_BOXES:
+            if args:
+                state["texts"].append(" ".join(args))
+            continue
+        if kind in _PMAX_NOT_BOXES:
+            continue
+        state["classes"].append(kind)
+    if state["subpatchers"]:
+        state["subpatchers"] -= 1
+    return state
+
+
+def _is_number(tok: str) -> bool:
+    try:
+        float(tok)
+    except ValueError:
+        return False
+    return True
+
+
 def _parse_maxpat(raw: bytes) -> dict:
     doc = json.loads(raw.decode("utf-8", "replace"))
     patcher = doc.get("patcher")
@@ -255,8 +549,11 @@ def _parse_maxpat(raw: bytes) -> dict:
 @register_tool(
     name="max_patch",
     phases=(1, 3),
-    handles_ext=(".maxpat", ".mxf", ".mxb", ".maxhelp", ".pat"),
+    handles_ext=(".maxpat", ".mxf", ".mxb", ".maxhelp", ".pat", ".mxt"),
     handles_mime=("application/json",),
+    # Classic-Mac patches have NO extension (type/creator ``maxb``/``max2``), so content is the only
+    # way they reach this tool: the binary patcher header and the text patcher's first line.
+    handles_magic=(b"\x02\x00\x00\x00pmax", b"max v2;"),
     description="Max/MSP patch reader: object graph + net/hardware capability + endpoints + externals.",
 )
 def max_patch(target: str, context: IntakeReport) -> list[Finding]:
@@ -275,6 +572,14 @@ def max_patch(target: str, context: IntakeReport) -> list[Finding]:
         return []
 
     suffix = path.suffix.lower()
+    # Max 2.x/3.x binary patcher: identified by MAGIC, not by name — these are Mac files with a
+    # type/creator pair (``maxb``/``max2``) and usually NO extension at all, so an extension-driven
+    # branch would miss every one of them (and did: a 1994 patch scored zero findings).
+    if raw.startswith(_PMAX_MAGIC):
+        return _analyze_pmax(target, path.name, raw, context)
+    # Text patcher (``max v2;``) — same language, plain ASCII. Also extension-less on Mac.
+    if raw.startswith(_MXT_MAGIC):
+        return _analyze_text_patch(target, path.name, raw)
     # Frozen binary patch (.mxf 'mx@c' collective, .mxb 'pmax' Max 4/5 binary): no JSON to parse.
     # Bounded strings URL scan + point at the .maxpat sidecar.
     if suffix in (".mxf", ".mxb") or (
@@ -445,6 +750,103 @@ def _externals_finding(target: str, name: str, state: dict) -> Finding | None:
         evidence=f"{len(candidates)} class(es) not in the recognised stock/Jitter set",
         source_tool=_SRC,
         confidence=Confidence.MEDIUM,
+        target_path=target,
+    )
+
+
+def _analyze_pmax(target: str, name: str, raw: bytes, context: IntakeReport) -> list[Finding]:
+    """A Max 2.x/3.x binary patch -> the same findings a ``.maxpat`` yields, plus a coverage note.
+
+    Max 4+ refuses these files outright, so without this walk a 1990s Max artwork reads as an opaque
+    blob. The walk is a token pass, never an execution.
+    """
+    try:
+        state = _parse_pmax(raw)
+    except Exception as exc:  # a corrupt stream degrades to a note — never raises into the pipeline
+        return [
+            _note(target, name, f"binary max patch could not be walked ({exc})", Confidence.LOW)
+        ]
+    if not state["classes"] and not state["texts"]:
+        return [_note(target, name, "binary max patch carries no readable objects", Confidence.LOW)]
+    findings: list[Finding] = [_pmax_container_finding(target, name, state)]
+    findings.extend(_capability_findings(target, name, state))
+    findings.extend(_endpoint_findings(target, name, state))
+    ext = _externals_finding(target, name, state)
+    if ext:
+        findings.append(ext)
+    # Write the recovered text form so the patch enters the SOURCE inventory, not just the findings
+    # list. Without this the analyst never reads the work — it only ever sees fragments about it.
+    written = _write_pmax_source(target, state.get("_statements") or [])
+    if written:
+        outdir, path = written
+        findings.append(_decompile_finding(target, name, outdir, path, state.get("statements", 0)))
+        from autopsy.domain.phases.causal import record_decompile_results
+
+        record_decompile_results(context, findings[-1:])
+    return findings
+
+
+def _analyze_text_patch(target: str, name: str, raw: bytes) -> list[Finding]:
+    """A ``max v2;`` text patch -> the same findings as its binary twin."""
+    try:
+        state = _parse_mxt(raw)
+    except Exception as exc:
+        return [_note(target, name, f"text max patch could not be parsed ({exc})", Confidence.LOW)]
+    if not state["classes"] and not state["texts"]:
+        return [_note(target, name, "text max patch carries no readable objects", Confidence.LOW)]
+    findings: list[Finding] = [_pmax_container_finding(target, name, state)]
+    findings.extend(_capability_findings(target, name, state))
+    findings.extend(_endpoint_findings(target, name, state))
+    ext = _externals_finding(target, name, state)
+    if ext:
+        findings.append(ext)
+    return findings
+
+
+def _flavour(state: dict) -> str:
+    """How to name this patch generation in a summary."""
+    return (
+        "BINARY patch ('pmax', Max 2.x/3.x era)" if state.get("pmax") else "TEXT patch ('max v2;')"
+    )
+
+
+def _flavour_version(state: dict) -> str:
+    if state.get("pmax"):
+        return "2.x/3.x (binary patcher — Max 4+ cannot open it)"
+    return "2.x+ (text patcher — 'max v2;')"
+
+
+def _pmax_container_finding(target: str, name: str, state: dict) -> Finding:
+    """The binary-patcher counterpart of ``_container_finding`` (no ``appversion`` exists here).
+
+    Reports how much of the stream was understood: a patch whose walk never reached ``#P pop`` is
+    reported as PARTIAL rather than silently passed off as a full inventory.
+    """
+    classes = state["classes"]
+    distinct = sorted(set(classes))
+    complete = state["complete"]
+    coverage = "full" if complete else f"partial ({state['resync_bytes']} byte(s) not interpreted)"
+    return Finding(
+        kind="content-type",
+        layer=Layer.GUEST,
+        summary=f"{name}: Cycling '74 Max {_flavour(state)} — "
+        f"{len(classes)} objects / {state['subpatchers']} subpatcher(s), walk {coverage}",
+        detail={
+            "from": name,
+            "container": "max-patch-binary" if state.get("pmax") else "max-patch-text",
+            "module_id": "max_msp",
+            "max_version": _flavour_version(state),
+            "object_count": len(classes),
+            "distinct_classes": distinct,
+            "subpatcher_count": state["subpatchers"],
+            "patchline_count": state["patchlines"],
+            "statements": state["statements"],
+            "walk_coverage": coverage,
+            "via": "max_patch-pmax-walk" if state.get("pmax") else "max_patch-mxt-parse",
+        },
+        evidence=f"{state['statements']} statements, {len(distinct)} distinct object classes",
+        source_tool=_SRC,
+        confidence=Confidence.HIGH if complete else Confidence.MEDIUM,
         target_path=target,
     )
 

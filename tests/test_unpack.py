@@ -328,9 +328,7 @@ def test_recursively_unpack_reaches_iso_inside_zip(tmp_path: Path, empty_kb: Int
     assert any(m.endswith("install_mrj-work.jar") for m in members), members
 
 
-def test_recursively_unpack_flags_budget_exhaustion(
-    tmp_path: Path, empty_kb: IntakeReport
-) -> None:
+def test_recursively_unpack_flags_budget_exhaustion(tmp_path: Path, empty_kb: IntakeReport) -> None:
     """REGRESSION (bug 8): when the round budget is hit with real containers still unexpanded,
     the tree is INCOMPLETE — deeper nesting was never examined. That must be flagged in the phase
     trace, not returned silently as if the unpack reached fixpoint."""

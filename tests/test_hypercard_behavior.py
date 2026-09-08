@@ -62,13 +62,20 @@ def test_fixture_covers_all_behavior_kinds() -> None:
     # INTERACTION (mouseUp) + LIFECYCLE (openStack).
     assert "interaction" in kinds
     assert "lifecycle" in kinds
-    assert any("mouseUp" in f.summary for f in out if f.detail.get("behavior_kind") == "interaction")
-    assert any("openStack" in f.summary for f in out if f.detail.get("behavior_kind") == "lifecycle")
+    assert any(
+        "mouseUp" in f.summary for f in out if f.detail.get("behavior_kind") == "interaction"
+    )
+    assert any(
+        "openStack" in f.summary for f in out if f.detail.get("behavior_kind") == "lifecycle"
+    )
 
     # EXTERNAL-CALL: `do` runtime HyperTalk eval.
     assert "external-call" in kinds
-    assert any("do (runtime HyperTalk eval)" in f.summary
-               for f in out if f.detail.get("behavior_kind") == "external-call")
+    assert any(
+        "do (runtime HyperTalk eval)" in f.summary
+        for f in out
+        if f.detail.get("behavior_kind") == "external-call"
+    )
 
     # MEDIA: play "beep".
     assert "media-control" in kinds

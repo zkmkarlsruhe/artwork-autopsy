@@ -340,7 +340,7 @@ class CatalogModule(BaseModel):
         projector PE (an APPL/LPPA embedded movie + Director DLLs) is recognised by native_pe's
         marker scan elsewhere; here we only resolve the MZ-flavour collision.
         """
-        cls = _pe_class(head)
+        cls = pe_class(head)
         is_mine = (
             # 16-bit NE (Win 3.x) is a native Windows binary Ghidra can load — the honest general
             # catch. NOT dos: an NE app needs Win3.x, not DOSBox, so the dos module is the wrong
@@ -510,7 +510,7 @@ def _director_codec(head: bytes) -> str | None:
     return None
 
 
-def _pe_class(head: bytes) -> str:
+def pe_class(head: bytes) -> str:
     """Classify an MZ file: 'pe' | 'pe.net' | 'ne' | 'le' | 'dos-ext' | 'dos'.
 
     Reads e_lfanew (u32 @0x3C) and the magic at that offset (``runtime-catalog.yaml`` native_pe /

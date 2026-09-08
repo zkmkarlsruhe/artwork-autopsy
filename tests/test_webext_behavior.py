@@ -67,7 +67,12 @@ def test_webextension_behaviours(empty_kb: IntakeReport, tmp_path: Path) -> None
     # net-intercept flags the blocking webRequest APIs (AdNauseam-class); tabs/storage are capabilities.
     icept = next(f for f in findings if f.detail.get("behavior_kind") == "net-intercept")
     assert "webRequestBlocking" in icept.detail["apis"]
-    assert "tabs" in next(f for f in findings if f.detail.get("behavior_kind") == "capability").detail["permissions"]
+    assert (
+        "tabs"
+        in next(f for f in findings if f.detail.get("behavior_kind") == "capability").detail[
+            "permissions"
+        ]
+    )
 
 
 def test_install_rdf_legacy_overlay(empty_kb: IntakeReport, tmp_path: Path) -> None:

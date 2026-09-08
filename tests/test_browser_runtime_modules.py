@@ -31,9 +31,7 @@ def kb() -> IntakeReport:
 
 
 def _members(root: Path) -> list[tuple[str, str]]:
-    return [
-        (p.relative_to(root).as_posix(), str(p)) for p in root.rglob("*") if p.is_file()
-    ]
+    return [(p.relative_to(root).as_posix(), str(p)) for p in root.rglob("*") if p.is_file()]
 
 
 # ---------------------------------------------------------------------------
@@ -106,7 +104,7 @@ def test_firefox_extension_detects_jetpack_source(tmp_path: Path, kb: IntakeRepo
     """Jetpack/Add-on SDK SOURCE has neither install.rdf nor manifest.json (cfx/jpm generate the
     install.rdf at build) — detection must key off the require("sdk/…") idiom + the jpm hook."""
     (tmp_path / "index.js").write_text(
-        'var self = require("sdk/self");\nvar tabs = require(\'sdk/tabs\');\n', encoding="utf-8"
+        "var self = require(\"sdk/self\");\nvar tabs = require('sdk/tabs');\n", encoding="utf-8"
     )
     (tmp_path / "package.json").write_text(
         '{"title":"Addendum","name":"addendum","id":"development@add-art.org",'
@@ -172,9 +170,13 @@ def _browser_kb(year: str | None = None, host_os: str | None = None) -> IntakeRe
     kb = IntakeReport(job_id="j", source=SourceInfo(key="local", filename="w.zip"))
     kb.findings.append(
         Finding(
-            kind="runtime", layer=Layer.GUEST, summary="modern_web",
+            kind="runtime",
+            layer=Layer.GUEST,
+            summary="modern_web",
             detail={"module_id": "modern_web", "base_vm": "modern-browser"},
-            evidence="dispatch", source_tool="dispatch", confidence=Confidence.HIGH,
+            evidence="dispatch",
+            source_tool="dispatch",
+            confidence=Confidence.HIGH,
         )
     )
     seed_context(kb, JobContext(year=year, host_os=host_os))

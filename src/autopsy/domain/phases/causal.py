@@ -22,10 +22,16 @@ from autopsy.domain.ports import DeepReader, Limits
 
 #: Extensions the seam-first causal pass can parse (a tree-sitter grammar exists) — the ORIGINAL
 #: source members a work ships PLUS the decompiled outputs (.as from FFDec, .java from JADX/CFR, .cs
-#: from ilspycmd/AssetRipper, .ls Lingo from ProjectorRays via the vendored tree-sitter-lingo grammar).
+#: from ilspycmd/AssetRipper, .ls Lingo from ProjectorRays via the vendored tree-sitter-lingo grammar,
+#: .c pseudo-C from Ghidra — the m68k/native decompile, read with the language-pack's C grammar).
 #: A decompiled tree with no grammar — HyperTalk ``.txt``, Krakatau ``.j`` bytecode — is a KNOWN causal
 #: gap (the structural graph still carries those edges).
-_CAUSAL_EXTS = _SOURCE_EXTS | frozenset({".java", ".cs", ".ls"})
+#: ``.txt`` because the HyperCard reader persists every recovered HyperTalk script as ``.txt``
+#: (``readers/hypercard.py``); ``.mxt`` because ``max_patch`` writes a binary Max patcher back out as
+#: text; ``.c`` because the Amiga m68k deep reader writes Ghidra pseudo-C. All three are written and
+#: registered on the typed channel, so a suffix missing here means the recovered source is produced
+#: and then silently dropped a few lines below.
+_CAUSAL_EXTS = _SOURCE_EXTS | frozenset({".java", ".cs", ".ls", ".txt", ".mxt", ".c"})
 #: Finding kinds whose ``detail['outdir']`` points at a persisted decompiled-source tree.
 _DECOMPILE_KINDS = frozenset({"decompile", "disasm"})
 

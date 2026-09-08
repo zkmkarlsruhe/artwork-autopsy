@@ -191,3 +191,88 @@ def test_end_to_end_job_execution(e2e_env: Settings, tmp_path: Path) -> None:
         )
     finally:
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# The stale sweep runs on its own lane. Without that, the one component able to recover an
+# orphaned job only ran while no job was running — so a job orphaned by a dead runner (container
+# replaced mid-job, OOM, reboot) stayed 'running' with a dead heartbeat until a lane freed up.
+# ---------------------------------------------------------------------------
+
+
+class SweepStore:
+    """Counts sweeps; can raise a few times to prove a store blip doesn't end the sweep."""
+
+    def __init__(self, fail_times: int = 0) -> None:
+        self.sweeps = 0
+        self.fail_times = fail_times
+        self.closed = False
+        self.schema_ensured = False
+
+    def ensure_schema(self) -> None:
+        # The real store creates its pool lazily here; the sweeper must call it or every tick
+        # fails with "the pool is not open yet".
+        self.schema_ensured = True
+
+    def requeue_stale(self, *, stale_after_s: int, staging_stale_after_s: int) -> list[str]:
+        self.sweeps += 1
+        if self.sweeps <= self.fail_times:
+            raise RuntimeError("store blip")
+        return [f"job-orphan-{self.sweeps}"]
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _sweep_settings() -> Settings:
+    s = Settings()
+    s.jobstore.poll_interval_s = 0.01
+    s.jobstore.stale_after_s = 90
+    return s
+
+
+def test_stale_sweeper_keeps_requeueing_until_stopped() -> None:
+    import threading
+
+    from autopsy.jobs.runner import run_stale_sweeper
+
+    store = SweepStore()
+    stop = threading.Event()
+    t = threading.Thread(
+        target=run_stale_sweeper,
+        args=(_sweep_settings(), stop),
+        kwargs={"store_factory": lambda: store},
+        daemon=True,
+    )
+    t.start()
+    deadline = time.monotonic() + 5
+    while store.sweeps < 3 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    stop.set()
+    t.join(timeout=5)
+    assert store.sweeps >= 3, "the sweep must keep running, not fire once"
+    assert store.schema_ensured, "the sweep must open its own pool before using it"
+    assert store.closed, "its own connection must be closed on stop"
+
+
+def test_stale_sweeper_survives_store_errors() -> None:
+    """A Postgres blip must not silently end the sweep for the rest of the process lifetime."""
+    import threading
+
+    from autopsy.jobs.runner import run_stale_sweeper
+
+    store = SweepStore(fail_times=2)
+    stop = threading.Event()
+    t = threading.Thread(
+        target=run_stale_sweeper,
+        args=(_sweep_settings(), stop),
+        kwargs={"store_factory": lambda: store},
+        daemon=True,
+    )
+    t.start()
+    deadline = time.monotonic() + 5
+    while store.sweeps < 4 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    stop.set()
+    t.join(timeout=5)
+    assert store.sweeps >= 4, "the sweep must resume after the failures"

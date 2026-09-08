@@ -32,7 +32,9 @@ def _stsd(codec: bytes) -> bytes:
 
 def _trak(media: bytes, codec: bytes, *, tref: bytes = b"") -> bytes:
     stbl = _atom(b"stbl", _stsd(codec))
-    minf = _atom(b"minf", _hdlr(b"alis", comp=b"dhlr") + stbl)  # data handler must NOT be read as type
+    minf = _atom(
+        b"minf", _hdlr(b"alis", comp=b"dhlr") + stbl
+    )  # data handler must NOT be read as type
     mdia = _atom(b"mdia", _hdlr(media) + minf)
     return _atom(b"trak", mdia + tref)
 
@@ -64,7 +66,9 @@ def test_qt_behavior_self_registered() -> None:
     assert ".mov" in spec.handles_ext and ".qtl" in spec.handles_ext
 
 
-def test_media_track_inventory_lists_tracks_and_codecs(tmp_path: Path, empty_kb: IntakeReport) -> None:
+def test_media_track_inventory_lists_tracks_and_codecs(
+    tmp_path: Path, empty_kb: IntakeReport
+) -> None:
     """A sound + video movie -> one media-track behaviour naming both track types and their codecs."""
     p = tmp_path / "linear.mov"
     p.write_bytes(_mov(_trak(b"soun", b"twos") + _trak(b"vide", b"mp4v")))

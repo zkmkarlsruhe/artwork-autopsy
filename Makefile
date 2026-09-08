@@ -1,4 +1,4 @@
-.PHONY: install lint format type test check import-ban timeline run up down all
+.PHONY: install lint format type test check import-ban timeline run vendor-core up down all
 
 install:
 	poetry install
@@ -31,9 +31,14 @@ check: lint type import-ban test
 run:
 	poetry run uvicorn autopsy.api:create_app --factory --reload --port 8099
 
+# Vendor the sibling vmctl-core checkout into the image build context (see docker/vendor-core.sh).
+# The Compose context is this directory, so the sibling has to be copied in first.
+vendor-core:
+	./docker/vendor-core.sh
+
 # The full stack: db (Postgres) + api + runner. Deep-read/RE side-cars are profile-gated —
 # add `--profile re --profile sidecars` for the decompilers.
-up:
+up: vendor-core
 	docker compose up --build
 
 down:

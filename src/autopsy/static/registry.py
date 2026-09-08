@@ -36,6 +36,11 @@ class ToolSpec:
     ``fn`` is a plain callable implementing the ``Tool`` port (charter rule #2). ``phases`` says
     which static rounds it runs in (DESIGN §4 "Phase" column: 1 = static characterization,
     3 = plan-driven round 2). ``handles_ext`` / ``handles_mime`` let the pipeline target it.
+
+    ``handles_magic`` targets it by CONTENT instead: a tuple of byte prefixes, any of which makes the
+    tool applicable to a file whose extension says nothing. Classic Mac files carry their type in a
+    resource fork, not in the name, so an extension-only dispatch silently skips every one of them —
+    a Max 2.x patch named ``borderpatrol3&4.NY`` reached no tool at all until this existed.
     """
 
     name: str
@@ -43,6 +48,7 @@ class ToolSpec:
     phases: tuple[int, ...] = (1,)
     handles_ext: tuple[str, ...] = ()
     handles_mime: tuple[str, ...] = ()
+    handles_magic: tuple[bytes, ...] = ()
     description: str = ""
 
     def __call__(self, target: str, context: IntakeReport) -> list[Finding]:
@@ -89,6 +95,7 @@ def register_tool(
     phases: Iterable[int] = (1,),
     handles_ext: Iterable[str] = (),
     handles_mime: Iterable[str] = (),
+    handles_magic: Iterable[bytes] = (),
     description: str = "",
 ) -> Callable[[ToolFn], ToolFn]:
     """Decorator: register a plain callable as a static tool.
@@ -110,6 +117,7 @@ def register_tool(
             phases=tuple(phases),
             handles_ext=tuple(handles_ext),
             handles_mime=tuple(handles_mime),
+            handles_magic=tuple(handles_magic),
             description=description or doc_summary,
         )
         REGISTRY.register(spec)

@@ -9,7 +9,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from autopsy.domain.model import IntakeReport, Layer
+import pytest
+
+from autopsy.domain.model import Confidence, IntakeReport, Layer
 from autopsy.static.registry import REGISTRY
 from autopsy.static.tools.max_patch import max_patch
 
@@ -281,3 +283,239 @@ def test_static_findings_fold_into_kb(tmp_path: Path, empty_kb: IntakeReport) ->
     assert any(
         f.detail.get("needs_llm_opinion") for f in findings
     )  # explicit hand-off to the analyst
+
+
+# ---------------------------------------------------------------------------
+# The Max 2.x/3.x patcher generations: the binary ('pmax') stream and its text ('max v2;') twin.
+# Both are the SAME statement language, so both must land on the same findings. Fixtures are
+# synthetic bytes built to the format derived in the module docstring — no files on disk.
+# ---------------------------------------------------------------------------
+
+_PMAX_HEADER = b"\x02\x00\x00\x00pmax"
+
+
+class _Pmax:
+    """Builds a 'pmax' token stream the way Max wrote one: ids from 0x71, statements end with 0xa0."""
+
+    def __init__(self) -> None:
+        self.buf = bytearray(_PMAX_HEADER)
+        self.ids: dict[str, int] = {}
+        self.next_id = 0x71
+
+    def _sym(self, name: str) -> None:
+        known = self.ids.get(name)
+        if known is not None:  # back-reference: the bare id byte
+            self.buf.append(known)
+            return
+        self.ids[name] = self.next_id
+        self.buf.append(self.next_id)
+        self.buf += name.encode("mac-roman") + b"\x00"
+        self.next_id += 1
+
+    def stmt(self, *tokens: object) -> _Pmax:
+        for tok in tokens:
+            if isinstance(tok, int):
+                if tok <= 0x1F:  # inline small int
+                    self.buf.append(0x50 + tok)
+                elif tok <= 0xFF:  # 0x11 = one-byte payload
+                    self.buf += bytes([0x11, tok])
+                else:  # 0x12 = two-byte little-endian payload
+                    self.buf += bytes([0x12]) + tok.to_bytes(2, "little")
+            else:
+                self._sym(str(tok))
+        self.buf.append(0xA0)
+        return self
+
+    def bytes(self) -> bytes:
+        return bytes(self.buf)
+
+
+def test_pmax_binary_patch_is_walked(tmp_path: Path, empty_kb: IntakeReport) -> None:
+    """The tutorial patch, byte-identical in shape to the real one: objects, lines, full coverage."""
+    p = (
+        _Pmax()
+        .stmt("v2")
+        .stmt("#N", "vpatcher", 109, 79, 200, 211)
+        .stmt("#P", "newex", 39, 81, 49, 10, 0, "print")
+        .stmt("#P", "message", 39, 37, 50, 10, 0, "Hello!")
+        .stmt("#P", "connect", 0, 0, 1, 0)
+        .stmt("#P", "pop")
+    )
+    f = tmp_path / "1. Saying Hello"  # NO extension — the real Mac case
+    f.write_bytes(p.bytes())
+
+    out = max_patch(str(f), empty_kb)
+    container = next(x for x in out if x.kind == "content-type")
+    assert container.detail["container"] == "max-patch-binary"
+    assert container.detail["distinct_classes"] == ["print"]  # 'pop' is structure, not an object
+    assert container.detail["patchline_count"] == 1
+    assert container.detail["walk_coverage"] == "full"
+    assert container.confidence == Confidence.HIGH
+
+
+def test_pmax_capability_object_reaches_the_network_layer(
+    tmp_path: Path, empty_kb: IntakeReport
+) -> None:
+    """A binary patch is mined for capability objects exactly like a .maxpat — same downstream path."""
+    p = (
+        _Pmax()
+        .stmt("v2")
+        .stmt("#N", "vpatcher", 0, 0, 100, 100)
+        .stmt("#P", "newex", 10, 10, 40, 10, 0, "serial", "a", 9600)
+        .stmt("#P", "pop")
+    )
+    f = tmp_path / "robocam"
+    f.write_bytes(p.bytes())
+
+    out = max_patch(str(f), empty_kb)
+    caps = [x for x in out if x.kind == "dependency" and "reaches host IO" in x.summary]
+    assert any("serial" in x.summary for x in caps), [x.summary for x in out]
+
+
+def test_pmax_back_references_resolve(tmp_path: Path, empty_kb: IntakeReport) -> None:
+    """A symbol is named ONCE; later statements carry only its id. Both boxes must be counted."""
+    p = (
+        _Pmax()
+        .stmt("v2")
+        .stmt("#N", "vpatcher", 0, 0, 100, 100)
+        .stmt("#P", "newex", 10, 10, 40, 10, 0, "metro")
+        .stmt("#P", "newex", 10, 30, 40, 10, 0, "metro")  # '#P'/'newex'/'metro' are all back-refs
+        .stmt("#P", "pop")
+    )
+    f = tmp_path / "twice"
+    f.write_bytes(p.bytes())
+
+    container = next(x for x in max_patch(str(f), empty_kb) if x.kind == "content-type")
+    assert container.detail["object_count"] == 2
+    assert container.detail["distinct_classes"] == ["metro"]
+
+
+def test_pmax_truncated_stream_reports_partial_coverage(
+    tmp_path: Path, empty_kb: IntakeReport
+) -> None:
+    """A stream that never reaches '#P pop' is reported PARTIAL — never passed off as complete."""
+    p = _Pmax().stmt("v2").stmt("#N", "vpatcher", 0, 0, 100, 100)
+    p.stmt("#P", "newex", 10, 10, 40, 10, 0, "print")
+    f = tmp_path / "cut"
+    f.write_bytes(p.bytes() + b"\x0f\x0f\x0f")  # trailing bytes the walk cannot interpret
+
+    container = next(x for x in max_patch(str(f), empty_kb) if x.kind == "content-type")
+    assert container.detail["walk_coverage"].startswith("partial")
+    assert container.confidence == Confidence.MEDIUM
+
+
+def test_text_patch_reads_like_its_binary_twin(tmp_path: Path, empty_kb: IntakeReport) -> None:
+    """'max v2;' text form: same language, same state, same findings."""
+    f = tmp_path / "borderpatrol.DK"
+    f.write_bytes(
+        b"max v2;\r"
+        b"#N vpatcher 31 40 566 480;\r"
+        b"#P newex 185 284 83 196617 serial a 9600;\r"
+        b"#P comment 117 255 50 196617 MIDI chan;\r"
+        b"#P connect 0 0 1 0;\r"
+        b"#P pop;\r"
+    )
+
+    out = max_patch(str(f), empty_kb)
+    container = next(x for x in out if x.kind == "content-type")
+    assert container.detail["container"] == "max-patch-text"
+    assert "serial" in container.detail["distinct_classes"]
+    assert container.detail["patchline_count"] == 1
+    assert any("serial" in x.summary and "reaches host IO" in x.summary for x in out)
+
+
+def test_non_patch_binary_is_not_claimed(tmp_path: Path, empty_kb: IntakeReport) -> None:
+    """A file that merely contains the word does NOT get read as a patch (magic is at offset 0/4)."""
+    f = tmp_path / "notes.txt"
+    f.write_bytes(b"this text mentions pmax and max v2; in passing\n")
+    assert max_patch(str(f), empty_kb) == []
+
+
+def test_extension_less_patch_reaches_the_tool(tmp_path: Path, empty_kb: IntakeReport) -> None:
+    """Regression: the classic-Mac case — no extension, so only ``handles_magic`` can route it.
+
+    The static phase filtered tools by suffix alone, so a Max 2.x patch named ``borderpatrol3&4.NY``
+    was never handed to any tool: the reader worked, the pipeline just never called it.
+    """
+    from autopsy.domain.phases.static import _tool_applies
+
+    spec = REGISTRY.get("max_patch")
+    assert spec.handles_magic  # the tool declares content-based routing
+
+    binary = tmp_path / "borderpatrol3&4.NY"
+    binary.write_bytes(_Pmax().stmt("v2").stmt("#N", "vpatcher", 0, 0, 10, 10).bytes())
+    text = tmp_path / "borderpatrol3&4.DK"
+    text.write_bytes(b"max v2;\r#N vpatcher 0 0 10 10;\r#P pop;\r")
+    other = tmp_path / "READ ME"
+    other.write_bytes(b"just a note\n")
+
+    for f in (binary, text):
+        assert _tool_applies(str(f), spec.handles_ext, spec.handles_magic), f.name
+    assert not _tool_applies(str(other), spec.handles_ext, spec.handles_magic)
+
+
+# ---------------------------------------------------------------------------
+# The recovered text form. A Max 2.x/3.x patch is a binary blob to every other tool, so without
+# writing the statements back out the analyst only ever sees findings ABOUT the work, never the
+# work: the report chapter "the artist's hand" stays empty while 46 of the artist's own comment
+# boxes sit unread inside the file.
+# ---------------------------------------------------------------------------
+
+
+def test_pmax_writes_the_recovered_patcher_as_source(
+    tmp_path: Path, empty_kb: IntakeReport
+) -> None:
+    work = tmp_path / "bundle.zip.unpacked" / "lc475"
+    work.mkdir(parents=True)
+    f = work / "artwork.NY"  # no extension of its own, as on the real disk
+    f.write_bytes(
+        _Pmax()
+        .stmt("v2")
+        .stmt("#N", "vpatcher", 0, 0, 100, 100)
+        .stmt("#P", "newex", 10, 10, 40, 9, "metro", 34)
+        .stmt("#P", "comment", 12, 30, 60, 9, "headtracking", "on/off")
+        .stmt("#P", "connect", 0, 0, 1, 0)
+        .stmt("#P", "pop")
+        .bytes()
+    )
+
+    out = max_patch(str(f), empty_kb)
+    dec = next(x for x in out if x.kind == "decompile")
+    text = Path(dec.detail["path"]).read_text()
+
+    assert text.splitlines()[0] == "max v2;"
+    assert "#P newex 10 10 40 9 metro 34;" in text
+    assert "#P comment 12 30 60 9 headtracking on/off;" in text  # the artist's own words
+    assert dec.detail["runtime"] == "max" and dec.detail["tool"] == "max_patch-pmax"
+    # the typed channel phases/causal.py consumes — a finding alone would be silently invisible
+    assert [r.tool for r in empty_kb.decompile_results] == ["max_patch-pmax"]
+    assert empty_kb.decompile_results[0].outdir == dec.detail["outdir"]
+
+
+def test_recovered_source_extension_is_scanned_by_the_causal_pass() -> None:
+    """Regression guard: writing the file is useless if the suffix filter drops it again."""
+    from autopsy.domain.phases.causal import _CAUSAL_EXTS
+
+    assert ".mxt" in _CAUSAL_EXTS
+
+
+def test_pmax_decompile_failure_does_not_cost_the_findings(
+    tmp_path: Path, empty_kb: IntakeReport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read-only drive must not lose the analysis — the decompile is a bonus, not the contract."""
+    import autopsy.static.tools.max_patch as mod
+
+    monkeypatch.setattr(mod, "_write_pmax_source", lambda *_a, **_k: None, raising=True)
+    f = tmp_path / "artwork.NY"
+    f.write_bytes(
+        _Pmax()
+        .stmt("v2")
+        .stmt("#N", "vpatcher", 0, 0, 10, 10)
+        .stmt("#P", "newex", 1, 1, 20, 9, "metro")
+        .stmt("#P", "pop")
+        .bytes()
+    )
+
+    out = max_patch(str(f), empty_kb)
+    assert any(x.kind == "content-type" for x in out)
+    assert not [x for x in out if x.kind == "decompile"]

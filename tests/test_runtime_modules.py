@@ -41,9 +41,9 @@ def _members(root: Path) -> list[tuple[str, str]]:
 # ---------------------------------------------------------------------------
 
 
-def test_catalog_loads_18_modules_plus_fallback() -> None:
+def test_catalog_loads_23_modules_plus_fallback() -> None:
     modules, fallback = load_catalog()
-    assert len(modules) == 21, "the catalog must define exactly the 21 runtime modules"
+    assert len(modules) == 23, "the catalog must define exactly the 23 runtime modules"
     ids = {m.id for m in modules}
     for expected in (
         "director",
@@ -51,6 +51,7 @@ def test_catalog_loads_18_modules_plus_fallback() -> None:
         "authorware",
         "java",
         "quicktime",
+        "dvd_video",
         "vrml_x3d",
         "native_pe",
         "dotnet",

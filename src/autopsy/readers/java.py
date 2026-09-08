@@ -804,6 +804,13 @@ def _harvest_java_chain(target: str, root: Path, obfuscated: bool) -> list[Findi
         out += _jadx_source_to_findings(target, jadx_src)
     disasm = root / "disasm"
     if disasm.exists():
+        # Krakatau writes ``.j`` (JVM bytecode assembly). It is registered as a decompile result and
+        # then skipped by the causal pass's suffix filter — DELIBERATELY: there is no ``.j`` grammar,
+        # so codesem could only regex it, and the same classes are already covered by the JADX
+        # ``.java`` tree above. The disassembly earns its place for the OBFUSCATED case, where JADX
+        # fails and the bytecode is the only reading left; it stays a human/agent artefact rather
+        # than causal-pass input. Stated here because "written, registered, then dropped" otherwise
+        # looks exactly like the accident it is not.
         _dtxt, dn = read_tree_text(disasm, ("*.j",), _JADX_SCAN_CAP)
         out.append(_disasm_finding(target, str(disasm), dn, obfuscated))
     return out

@@ -195,3 +195,55 @@ def test_via_registry_spec(tmp_path: Path, empty_kb: IntakeReport) -> None:
     spec = REGISTRY.get("mac_resource")
     findings = spec(str(target), empty_kb)
     assert any(f.kind == "runtime" for f in findings)
+
+
+def _fork_with(res_type: bytes, body: bytes) -> bytes:
+    """A minimal resource fork holding ONE resource of ``res_type`` with ``body`` as its data."""
+    import struct as _s
+
+    data = _s.pack(">I", len(body)) + body
+    data_offset = 256
+    map_offset = data_offset + len(data)
+    out = bytearray(map_offset + 64)
+    _s.pack_into(">4I", out, 0, data_offset, map_offset, len(data), 64)
+    out[data_offset : data_offset + len(data)] = data
+    _s.pack_into(">HH", out, map_offset + 24, 28, 60)  # typeListOffset, nameListOffset
+    type_list = map_offset + 28
+    _s.pack_into(">H", out, type_list, 0)  # one type (count - 1)
+    out[type_list + 2 : type_list + 6] = res_type
+    _s.pack_into(">HH", out, type_list + 6, 0, 10)  # one resource, refList at +10
+    ref = type_list + 10
+    _s.pack_into(">hH", out, ref, -5000, 0xFFFF)  # id, no name
+    out[ref + 4] = 0
+    _s.pack_into(">BH", out, ref + 5, 0, 0)  # dataOffset = 0 (relative to data_offset)
+    return bytes(out)
+
+
+def test_max_external_architecture_is_read_from_the_opcode_not_the_era(tmp_path: Path) -> None:
+    """A `mAxL`-only external carries its architecture in the first instruction, nowhere else.
+
+    `60 xx` is BRA.S — the short branch an external uses to jump over its own ASCII signature into
+    its entry code. 78 of 80 carriers in one artwork reported arch=unknown because the parser read
+    the type list and stopped there. Max 2.x ran only on 68k, but that is an inference about the
+    era; this is a fact in the bytes.
+    """
+    from autopsy.static.tools.mac_resource import carrier_verdict
+
+    f = tmp_path / "pantilt.rsrc"
+    f.write_bytes(_fork_with(b"mAxL", b"\x60\x0e\x00\x00mAxL" + b"\x00" * 32))
+    verdict = carrier_verdict(str(f))
+    assert verdict is not None
+    assert verdict["arch"] == "68k"
+    assert verdict["kind"] == "max-external"
+
+
+def test_a_maxl_resource_without_68k_code_stays_unknown(tmp_path: Path) -> None:
+    """No opcode, no claim — an external built for another processor must not be called 68k."""
+    from autopsy.static.tools.mac_resource import carrier_verdict
+
+    f = tmp_path / "future.rsrc"
+    f.write_bytes(_fork_with(b"mAxL", b"\x7f\x45\x4c\x46" + b"\x00" * 32))  # not 68k
+    verdict = carrier_verdict(str(f))
+    assert verdict is not None
+    assert verdict["arch"] == "unknown"
+    assert verdict["kind"] == "max-external"

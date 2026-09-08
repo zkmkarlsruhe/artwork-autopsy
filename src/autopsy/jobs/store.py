@@ -260,9 +260,7 @@ class JobStore:
             )
 
     @staticmethod
-    def _claim_guard(
-        owner: str | None, attempt: int | None
-    ) -> tuple[str, dict[str, Any]]:
+    def _claim_guard(owner: str | None, attempt: int | None) -> tuple[str, dict[str, Any]]:
         """Build the ``AND claimed_by = … AND attempt = …`` predicate for a child-side transition.
 
         A child owns its row via a CLAIM IDENTITY (``claimed_by`` + ``attempt``, both set atomically

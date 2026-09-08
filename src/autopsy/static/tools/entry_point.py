@@ -479,6 +479,33 @@ def _from_desktop(root: Path) -> EntryPoint | None:
     return None
 
 
+def _from_dvd_video(root: Path) -> EntryPoint | None:
+    """``VIDEO_TS/VIDEO_TS.IFO`` — the DVD-Video Video Manager (navigation root).
+
+    A DVD-Video work has no PE/manifest — its "entry point" is the VMG IFO the player's
+    navigation VM boots from (first-play PGC → menus/titles). The ``DVDVIDEO-VMG`` magic is as
+    definitive as a PE header: deterministic + authoritative. The ``dvd_ifo`` static tool then
+    decodes the navigation program itself.
+    """
+    ifo = _find_one(root, "VIDEO_TS.IFO")
+    if ifo is None:
+        return None
+    try:
+        with ifo.open("rb") as fh:
+            magic = fh.read(12)
+    except OSError:
+        return None
+    if magic != b"DVDVIDEO-VMG":
+        return None
+    return EntryPoint(
+        path=_rel(root, ifo),
+        kind="dvd-video",
+        authority=Authority.DETERMINISTIC,
+        evidence="VIDEO_TS.IFO with DVDVIDEO-VMG magic — DVD-Video Video Manager (navigation root)",
+        confidence=Confidence.HIGH,
+    )
+
+
 def _from_mac_app(root: Path) -> EntryPoint | None:
     """A classic-Mac APPLICATION (or HyperCard stack) resolved from its resource fork.
 
@@ -769,6 +796,7 @@ def _fallback_largest_executable(root: Path) -> EntryPoint | None:
 #: Deterministic resolvers, in precedence order (DESIGN §4 entry_point row).
 _RESOLVERS = (
     _from_autorun_inf,
+    _from_dvd_video,
     _from_pe,
     _from_elf,
     _from_jar,

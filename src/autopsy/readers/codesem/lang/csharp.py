@@ -334,7 +334,11 @@ def authored(parsed: P.ParsedSource, member: str) -> list[CodeFact]:
                 xmldoc.append((parsed.line(node), clean))
             else:
                 items.append(
-                    (parsed.line(node), clean, AC.classify(clean, is_doc=raw.lstrip().startswith("/**")))
+                    (
+                        parsed.line(node),
+                        clean,
+                        AC.classify(clean, is_doc=raw.lstrip().startswith("/**")),
+                    )
                 )
         for nm, vl in zip(caps.get("attr_name", []), caps.get("attr_val", []), strict=False):
             val = parsed.text(vl).strip()

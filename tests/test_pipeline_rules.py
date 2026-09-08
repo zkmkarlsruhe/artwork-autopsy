@@ -72,3 +72,34 @@ def test_kb_unchanged_breaker() -> None:
     kb.findings  # no-op
     kb.verdict = "changed"
     assert kb_unchanged(fp, kb.fingerprint()) is False
+
+
+def test_done_gate_refuses_when_the_entry_point_is_inside_an_opaque_subtree() -> None:
+    """Two readings of one bundle cannot both hold: the tree holding the entry point is the artwork,
+    or it is a bundled dependency to provision. While that stands unresolved the run is PARTIAL.
+
+    Observed 2026-09-06: scoping collapsed a bundle's whole `lc475` tree — 274 files, the Mac half of
+    a two-machine installation — as "likely a bundled demo/sample", logged the contradiction itself,
+    and this gate returned PASS anyway.
+    """
+    from autopsy.domain.model import OpaqueSubtreeRecord
+
+    kb = _kb()
+    kb.entry_point = EntryPoint(
+        path="lc475/main/PLAY.exe", kind="p", authority=Authority.DETERMINISTIC, evidence="hdr"
+    )
+    kb.layers.guest.dependency_graph = [
+        Dependency(from_="lc475/main/PLAY.exe", needs=["QT"], status="closed")
+    ]
+    assert deterministic_done_gate(kb) is True
+
+    kb.opaque_subtrees.append(
+        OpaqueSubtreeRecord(root="lc475", kind="runtime", label="bundled demo", opaque=True)
+    )
+    assert deterministic_done_gate(kb) is False, "the entry point sits in the collapsed tree"
+
+    # a subtree collapsed ELSEWHERE is normal and must not block the gate
+    kb.opaque_subtrees[0] = OpaqueSubtreeRecord(
+        root="vendor", kind="vendored-libs", label="libs", opaque=True
+    )
+    assert deterministic_done_gate(kb) is True

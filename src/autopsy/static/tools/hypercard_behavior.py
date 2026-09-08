@@ -79,23 +79,56 @@ _GO_REL_RE = re.compile(
     re.I,
 )
 #: ``push [this] card`` / ``pop card`` — the recent-card stack (Back button plumbing).
-_PUSHPOP_RE = re.compile(r"\b(?P<verb>push|pop)\s+(?:this\s+|recent\s+)?(?:card|cd|background|bkgnd)\b", re.I)
+_PUSHPOP_RE = re.compile(
+    r"\b(?P<verb>push|pop)\s+(?:this\s+|recent\s+)?(?:card|cd|background|bkgnd)\b", re.I
+)
 #: ``visual [effect] <name>`` — a card-transition effect (part of the stack's flow feel).
 _VISUAL_RE = re.compile(r"\bvisual(?:\s+effect)?\b", re.I)
 
 #: Handler definitions ``on <message>`` at line start — the event/lifecycle surface.
 _HANDLER_DEF_RE = re.compile(r"^[ \t]*on[ \t]+(?P<h>[A-Za-z_][A-Za-z0-9_]*)", re.M)
 _INTERACTION_EVENTS = {
-    "mouseup", "mousedown", "mousestilldown", "mouseenter", "mouseleave", "mousewithin",
-    "mousedoubleclick", "keydown", "keyup", "returnkey", "enterkey", "tabkey", "functionkey",
-    "controlkey", "arrowkey", "commandkeydown",
+    "mouseup",
+    "mousedown",
+    "mousestilldown",
+    "mouseenter",
+    "mouseleave",
+    "mousewithin",
+    "mousedoubleclick",
+    "keydown",
+    "keyup",
+    "returnkey",
+    "enterkey",
+    "tabkey",
+    "functionkey",
+    "controlkey",
+    "arrowkey",
+    "commandkeydown",
 }
 _LIFECYCLE_EVENTS = {
-    "openstack", "closestack", "suspendstack", "resumestack", "startup", "quit",
-    "openbackground", "closebackground", "newbackground",
-    "opencard", "closecard", "newcard", "deletecard",
-    "openfield", "closefield", "exitfield", "newfield",
-    "idle", "resume", "suspend", "openpalette", "closepalette", "domenu",
+    "openstack",
+    "closestack",
+    "suspendstack",
+    "resumestack",
+    "startup",
+    "quit",
+    "openbackground",
+    "closebackground",
+    "newbackground",
+    "opencard",
+    "closecard",
+    "newcard",
+    "deletecard",
+    "openfield",
+    "closefield",
+    "exitfield",
+    "newfield",
+    "idle",
+    "resume",
+    "suspend",
+    "openpalette",
+    "closepalette",
+    "domenu",
 }
 
 #: Distinctive dialing / comms / network XCMD-XFCN names (word-matched). Kept curated so an ordinary
@@ -114,9 +147,14 @@ _EXTERNAL_PATS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bclose\s+file\b", re.I), "close file"),
     (re.compile(r"^[ \t]*do\b(?![A-Za-z0-9_])", re.I | re.M), "do (runtime HyperTalk eval)"),
     (re.compile(r"\bopen\s+application\b", re.I), "open application"),
-    (re.compile(r"""\bopen\s+["'][^"']+["']\s+with\s+["'][^"']+["']""", re.I),
-     "open … with … (hand a document to an app)"),
-    (re.compile(r"\bstart\s+using\s+stack\b", re.I), "start using stack (loads another stack's scripts)"),
+    (
+        re.compile(r"""\bopen\s+["'][^"']+["']\s+with\s+["'][^"']+["']""", re.I),
+        "open … with … (hand a document to an app)",
+    ),
+    (
+        re.compile(r"\bstart\s+using\s+stack\b", re.I),
+        "start using stack (loads another stack's scripts)",
+    ),
     (re.compile(r"\bXFCN\b|\bXCMD\b", re.I), "XCMD/XFCN external-code call"),
 )
 
@@ -124,8 +162,10 @@ _EXTERNAL_PATS: tuple[tuple[re.Pattern[str], str], ...] = (
 _PLAY_RE = re.compile(r"""\bplay\b\s+(?:(?P<kw>movie|stop)\b|["'](?P<snd>[^"']+)["'])""", re.I)
 _MEDIA_PATS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^[ \t]*beep\b", re.I | re.M), "beep (system alert sound)"),
-    (re.compile(r"\b(QTMovie|MoviePlayer|PlayMovie|QuickTime|QTVR)\b", re.I),
-     "QuickTime XCMD (plays an external movie)"),
+    (
+        re.compile(r"\b(QTMovie|MoviePlayer|PlayMovie|QuickTime|QTVR)\b", re.I),
+        "QuickTime XCMD (plays an external movie)",
+    ),
     (re.compile(r"\bpicture\b", re.I), "picture (shows an external image window)"),
 )
 
@@ -215,41 +255,73 @@ def hypertalk_behaviors(source: str, member: str) -> list[Finding]:
         detail: dict[str, object] = {"behavior_kind": behavior_kind}
         if extra:
             detail.update(extra)
-        findings.append(Finding(
-            kind="behavior", layer=Layer.GUEST, target_path=member, confidence=confidence,
-            source_tool=_SRC, evidence=evidence or f"HyperTalk in {member}",
-            summary=summary, detail=detail,
-        ))
+        findings.append(
+            Finding(
+                kind="behavior",
+                layer=Layer.GUEST,
+                target_path=member,
+                confidence=confidence,
+                source_tool=_SRC,
+                evidence=evidence or f"HyperTalk in {member}",
+                summary=summary,
+                detail=detail,
+            )
+        )
 
     def _emit_fetch(host: str, mech: str, url: str, evidence: str) -> None:
         key = ("fetch-mechanism", host)
         if key in seen or len(findings) >= _MAX_FINDINGS:
             return
         seen.add(key)
-        findings.append(Finding(
-            kind="fetch-mechanism", layer=Layer.NETWORK, target_path=member,
-            confidence=Confidence.HIGH, source_tool=_SRC,
-            evidence=evidence or f"{mech} {url}",
-            summary=f"Reaches {host} at runtime via {mech} (HyperTalk).",
-            detail={"host": host, "mechanism": mech, "tool": "hypercard_behavior"},
-        ))
+        findings.append(
+            Finding(
+                kind="fetch-mechanism",
+                layer=Layer.NETWORK,
+                target_path=member,
+                confidence=Confidence.HIGH,
+                source_tool=_SRC,
+                evidence=evidence or f"{mech} {url}",
+                summary=f"Reaches {host} at runtime via {mech} (HyperTalk).",
+                detail={"host": host, "mechanism": mech, "tool": "hypercard_behavior"},
+            )
+        )
 
     # 1) Navigation — the card-to-card flow that defines the stack.
     for m in _GO_NAMED_RE.finditer(source):
         what = m.group("what").lower()
         name = m.group("name")
-        target = "stack" if what == "stack" else "background" if what in ("background", "bkgnd", "bkgd", "bg") else "card"
-        _emit("navigation", f'navigation: go to {target} "{name}"',
-              extra={"ref": name}, evidence=_line_at(source, m.start())[:200])
+        target = (
+            "stack"
+            if what == "stack"
+            else "background"
+            if what in ("background", "bkgnd", "bkgd", "bg")
+            else "card"
+        )
+        _emit(
+            "navigation",
+            f'navigation: go to {target} "{name}"',
+            extra={"ref": name},
+            evidence=_line_at(source, m.start())[:200],
+        )
     for m in _GO_REL_RE.finditer(source):
-        _emit("navigation", f"navigation: go {m.group('dir').lower()}",
-              evidence=_line_at(source, m.start())[:200])
+        _emit(
+            "navigation",
+            f"navigation: go {m.group('dir').lower()}",
+            evidence=_line_at(source, m.start())[:200],
+        )
     for m in _PUSHPOP_RE.finditer(source):
-        _emit("navigation", f"navigation: {m.group('verb').lower()} card (recent-card stack)",
-              evidence=_line_at(source, m.start())[:200])
+        _emit(
+            "navigation",
+            f"navigation: {m.group('verb').lower()} card (recent-card stack)",
+            evidence=_line_at(source, m.start())[:200],
+        )
     for m in _VISUAL_RE.finditer(source):
-        _emit("navigation", "navigation: visual effect (card transition)",
-              confidence=Confidence.MEDIUM, evidence=_line_at(source, m.start())[:200])
+        _emit(
+            "navigation",
+            "navigation: visual effect (card transition)",
+            confidence=Confidence.MEDIUM,
+            evidence=_line_at(source, m.start())[:200],
+        )
 
     # 2) Net — literal URLs (+ a fetch host) and dialing/comms XCMDs.
     for m in _URL_RE.finditer(source):
@@ -268,14 +340,21 @@ def hypertalk_behaviors(source: str, member: str) -> list[Finding]:
             _emit_fetch(host, "open", url, line[:200])
     for m in _NET_XCMD_RE.finditer(source):
         xcmd = m.group(1)
-        _emit("net-navigation", f"net: {xcmd} XCMD (dialing/comms external code)",
-              confidence=Confidence.MEDIUM, evidence=_line_at(source, m.start())[:200])
+        _emit(
+            "net-navigation",
+            f"net: {xcmd} XCMD (dialing/comms external code)",
+            confidence=Confidence.MEDIUM,
+            evidence=_line_at(source, m.start())[:200],
+        )
 
     # 3) External / system reach-out.
     for pat, label in _EXTERNAL_PATS:
         for m in pat.finditer(source):
-            _emit("external-call", f"external/system: {label}",
-                  evidence=_line_at(source, m.start())[:200])
+            _emit(
+                "external-call",
+                f"external/system: {label}",
+                evidence=_line_at(source, m.start())[:200],
+            )
 
     # 4) Event handlers — interaction vs lifecycle (which events drive the work).
     for m in _HANDLER_DEF_RE.finditer(source):
@@ -289,15 +368,27 @@ def hypertalk_behaviors(source: str, member: str) -> list[Finding]:
     # 5) Media / QuickTime control.
     for m in _PLAY_RE.finditer(source):
         if m.group("snd"):
-            _emit("media-control", f'media: play sound "{m.group("snd")}"',
-                  confidence=Confidence.MEDIUM, evidence=_line_at(source, m.start())[:200])
+            _emit(
+                "media-control",
+                f'media: play sound "{m.group("snd")}"',
+                confidence=Confidence.MEDIUM,
+                evidence=_line_at(source, m.start())[:200],
+            )
         else:
-            _emit("media-control", f"media: play {m.group('kw').lower()}",
-                  confidence=Confidence.MEDIUM, evidence=_line_at(source, m.start())[:200])
+            _emit(
+                "media-control",
+                f"media: play {m.group('kw').lower()}",
+                confidence=Confidence.MEDIUM,
+                evidence=_line_at(source, m.start())[:200],
+            )
     for pat, label in _MEDIA_PATS:
         for m in pat.finditer(source):
-            _emit("media-control", f"media: {label}", confidence=Confidence.MEDIUM,
-                  evidence=_line_at(source, m.start())[:200])
+            _emit(
+                "media-control",
+                f"media: {label}",
+                confidence=Confidence.MEDIUM,
+                evidence=_line_at(source, m.start())[:200],
+            )
 
     return findings
 

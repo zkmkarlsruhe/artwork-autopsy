@@ -159,7 +159,10 @@ def test_bind_all_and_broadcast_ips_dropped() -> None:
 def test_trailing_junk_stripped_no_near_dupe() -> None:
     """A raw-string scan glues trailing code punctuation on, producing a near-dupe endpoint
     (…6379804837\\ alongside the clean one). Strip it so both fold to one."""
-    assert clean_url("http://www.x.org/a/article.6379804837\\") == "http://www.x.org/a/article.6379804837"
+    assert (
+        clean_url("http://www.x.org/a/article.6379804837\\")
+        == "http://www.x.org/a/article.6379804837"
+    )
     assert clean_url("http://real.example/p)") == "http://real.example/p"
 
 

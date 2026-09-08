@@ -437,7 +437,16 @@ def authored(parsed: P.ParsedSource, member: str) -> list[CodeFact]:
 
 
 ANALYZERS: dict[str, list[Any]] = {
-    "java": [network, process_exec, reflection, ui_interaction, lifecycle, media, file_io, authored],
+    "java": [
+        network,
+        process_exec,
+        reflection,
+        ui_interaction,
+        lifecycle,
+        media,
+        file_io,
+        authored,
+    ],
 }
 
 __all__ = [

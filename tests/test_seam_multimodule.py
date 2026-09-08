@@ -9,7 +9,9 @@ from autopsy.domain.model import IntakeReport
 
 
 def _comp(bmap, member):
-    bmap.upsert(f"component:{member}", BehaviorNodeKind.COMPONENT, label=member, source_refs=[member])
+    bmap.upsert(
+        f"component:{member}", BehaviorNodeKind.COMPONENT, label=member, source_refs=[member]
+    )
     return f"component:{member}"
 
 
@@ -32,19 +34,32 @@ def test_flash_php_bash_net_welds(empty_kb: IntakeReport) -> None:
     _comp(bmap, "getnews.sh")
 
     # Flash frontend: loads a sub-movie + calls a PHP backend (refs the actionscript module emits).
-    bmap.upsert("behavior:as-load", BehaviorNodeKind.BEHAVIOR,
-                detail={"behavior_kind": "timeline-navigation", "ref": "ticker.swf"})
+    bmap.upsert(
+        "behavior:as-load",
+        BehaviorNodeKind.BEHAVIOR,
+        detail={"behavior_kind": "timeline-navigation", "ref": "ticker.swf"},
+    )
     bmap.link(front, "behavior:as-load", BehaviorRelation.INVOKES)
-    bmap.upsert("behavior:as-net", BehaviorNodeKind.BEHAVIOR,
-                detail={"behavior_kind": "net-navigation", "ref": "rss.php"})
+    bmap.upsert(
+        "behavior:as-net",
+        BehaviorNodeKind.BEHAVIOR,
+        detail={"behavior_kind": "net-navigation", "ref": "rss.php"},
+    )
     bmap.link(front, "behavior:as-net", BehaviorRelation.INVOKES)
     # PHP backend shells out to a bash script.
-    bmap.upsert("behavior:php-exec", BehaviorNodeKind.BEHAVIOR,
-                detail={"behavior_kind": "shells-out", "argv_script": "getnews.sh", "ref": "getnews.sh"})
+    bmap.upsert(
+        "behavior:php-exec",
+        BehaviorNodeKind.BEHAVIOR,
+        detail={"behavior_kind": "shells-out", "argv_script": "getnews.sh", "ref": "getnews.sh"},
+    )
     bmap.link(rss, "behavior:php-exec", BehaviorRelation.INVOKES)
     # bash reaches the net.
-    bmap.upsert("endpoint:nun.ch", BehaviorNodeKind.NETWORK_ENDPOINT, label="nun.ch",
-                detail={"status": "likely-dead"})
+    bmap.upsert(
+        "endpoint:nun.ch",
+        BehaviorNodeKind.NETWORK_ENDPOINT,
+        label="nun.ch",
+        detail={"status": "likely-dead"},
+    )
     bmap.link("component:getnews.sh", "endpoint:nun.ch", BehaviorRelation.TALKS_TO)
 
     link_behavior_map(empty_kb, bmap)

@@ -209,6 +209,50 @@ def supervise(
         log.error("job %s: reconciliation abandoned — stale sweep will recover it", job_id)
 
 
+def _default_store_factory(settings: Settings) -> Callable[[], Any]:
+    return lambda: JobStore(settings.jobstore.database_url)
+
+
+def run_stale_sweeper(
+    settings: Settings,
+    stop: threading.Event,
+    *,
+    store_factory: Callable[[], Any] | None = None,
+) -> None:
+    """Requeue heartbeat-stale jobs forever, on a lane of its own. Returns when ``stop`` is set.
+
+    This CANNOT live in the claim loop: that loop is blocked inside ``supervise`` for as long as a
+    job runs, so the one component able to recover an orphaned job only ran while nothing was
+    running. A job whose runner died — container replaced mid-job, OOM, host reboot — then stayed
+    ``running`` with a dead heartbeat until a lane happened to free up. Observed on the bench:
+    a job orphaned by a container recreate sat untouched for an hour while the next job occupied
+    the only lane; ``stale_after_s`` is 90 seconds.
+
+    Its own store connection: psycopg connections are not shared across threads.
+    """
+    factory = store_factory if store_factory is not None else _default_store_factory(settings)
+    store = factory()
+    # The pool is created lazily; every process path opens it via ensure_schema(). Without this the
+    # sweep raises "the pool is not open yet" on every tick — logged, retried, and never once doing
+    # its job. A test double has no schema to ensure, hence the guard.
+    if hasattr(store, "ensure_schema"):
+        with contextlib.suppress(Exception):
+            store.ensure_schema()
+    try:
+        while not stop.wait(settings.jobstore.poll_interval_s):
+            try:
+                for jid in store.requeue_stale(
+                    stale_after_s=settings.jobstore.stale_after_s,
+                    staging_stale_after_s=settings.jobstore.staging_stale_after_s,
+                ):
+                    log.warning("requeued stale job %s (dead runner)", jid)
+            except Exception as exc:  # a store blip must not end the sweep for the process lifetime
+                log.warning("stale sweep failed (%s) — retrying next tick", exc)
+    finally:
+        with contextlib.suppress(Exception):
+            store.close()
+
+
 def run_runner(settings: Settings, *, once: bool = False) -> int:
     """The claim loop. ``once`` claims at most one job then returns (tests/manual drains)."""
     store = JobStore(settings.jobstore.database_url)
@@ -233,16 +277,29 @@ def run_runner(settings: Settings, *, once: bool = False) -> int:
         settings.jobstore.stale_after_s,
     )
     backoff = settings.jobstore.poll_interval_s
+    # The stale sweep runs on its own thread so an orphaned job is recovered WHILE this lane is busy
+    # supervising another one. ``once`` (tests/manual drains) keeps the sweep inline for determinism.
+    stop_sweeper = threading.Event()
+    sweeper: threading.Thread | None = None
+    if not once:
+        sweeper = threading.Thread(
+            target=run_stale_sweeper,
+            args=(settings, stop_sweeper),
+            name="stale-sweeper",
+            daemon=True,
+        )
+        sweeper.start()
     try:
         while True:
             # A store outage (Postgres restart, network blip) must not kill the lane — the
             # container would flap and any supervised child with it. Back off and retry.
             try:
-                for jid in store.requeue_stale(
-                    stale_after_s=settings.jobstore.stale_after_s,
-                    staging_stale_after_s=settings.jobstore.staging_stale_after_s,
-                ):
-                    log.warning("requeued stale job %s (dead runner)", jid)
+                if once:
+                    for jid in store.requeue_stale(
+                        stale_after_s=settings.jobstore.stale_after_s,
+                        staging_stale_after_s=settings.jobstore.staging_stale_after_s,
+                    ):
+                        log.warning("requeued stale job %s (dead runner)", jid)
                 claimed = store.claim(rid)
             except Exception as exc:
                 log.warning("store unavailable (%s) — retrying in %.0fs", exc, backoff)
@@ -270,4 +327,7 @@ def run_runner(settings: Settings, *, once: bool = False) -> int:
         log.info("runner %s stopping", rid)
         return 0
     finally:
+        stop_sweeper.set()
+        if sweeper is not None:
+            sweeper.join(timeout=5)
         store.close()

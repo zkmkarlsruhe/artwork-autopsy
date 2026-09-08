@@ -39,6 +39,12 @@ _TYPE_CODE = "CODE"  # 68k application code
 _TYPE_CFRG = "cfrg"  # PowerPC code fragment
 _TYPE_STAK = "STAK"  # HyperCard stack
 _CREATOR_WILD = "WILD"  # HyperCard creator code
+#: A Max/MSP EXTERNAL carries its 68k code in ``CCOD``, not ``CODE`` — a plug-in loaded by the Max
+#: application rather than launched by the Finder. Without this the authored externals of a Max
+#: artwork (the objects the artist wrote) all report arch=unknown, which is exactly the file set
+#: whose architecture decides what an emulation has to be.
+_TYPE_CCOD = "CCOD"  # Max external code resource (68k)
+_TYPE_MAXL = "mAxL"  # Max external marker resource (sits beside CCOD)
 
 
 # ---------------------------------------------------------------------------
@@ -67,6 +73,61 @@ def _read_capped(p: Path, cap: int) -> bytes:
 # ---------------------------------------------------------------------------
 # Raw resource fork — the thing every carrier eventually hands us.
 # ---------------------------------------------------------------------------
+
+
+#: 68k instruction shapes that open a code resource. ``4E 56`` is ``LINK A6,#d`` — the classic
+#: 68000 function prologue, first thing in a CCOD body. ``60 xx`` is ``BRA.S`` — a short branch,
+#: which is how an ``mAxL`` external jumps over its own ASCII signature to reach its entry code.
+_M68K_PROLOGUE = b"\x4e\x56"
+_M68K_SHORT_BRANCH = 0x60
+
+
+def _resource_body(data: bytes, want: str, cap: int = 64) -> bytes:
+    """The first ``cap`` bytes of the first resource of type ``want`` — b"" if there is none.
+
+    Reads the resource DATA, not just the type list, because for a Max external the architecture is
+    written in the instruction stream and nowhere else: the type name says "this is external code",
+    the first opcode says which processor it is for.
+    """
+    if len(data) < 16:
+        return b""
+    data_offset, map_offset, _dl, _ml = struct.unpack_from(">4I", data, 0)
+    if map_offset + 28 > len(data):
+        return b""
+    type_list_offset, _n = struct.unpack_from(">HH", data, map_offset + 24)
+    type_list_start = map_offset + type_list_offset
+    if type_list_start + 2 > len(data):
+        return b""
+    (raw_count,) = struct.unpack_from(">H", data, type_list_start)
+    num_types = 0 if raw_count == 0xFFFF else min(raw_count + 1, 4096)
+    for i in range(num_types):
+        entry = type_list_start + 2 + i * 8
+        if entry + 8 > len(data):
+            break
+        if _decode_4cc(data[entry : entry + 4]) != want:
+            continue
+        _count_minus_1, ref_list_offset = struct.unpack_from(">HH", data, entry + 4)
+        ref = type_list_start + ref_list_offset
+        if ref + 12 > len(data):
+            return b""
+        # Reference entry: id(2) nameOffset(2) attrs(1) dataOffset(3) handle(4).
+        (hi, lo) = struct.unpack_from(">BH", data, ref + 5)
+        body = data_offset + (hi << 16 | lo)
+        if body + 4 > len(data):
+            return b""
+        (length,) = struct.unpack_from(">I", data, body)
+        start = body + 4
+        return data[start : start + min(length, cap)]
+    return b""
+
+
+def _m68k_code(body: bytes) -> bool:
+    """Whether a code-resource body starts with 68k instructions."""
+    if len(body) < 6:
+        return False
+    if body[:2] == _M68K_PROLOGUE or body[4:6] == _M68K_PROLOGUE:
+        return True  # LINK A6 at the start, or behind a 4-byte header
+    return body[0] == _M68K_SHORT_BRANCH
 
 
 def _parse_resource_fork(data: bytes) -> list[str]:
@@ -208,7 +269,7 @@ def _analyze(data: bytes) -> dict[str, object]:
                 result["note"] = f"no recognized classic-Mac carrier magic ({exc})"
     except (ValueError, struct.error, IndexError) as exc:  # belt-and-braces — never raise out
         result["note"] = f"mac_resource: unexpected parse error ({exc})"
-    _derive_verdict(result)
+    _derive_verdict(result, data)
     return result
 
 
@@ -235,19 +296,31 @@ def carrier_verdict(path: str) -> dict[str, object] | None:
     return result
 
 
-def _derive_verdict(result: dict[str, object]) -> None:
+def _derive_verdict(result: dict[str, object], fork: bytes = b"") -> None:
     types = result.get("resource_types") or []
     assert isinstance(types, list)
     has_cfrg = _TYPE_CFRG in types
     has_code = _TYPE_CODE in types
     has_stak = _TYPE_STAK in types
+    has_ccod = _TYPE_CCOD in types
 
     if has_cfrg:
         result["arch"] = "ppc"
-    elif has_code:
+    elif has_code or has_ccod:
+        result["arch"] = "68k"
+    elif _TYPE_MAXL in types and _m68k_code(_resource_body(fork, _TYPE_MAXL)):
+        # A Max external whose code lives in `mAxL` alone (no CCOD): the architecture is not in the
+        # type name, it is in the first instruction. `60 xx` is BRA.S, the short branch an external
+        # uses to jump over its own ASCII signature into its entry code — 68k, read off the opcode
+        # rather than inferred from the era. 78 of 80 carriers in one artwork sat at arch=unknown
+        # because nobody looked past the type list.
         result["arch"] = "68k"
 
-    if has_stak or result.get("creator_code") == _CREATOR_WILD:
+    if has_ccod or _TYPE_MAXL in types:
+        # A Max external is a DEPENDENCY of a patch, not something a user launches — naming it as
+        # such keeps it out of the entry-point candidates and tells the revival what to install.
+        result["kind"] = "max-external"
+    elif has_stak or result.get("creator_code") == _CREATOR_WILD:
         result["kind"] = "hypercard"
     elif result.get("type_code") == "APPL":
         result["kind"] = "application"

@@ -230,3 +230,26 @@ to `docker-compose.yml`, expose it in `SidecarSettings`, and bind it in
 - [ ] (If a side-car) `docker/<runtime>-deep-read.Dockerfile` + compose wiring + settings + routing.
 - [ ] Tests added (detection/dispatch; deep-reader degrade path if applicable).
 - [ ] `make check` green (ruff + mypy(domain) + import-ban + tests).
+
+## Before you write a parser: check whether it already exists
+
+A file-format walker is the most tempting thing to hand-write and the most likely to already exist.
+Search PyPI and GitHub **before** building one, and record the decision in the module docstring.
+
+- `amiga_hunk` parses the container with **amitools** (maintained, dependency-free, knows more block
+  types than our hand-rolled walk did) and keeps only the conservation question as our code: which
+  `*.library` / `*.device` the program opens at run time.
+- `amiga_icon` deliberately does NOT use `amigainfo`: it would pull in Pillow to read 78 header bytes
+  plus a bitmap length. A dependency has to earn its seam.
+- `amiga_iff` is our own because no usable IFF/ILBM package exists on PyPI.
+
+The rule: **the library owns the container, we own the judgement.** Parsing BMHD is a solved problem;
+deciding that `hires+lace` at 736×482 means NTSC overscan and is identity-defining is ours.
+
+**Open task:** the tools written before this rule (`quicktime`, `director_cast`, `nes_rom`,
+`hypercard_behavior`, `java_fingerprint`, `mac_resource`, `dvd_ifo`, `amiga_iff`) have not been
+audited against it. When you touch one, check it.
+
+When a format turns out to be genuinely undocumented, write the description down under
+`docs/formats/` so the next collection does not have to rediscover it — see
+`docs/formats/max-pmax-binary-patcher.md`.

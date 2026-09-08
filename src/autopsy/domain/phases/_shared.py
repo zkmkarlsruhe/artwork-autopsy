@@ -40,6 +40,41 @@ def _unpacked_members(workspace: Path) -> list[str]:
     ]
 
 
+#: Sidecar suffixes an HFS extraction writes beside a classic-Mac file whose content lives in the
+#: RESOURCE fork. Order matters only for determinism; a member carries at most one of them.
+_FORK_SIDECARS = (".rsrc", ".bin", ".as")
+
+
+def deep_read_carrier(abspath: str) -> str:
+    """The file that actually CARRIES the content for ``abspath`` — usually itself.
+
+    A classic-Mac program keeps its code in the resource fork, so an HFS extraction writes the data
+    fork as a ZERO-byte file with the whole program in a ``.rsrc`` sidecar beside it. The deep-read
+    seam resolved the member path literally and handed a decompiler an empty file: every routing
+    decision was correct, the content scan found nothing in nothing, and the reader returned an
+    empty list. Observed on Border Patrol, where that empty file is the ENTRY POINT
+    (``MAXplay 3.0`` = 0 bytes, ``MAXplay 3.0.rsrc`` = 589 KB) — the report named the entry point
+    and then deep-read nothing at all, silently, until the coverage guard called it out.
+
+    Only an EMPTY data fork redirects: a file with bytes of its own is read as itself, and the
+    sidecar is a member in its own right that the static tools read separately.
+    """
+    p = Path(abspath)
+    try:
+        if p.is_file() and p.stat().st_size > 0:
+            return abspath
+    except OSError:
+        return abspath
+    for suffix in _FORK_SIDECARS:
+        fork = p.with_name(p.name + suffix)
+        try:
+            if fork.is_file() and fork.stat().st_size > 0:
+                return str(fork)
+        except OSError:
+            continue
+    return abspath
+
+
 def _member_target(workspace: Path, rel: str) -> str:
     """ABSOLUTE path of an unpacked member ``rel`` (so ``_run_static_tools`` never re-prefixes it).
 

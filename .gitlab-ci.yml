@@ -29,6 +29,10 @@ check:
     # dependency-solve gate — a pyproject bump that leaves poetry.lock stale fails HERE, not at deploy
     - poetry check --lock
     - poetry install --no-interaction --extras drive
+    # The drive tests importorskip vmctl_core, so a broken optional install (e.g. the lock's
+    # directory path drifting from pyproject's) would SKIP them instead of failing. Assert the
+    # extra really installed.
+    - poetry run python -c "import vmctl_core"
     # framework-isolation seams + the existing gates
     - poetry run python scripts/check_import_ban.py
     - poetry run ruff check src tests

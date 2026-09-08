@@ -16,6 +16,19 @@ from autopsy.domain.model import Finding, IntakeReport, KBBundle, KBDoc, Layer
 from autopsy.domain.runtime_graph import NodeRole, RunGraph
 from autopsy.textutil import readable_text
 
+#: Disclosure carried by every report. A conservator weighing a finding about their collection has
+#: to know how the instrument was made — stating it only in the repository README would reach the
+#: people who read code, not the people who read verdicts. Kept short here; the long form (why this
+#: way, and what the design does about the risk) lives in the README and on the project site.
+AI_BUILT_NOTE = (
+    "> **How this tool was built:** the analysis software behind this report was written by AI "
+    "agents, directed by a conservator, because the alternative was no tool at all — media-art "
+    "conservation has an enormous surface and a tiny workforce. Findings are extracted "
+    "deterministically and carry their evidence, so every claim here can be checked against the "
+    "artwork itself. Treat this report as a starting point for conservation work, never as a "
+    "verdict."
+)
+
 
 def _overview_md(kb: IntakeReport) -> str:
     ep = kb.entry_point
@@ -29,7 +42,8 @@ def _overview_md(kb: IntakeReport) -> str:
         f"**Verdict:** {kb.verdict or '_pending_'}\n\n"
         f"**Work kind:** {kb.work_kind or '_unknown_'}\n\n"
         f"**Status:** {kb.status} · **Confidence:** {kb.confidence}\n\n"
-        f"{ep_line}\n"
+        f"{ep_line}\n\n"
+        f"{AI_BUILT_NOTE}\n"
     )
 
 
