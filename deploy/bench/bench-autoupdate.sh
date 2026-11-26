@@ -125,7 +125,8 @@ run_update() {
 install_self() {
   local dir; dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   sudo install -m 0755 "${BASH_SOURCE[0]}" "$INSTALL_PATH"
-  sudo install -m 0644 "$dir/bench-autoupdate.service" /etc/systemd/system/bench-autoupdate.service
+  sed "s/@BENCH_USER@/$(id -un)/" "$dir/bench-autoupdate.service" |
+    sudo install -m 0644 /dev/stdin /etc/systemd/system/bench-autoupdate.service
   # No timer: the service is a MANUAL one-shot. Remove any timer a prior install left enabled so a
   # re-install can't resurrect the 5-min mirror that cancelled in-flight jobs.
   sudo systemctl disable --now bench-autoupdate.timer 2>/dev/null || true

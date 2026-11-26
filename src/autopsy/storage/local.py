@@ -1,7 +1,7 @@
 """Local-filesystem ``Storage`` adapter (DESIGN §2.1 default; the degrade-to-disk path).
 
 Implements the ``Storage`` port over ``state/jobs/<id>/`` (configurable root). Inputs, the
-unpacked workspace, and artifacts all live here when no S3 is configured.
+unpacked workspace, and artifacts all live here (S3 is not implemented yet; see storage/__init__.py).
 """
 
 from __future__ import annotations

@@ -1,12 +1,12 @@
 [
  {
-  "question": "Quesa.framework functionality — 3 opaque files bundled with HyperStudio 5 Legacy Player.app; dependency graph shows it as '<EXTERNAL>' with no further resolution",
+  "question": "Quesa.framework functionality — 3 opaque files bundled with Player.app; dependency graph shows it as '<EXTERNAL>' with no further resolution",
   "why_it_matters": "",
   "next_lead": "",
   "status": "answered",
   "answered_by": [
-   "unpacked:WORKCD.iso.unpacked/HyperStudio 5 Legacy Player.app/Contents/Frameworks/Quesa.framework/Versions/A/Resources/Info.plist:8-14",
-   "unpacked:WORKCD.iso.unpacked/HyperStudio 5 Legacy Player.app/Contents/Frameworks/Quesa.framework/Versions/A/Resources/Info.plist: Quesa is open-source QuickDraw 3D API implementation"
+   "unpacked:disc.iso.unpacked/Player.app/Contents/Frameworks/Quesa.framework/Versions/A/Resources/Info.plist:8-14",
+   "unpacked:disc.iso.unpacked/Player.app/Contents/Frameworks/Quesa.framework/Versions/A/Resources/Info.plist: Quesa is open-source QuickDraw 3D API implementation"
   ]
  },
  {
@@ -15,8 +15,8 @@
   "next_lead": "",
   "status": "answered",
   "answered_by": [
-   "unpacked:WORKCD.iso.unpacked/HyperStudio 5 Legacy Player.app/Contents/Resources/English.lproj/About.nib/objects.xib:1-33",
-   "unpacked:WORKCD.iso.unpacked/HyperStudio 5 Legacy Player.app/Contents/Resources/English.lproj/About.nib/objects.xib: Standard Mac OS X Interface Builder UI definition files for player dialogs"
+   "unpacked:disc.iso.unpacked/Player.app/Contents/Resources/English.lproj/About.nib/objects.xib:1-33",
+   "unpacked:disc.iso.unpacked/Player.app/Contents/Resources/English.lproj/About.nib/objects.xib: Standard Mac OS X Interface Builder UI definition files for player dialogs"
   ]
  },
  {
@@ -25,8 +25,8 @@
   "next_lead": "",
   "status": "answered",
   "answered_by": [
-   "shipped documentation WORKCD.iso.unpacked/Read Me.pdf: \"To enter the work, double-click on the icon \"HOME STACK\".\"",
-   "shipped documentation WORKCD.iso.unpacked/Read Me.pdf: publisher authority identifies HOME STACK as entry"
+   "shipped documentation disc.iso.unpacked/Read Me.pdf: \"To enter the work, double-click on the icon \"HOME STACK\".\"",
+   "shipped documentation disc.iso.unpacked/Read Me.pdf: publisher authority identifies HOME STACK as entry"
   ]
  },
  {
@@ -35,10 +35,10 @@
   "next_lead": "",
   "status": "answered",
   "answered_by": [
-   "unpacked:WORKCD.iso.unpacked/Read Me.pdf: SYSTEM REQUIREMENTS states OS X 10.4.11+",
-   "unpacked:WORKCD.iso.unpacked/HyperStudio 5 Legacy Player.app/Contents/Info.plist: LSRequiresCarbon=true, CFBundlePackageType=APPL",
-   "unpacked:WORKCD.iso.unpacked/Read Me.pdf: SYSTEM REQUIREMENTS OS X 10.4.11+",
-   "unpacked:WORKCD.iso.unpacked/HyperStudio 5 Legacy Player.app/Contents/Info.plist: Carbon-based Mac OS X application that loads Classic-format stacks"
+   "unpacked:disc.iso.unpacked/Read Me.pdf: SYSTEM REQUIREMENTS states OS X 10.4.11+",
+   "unpacked:disc.iso.unpacked/Player.app/Contents/Info.plist: LSRequiresCarbon=true, CFBundlePackageType=APPL",
+   "unpacked:disc.iso.unpacked/Read Me.pdf: SYSTEM REQUIREMENTS OS X 10.4.11+",
+   "unpacked:disc.iso.unpacked/Player.app/Contents/Info.plist: Carbon-based Mac OS X application that loads Classic-format stacks"
   ]
  },
  {

@@ -7,7 +7,7 @@ committed (ship ``.env.example`` + ``config.toml.example``).
 Nested settings use the ``AUTOPSY_`` prefix + ``__`` delimiter, e.g.::
 
     AUTOPSY_LLM__BASE_URL=http://litellm:4000/v1
-    AUTOPSY_STORAGE__BACKEND=s3
+    AUTOPSY_STORAGE__BACKEND=drive
     AUTOPSY_WEB_UI__ENABLED=false
 """
 
@@ -87,7 +87,7 @@ class LLMSettings(BaseModel):
 
 
 class StorageSettings(BaseModel):
-    """Pluggable storage (DESIGN §2.1): local disk default, S3/MinIO when configured."""
+    """Pluggable storage (DESIGN §2.1): local disk default, or a vmctl artwork drive; S3 not implemented yet."""
 
     backend: Literal["local", "s3", "drive"] = "local"
     # local: <root>/jobs/<id>/ · drive: <root> is a drives root holding one
@@ -98,7 +98,7 @@ class StorageSettings(BaseModel):
     # read whole into RAM (OOM the API). 0 disables the cap. Default 16 GiB (an artwork bundle is
     # large, but not unbounded).
     max_upload_bytes: int = 16 * 1024**3
-    # s3 / minio (used only when backend == 's3')
+    # s3 / minio: reserved for a future backend; backend == 's3' raises NotImplementedError today
     endpoint: str | None = None
     bucket: str | None = None
     access_key: str | None = None

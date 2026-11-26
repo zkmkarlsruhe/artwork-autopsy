@@ -3,16 +3,16 @@
 # bench to current origin/main and rebuilds the fleet. There is no .timer on purpose (a recurring
 # mirror recreated the fleet mid-run and cancelled in-flight analysis jobs).
 Description=artwork-autopsy bench updater (manual: mirror origin/main, rebuild fleet)
-Documentation=file:///home/scharc/vmctl/artwork-autopsy/docs/bench-autoupdate.md
+Documentation=https://git.zkm.de/MuTech/conservation/vmctl/artwork-autopsy/-/blob/main/docs/bench-autoupdate.md
 Wants=network-online.target docker.service
 After=network-online.target docker.service
 
 [Service]
 Type=oneshot
-# Run as the repo owner so git resets + docker builds leave files scharc-owned (scharc is in the
-# docker group and has passwordless sudo, which install_self needs).
-User=scharc
-Environment=HOME=/home/scharc
+# Run as the repo owner so git resets + docker builds leave files owned by that user (it is in
+# the docker group and has passwordless sudo, which install_self needs). install_self replaces
+# @BENCH_USER@ with the user running the install.
+User=@BENCH_USER@
 ExecStart=/usr/local/bin/bench-autoupdate.sh --now
 # A cold build of all deep-read side-cars can take a while; don't let systemd kill it.
 TimeoutStartSec=1800

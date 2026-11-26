@@ -25,7 +25,7 @@ Date: 2026-09-08.
 ## What the measurements showed
 
 **`mac_resource` vs `rsrcfork`.** Type for type identical on three real files: `MAXplay 3.0.rsrc`
-47/47, `VNSII.rsrc` 13/13, `pantilt.rsrc` 1/1 — same bytes, same MacRoman decoding, including the
+47/47 and two of a work's own externals, 13/13 and 1/1 — same bytes, same MacRoman decoding, including the
 work's own `VNS ` and `VNS∂` resources. A first comparison appeared to show a difference (`VNS¶` vs
 `VNS∂`); that was my comparison script decoding as latin-1, not either parser. `rsrcfork` is the
 better-documented implementation and worth remembering if the fork handling ever gets harder, but

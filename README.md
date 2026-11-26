@@ -88,7 +88,8 @@ poetry run autopsy analyze --no-llm examples/sample-netart.zip
 That runs the unpack + format/dependency/runtime detection + run-graph locally and prints the
 structured facts — the same static core the agent builds on, without the AI analyst.
 
-The LLM endpoint, storage (local disk or S3/MinIO), and the side-car tools are all **config seams**
+The LLM endpoint, storage (local disk, or a vmctl artwork drive via the `drive` extra; S3/MinIO is
+not implemented yet), and the side-car tools are all **config seams**
 (`.env` / `config.toml`) — see [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full knobs and for
 running the decompiler side-cars. State (the Postgres job store + `/state` artifacts) lives in
 **named Docker volumes that persist across `up`/`down`** — to start clean, `docker compose down -v`.
@@ -190,8 +191,8 @@ is understood.** Facts accumulate on the graph; the LLM judges, it never extract
 - **Async** — a **Postgres job store** with subprocess-per-job runners; each job runs isolated in
   its own child process, with heartbeat liveness and live progress events. Scale = more runner
   replicas.
-- **Pluggable seams** — LiteLLM endpoint (standalone *or* a fleet gateway), object storage
-  (S3/MinIO, degrades to local disk), all flipped by config.
+- **Pluggable seams** — LiteLLM endpoint (standalone *or* a fleet gateway), storage (local disk
+  or a vmctl artwork drive; an S3/MinIO backend is not implemented yet), all flipped by config.
 - **Tiered models** — a fast tier for the quick-pass/classify orientation and a dedicated **agent
   tier** for the analyst investigator, named by alias (`analysis/fast` · `analysis/think`), never
   a raw model id.

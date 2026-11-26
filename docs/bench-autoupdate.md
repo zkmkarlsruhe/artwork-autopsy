@@ -1,7 +1,7 @@
 # Bench auto-updater
 
 `deploy/bench/bench-autoupdate.sh` keeps the artwork-autopsy **dev bench** (the throwaway
-64-core/128G VM, `ssh scharc@192.168.233.207`) tracking `origin/main` and rebuilds the docker
+64-core/128G VM, `ssh <user>@<bench-host>`) tracking `origin/main` and rebuilds the docker
 fleet automatically. It replaces the hand-run "fetch, reset, rsync vmctl-core, compose build,
 compose up" ritual.
 

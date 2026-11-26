@@ -8,8 +8,9 @@ replacement: POST the artifact BYTES to a stateless HTTP side-car, get its outpu
 tar, and extract it into the SAME ``analysis_root`` path the harvest already reads — so the harvest
 functions are unchanged and the fleet-vs-CLI parity bug is gone.
 
-Inline transport only for now (bytes in the request body, tar in the response). The S3 backend (POST
-an ``s3_key`` the side-car pulls, for large artifacts) lands with the ``build_storage`` s3 wiring.
+Inline transport only (bytes in the request body, tar in the response). An S3 transport (POST an
+``s3_key`` the side-car pulls, for large artifacts) needs the S3 storage backend, which is not
+implemented yet.
 
 Imports NO ``pydantic_ai`` (charter rule #1); lives in ``reason/`` (the RE layer).
 """
@@ -35,7 +36,7 @@ _log = logging.getLogger(__name__)
 # buffers whole bodies in RAM (inline transport by design — see module docstring), so without
 # a ceiling a huge artifact or a runaway side-car response OOMs the worker. Oversize raises
 # ValueError, which every reader's existing degrade-to-flagged-note guard absorbs. Generous:
-# real decompile targets are tens of MB; the S3 backend is the path for anything bigger.
+# real decompile targets are tens of MB; anything bigger needs a higher AUTOPSY_SIDECAR_MAX_BYTES.
 _MAX_XFER_BYTES = int(os.environ.get("AUTOPSY_SIDECAR_MAX_BYTES", str(512 * 1024 * 1024)))
 
 
@@ -104,7 +105,7 @@ async def decompile(
         if tree_bytes > _MAX_XFER_BYTES:
             raise ValueError(
                 f"side-car upload of {tp.name} refused: directory tree is {tree_bytes} bytes "
-                f"(cap {_MAX_XFER_BYTES}; raise AUTOPSY_SIDECAR_MAX_BYTES or use the S3 backend)"
+                f"(cap {_MAX_XFER_BYTES}; raise AUTOPSY_SIDECAR_MAX_BYTES)"
             )
         body = io.BytesIO()
         with tarfile.open(fileobj=body, mode="w") as tar:
@@ -116,14 +117,14 @@ async def decompile(
         if len(upload) > _MAX_XFER_BYTES:
             raise ValueError(
                 f"side-car upload of {tp.name} refused: serialized tar is {len(upload)} bytes "
-                f"(cap {_MAX_XFER_BYTES}; raise AUTOPSY_SIDECAR_MAX_BYTES or use the S3 backend)"
+                f"(cap {_MAX_XFER_BYTES}; raise AUTOPSY_SIDECAR_MAX_BYTES)"
             )
     else:
         file_bytes = tp.stat().st_size
         if file_bytes > _MAX_XFER_BYTES:
             raise ValueError(
                 f"side-car upload of {tp.name} refused: artifact is {file_bytes} bytes "
-                f"(cap {_MAX_XFER_BYTES}; raise AUTOPSY_SIDECAR_MAX_BYTES or use the S3 backend)"
+                f"(cap {_MAX_XFER_BYTES}; raise AUTOPSY_SIDECAR_MAX_BYTES)"
             )
         upload = tp.read_bytes()
     async with (

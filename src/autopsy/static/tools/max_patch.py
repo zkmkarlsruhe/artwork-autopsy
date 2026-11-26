@@ -707,7 +707,7 @@ def _hardware_findings(target: str, name: str, state: dict) -> list[Finding]:
     """One ``hardware`` finding per catalogued device or bus the patch's objects drive.
 
     ``notein``/``noteout`` mean a MIDI interface on the serial port; an artist's own object named in
-    the catalog (``pantilt``, ``VNSII``) names its device directly.
+    the catalog (e.g. ``myexternal``) names its device directly.
     """
     classes = {str(c).lower() for c in state["classes"]}
     cat = catalog()

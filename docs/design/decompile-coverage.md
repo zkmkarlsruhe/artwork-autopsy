@@ -365,7 +365,7 @@ source.
   were not started; §3 is read from the readers' persistence and Finding code, not from observed
   output trees. The `.ls`/`.as`/`.java`/`.cs` claims rest on the readers' own glob patterns
   (`director.py:771`, `flash.py:169`, `java.py:787`, `dotnet.py:277`, `unity.py:421`).
-- **No corpus.** `/x/coding/01-zkm/vmctl/test-corpus/` is absent from this machine, so nothing in
+- **No corpus.** `<workspace>/vmctl/test-corpus/` is absent from this machine, so nothing in
   category 2 was tried against a real artwork. Specifically: `dvdunauthor` was proven to *run* but
   its output on a real disc was not seen; `ghidra-amiga` was not installed; `webcrack`/`wakaru` were
   not installed.

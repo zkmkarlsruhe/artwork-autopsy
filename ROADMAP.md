@@ -44,7 +44,9 @@ characterization that hands a human a runbook.
 - **Per-runtime deep readers** — decompiled sources persisted onto the drive for the analyst:
   Director/**Lingo** (ProjectorRays deep read), .NET (ilspycmd source tree), Flash (FFDec
   export), Unity (AssetRipper export), Java (JADX/CFR), HyperCard (full HyperTalk scripts),
-  Ghidra (pyghidra-mcp) for native PE.
+  HyperStudio (stack walk), Amiga (m68k HUNK via the Ghidra side-car), server/script source
+  (`source_code` + `codesem`), Ghidra (pyghidra-mcp) for native PE/ELF/Mach-O, and the
+  `content_scan` fallback for everything else.
 - **The analyst** — the agentic investigator
   ([`docs/design/agentic-investigation-design.md`](docs/design/agentic-investigation-design.md)):
   one pydantic-ai tool loop on a dedicated AGENT tier (navigation + graph + extraction tools, no

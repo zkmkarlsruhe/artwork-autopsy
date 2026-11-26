@@ -7,7 +7,7 @@ agentic-analyst goal is reached (the accepted design is `agentic-investigation-d
 
 ## 1. Why replace the engine (evidence, not taste)
 
-Live testing (2026-07-19, the CYF corpus on the vmctl-lab stack) hit every failure mode of the
+Live testing (2026-07-19, the CYF corpus on the lab host stack) hit every failure mode of the
 taskiq + `RedisStreamBroker` design in one afternoon:
 
 - **Worker self-kill under load.** The static pass is CPU-bound for minutes-to-hours; a starved

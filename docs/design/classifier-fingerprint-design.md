@@ -1,6 +1,6 @@
 # Classifier + Fingerprinting Layer — Design
 
-**For:** `artwork-autopsy` (born-digital-art analysis service) · `/x/coding/01-zkm/vmctl/artwork-autopsy`
+**For:** `artwork-autopsy` (born-digital-art analysis service) · `<workspace>/vmctl/artwork-autopsy`
 **Status:** design / research · **Date:** 2026-06-24
 **Scope:** redesign the file-type **classification** + **fingerprinting** layer (DESIGN §4 tool set,
 STRUCTURAL_LOOP, `domain/graph.py`). READ-ONLY pass over the repo; this is a plan, not an edit.

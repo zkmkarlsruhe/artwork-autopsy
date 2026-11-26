@@ -13,7 +13,7 @@ Published here so other collections can reuse it; contributions of corrections a
 The patch IS the artwork: object graph, state machine, the names the artist chose. In a 1994
 surveillance installation the state vocabulary — `idle`, `scanning`, `choosing`, `target`, `locked`,
 `firing`, `verifying`, `hit`, `lost`, `zeroing` — is readable directly from the token stream, as are
-the authored externals (`VNSII`, `headtracker`, `pantilt`, `limit`) the piece cannot run without.
+the four authored externals the piece cannot run without.
 
 ## Identification
 

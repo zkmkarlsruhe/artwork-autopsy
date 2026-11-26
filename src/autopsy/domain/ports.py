@@ -323,7 +323,7 @@ class DeepReader(Protocol):
 
 
 # ---------------------------------------------------------------------------
-# Storage — input/artifact bytes seam (charter: local fs / S3, flip in config)
+# Storage — input/artifact bytes seam (charter: local fs / drive today, S3 planned, flip in config)
 # ---------------------------------------------------------------------------
 
 
@@ -331,7 +331,7 @@ class DeepReader(Protocol):
 class Storage(Protocol):
     """Where inputs, the unpacked workspace, and artifacts live (DESIGN §2.1 object-storage seam).
 
-    Local disk by default; S3/MinIO when configured (degrade to disk gracefully). The domain
+    Local disk by default, or a vmctl artwork drive; an S3/MinIO adapter is not implemented yet. The domain
     composes artifacts as bytes/objects and writes them THROUGH this port — it never touches a
     filesystem or boto3 directly.
     """
@@ -351,8 +351,8 @@ class Storage(Protocol):
     def workspace_path(self, job_id: str) -> str:
         """The local filesystem path of the unpacked working tree for ``job_id``.
 
-        Tools need real paths to shell out to characterization binaries; an S3 backend
-        materializes to a local scratch dir and returns that path.
+        Tools need real paths to shell out to characterization binaries; a future S3 backend
+        would materialize to a local scratch dir and return that path.
         """
         ...
 

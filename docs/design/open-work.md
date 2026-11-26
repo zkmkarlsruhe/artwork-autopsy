@@ -160,7 +160,7 @@ Derivable, and the answer was in the resource body the parser never opened: `mAx
 Original text:
 
 78 of 80 `.rsrc` carriers report `arch=unknown` because they hold only an `mAxL` marker and no `CCOD`
-code resource. `VNSII` (with `CCOD`) resolves to 68k. Open question: is the architecture derivable
+code resource. One of the work's own externals (with `CCOD`) resolves to 68k. Open question: is the architecture derivable
 at all for the others, or is `unknown` the honest answer? Max 2.x/3.x ran only on 68k, but that is an
 inference about the era, not a fact in the bytes — and this tool's rule is that inference belongs to
 the analyst, not the parser.
@@ -169,7 +169,7 @@ the analyst, not the parser.
 
 `zkm/ovh-max` is defined only as a fallback TARGET of `zkm/gwdg-max`, not as a group with its own
 fallback. When it fails, the call 400s instead of being passed on — it killed an investigate session
-on 2026-09-05. ZKM proxy configuration (`api.ai.zkm.de`), not this codebase, but it costs runs here.
+on 2026-09-05. ZKM LLM proxy configuration, not this codebase, but it costs runs here.
 
 ## 10. The AI-authorship disclosure is not in `vmctl-deploy`
 
@@ -317,7 +317,7 @@ changes what is true; afterwards three works correctly report ZERO and a real `e
 conflict surfaced on another that the noise had been hiding.
 
 The generalisable part: a check validated on a single artwork is validated on nothing. The corpus
-exists (`/x/artworks`, 51 works, 21 runtime families) — but it is a TEST BENCH, not the target
+exists (a local artworks folder, 51 works, 21 runtime families) — but it is a TEST BENCH, not the target
 set. The tool is a black box for works that are not in it, so a check must be generic enough to
 stay silent on a work it was not designed against. Silence is the hard part to test for, and the
 only way to see it is to run the check where there is nothing to find.

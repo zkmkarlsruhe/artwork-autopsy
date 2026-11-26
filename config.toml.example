@@ -12,8 +12,9 @@ alias_vision = "analysis/vision"      # rendered output / on-screen text
 alias_code = "analysis/code"          # decompiled-code reasoning
 
 [storage]
-backend = "local"   # "local" | "s3"
+backend = "local"   # "local" | "drive" (s3: not implemented yet, raises NotImplementedError)
 root = "state"
+# s3 keys, unused until the s3 backend exists:
 # endpoint = "http://minio:9000"
 # bucket = "artwork-autopsy"
 

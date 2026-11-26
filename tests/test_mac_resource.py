@@ -229,7 +229,7 @@ def test_max_external_architecture_is_read_from_the_opcode_not_the_era(tmp_path:
     """
     from autopsy.static.tools.mac_resource import carrier_verdict
 
-    f = tmp_path / "pantilt.rsrc"
+    f = tmp_path / "myexternal.rsrc"
     f.write_bytes(_fork_with(b"mAxL", b"\x60\x0e\x00\x00mAxL" + b"\x00" * 32))
     verdict = carrier_verdict(str(f))
     assert verdict is not None
