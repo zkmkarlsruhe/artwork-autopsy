@@ -168,7 +168,8 @@ is understood.** Facts accumulate on the graph; the LLM judges, it never extract
    with the deterministic leads and maps the artwork itself, using navigation / graph / extraction
    tools. It runs **until solved or coherent** (no step or token caps by default — a work with 300
    endpoints reviews all 300), bounded only by cooperative cancel and its own coherence judgment;
-   a died/incomplete session is retried (≤ 3) seeded with its partial report. A **network-scope
+   a died/incomplete session is re-seeded with its partial report, up to the `max_sessions`
+   ceiling (default 100, a runaway backstop). A **network-scope
    gate** keeps it from wandering into opaque runtime internals, and a **researcher on the loop**
    can answer the analyst's questions or push guidance mid-run — the circle-check that steers it
    past dead ends toward the real work. Dead backends get a **wayback prognosis** (capture / serve

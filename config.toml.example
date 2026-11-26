@@ -27,7 +27,7 @@ enabled = true       # false in fleet mode -> the UI 404s, the API still serves
 
 [sidecars]
 tika_url = "http://localhost:9998"
-# jhove_url = "http://localhost:9997"
+# jhove_url = "http://localhost:8080"
 # pyghidra_mcp_url = "http://localhost:8765"   # Ghidra (native PE/ELF/Mach-O); adapter appends /mcp/
 # radare2_mcp_url = "http://localhost:8766"
 # Runtime deep-read side-cars — OpenAPI HTTP (POST artifact, get decompiled tree; no docker exec).
@@ -40,7 +40,9 @@ tika_url = "http://localhost:9998"
 max_rounds = 3
 
 [investigate]
-# The analyst session (agentic investigator). NO token/cost budgets — the only bounds are a
-# per-session STEP CAP (model requests; loop-termination insurance) and a session count.
-max_steps = 40
-max_sessions = 3
+# The analyst session (agentic investigator). NO token/cost budgets. No per-session step cap by
+# default (max_steps unset = unlimited model requests; set a positive int only as a runaway
+# backstop). max_sessions is a session ceiling, also a runaway backstop: normal runs stop on
+# convergence or the analyst's own `complete` far below it.
+# max_steps = 40
+max_sessions = 100
