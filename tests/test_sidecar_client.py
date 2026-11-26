@@ -116,3 +116,82 @@ async def test_decompile_422_is_unsupported_not_error(
     src.write_bytes(b"nope")
     res = await decompile("http://s:8000", str(src), "director", outdir=tmp_path / "o", timeout=5)
     assert res.status == "unsupported"
+
+
+# --------------------------------------------------------------------------- transfer ceilings
+
+
+@pytest.mark.asyncio
+async def test_decompile_refuses_oversize_file_upload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from autopsy.readers import _sidecar_client
+
+    monkeypatch.setattr(_sidecar_client, "_MAX_XFER_BYTES", 16)
+    src = tmp_path / "big.jar"
+    src.write_bytes(b"x" * 32)
+    with pytest.raises(ValueError, match="refused"):
+        await decompile("http://s:8000", str(src), "java", outdir=tmp_path / "o", timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_decompile_refuses_oversize_directory_upload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from autopsy.readers import _sidecar_client
+
+    monkeypatch.setattr(_sidecar_client, "_MAX_XFER_BYTES", 16)
+    bundle = tmp_path / "Game_Data"
+    bundle.mkdir()
+    (bundle / "a.dll").write_bytes(b"x" * 32)
+    with pytest.raises(ValueError, match="refused"):
+        await decompile("http://s:8000", str(bundle), "unity", outdir=tmp_path / "o", timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_decompile_caps_the_response_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A runaway side-car reply must not buffer past the ceiling."""
+    from autopsy.readers import _sidecar_client
+
+    monkeypatch.setattr(_sidecar_client, "_MAX_XFER_BYTES", 1024)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"y" * 4096, headers={"X-Sidecar-Status": "ok"})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler))
+    )
+    src = tmp_path / "m.dcr"
+    src.write_bytes(b"RIFX")
+    with pytest.raises(ValueError, match="exceeds"):
+        await decompile("http://s:8000", str(src), "director", outdir=tmp_path / "o", timeout=5)
+
+
+def test_static_sidecar_seam_caps_the_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The sync JSON seam degrades an over-cap body to json=None instead of buffering it."""
+    from autopsy.static.tools import _sidecar_http
+
+    monkeypatch.setattr(_sidecar_http, "_MAX_RESPONSE_BYTES", 64)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b'"' + b"z" * 256 + b'"')
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler))
+    )
+    resp = _sidecar_http.post("http://s:8000/x", files={"file": ("a", b"b")}, timeout=5)
+    assert resp is not None and resp.status_code == 200 and resp.json is None
+
+    # and an honest small body still decodes
+    def small(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b'{"ok": true}')
+
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(small))
+    )
+    resp = _sidecar_http.post("http://s:8000/x", files={"file": ("a", b"b")}, timeout=5)
+    assert resp is not None and resp.json == {"ok": True}

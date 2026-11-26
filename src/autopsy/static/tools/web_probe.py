@@ -19,7 +19,7 @@ import re
 from pathlib import Path
 
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
-from autopsy.domain.url_hygiene import clean_url
+from autopsy.domain.url_hygiene import clean_url, reference_kind
 from autopsy.readers import net_probe
 from autopsy.static.registry import register_tool
 
@@ -36,8 +36,14 @@ _MAX_BYTES = 8 * 1024 * 1024
 #: Each row: (regex over the raw HTML, embedded_runtime id, human label).
 #: Order matters only for readability; every row is tried independently (a page can embed several).
 _PLUGIN_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
-    # Java applet: <applet ...>, <object type="application/x-java-applet" ...>, java class= codebase=.
-    (re.compile(r"<applet\b", re.IGNORECASE), "java", "<applet> tag"),
+    # Java applet: an <applet> that NAMES its code (code= / archive= / object=), or
+    # <object type="application/x-java-applet">. A bare "<APPLET" — a string a parser script
+    # matches, or prose about applets — is subject matter, not an applet the page runs.
+    (
+        re.compile(r"<applet\b[^<>]*?\b(?:code|archive|object)\s*=", re.IGNORECASE),
+        "java",
+        "<applet code=> tag",
+    ),
     (
         re.compile(r'type\s*=\s*["\']application/x-java-applet', re.IGNORECASE),
         "java",
@@ -295,6 +301,7 @@ def web_probe(target: str, context: IntakeReport) -> list[Finding]:
                     "status": "likely-dead",
                     "handling": "proxy/serve-from-archive (pywb/wbc)",
                     "html_context": html_context,
+                    "reference": reference_kind(text, url, Path(target).suffix.lower()),
                     "via": "web_probe",
                 },
                 evidence=f"{html_context} in {name}",

@@ -21,7 +21,16 @@ from autopsy.domain.graph._common import _XREF_MAX_BYTES, _log
 from autopsy.domain.member_id import MemberIndex
 from autopsy.domain.model import IntakeReport
 from autopsy.domain.runtime_graph import EdgeRelation, NodeRole, RunGraph
-from autopsy.domain.url_hygiene import clean_host, clean_url, is_version_dotted
+from autopsy.domain.url_hygiene import (
+    BARE_IPV4_RE,
+    HOST_RE,
+    REFERENCE_RANK,
+    clean_bare_ip,
+    clean_host,
+    clean_url,
+    cluster_by_template,
+    reference_kind,
+)
 
 # ---------------------------------------------------------------------------
 # Member cruft filter
@@ -31,7 +40,15 @@ from autopsy.domain.url_hygiene import clean_host, clean_url, is_version_dotted
 #: member scan so they don't pollute the run graph with spurious component/asset nodes (the source of
 #: the ``report.html`` / ``:Zone.Identifier`` contamination). Basename-level unless noted.
 _CRUFT_BASENAMES = frozenset(
-    {".ds_store", "thumbs.db", "desktop.ini", ".localized", ".spotlight-v100", ".trashes"}
+    {
+        ".ds_store",
+        "thumbs.db",
+        "desktop.ini",
+        ".localized",
+        ".spotlight-v100",
+        ".trashes",
+        ".hfs-catalog.json",  # unpack's HFS catalog dump (static/tools/_hfs.py CATALOG_NAME)
+    }
 )
 #: Directory segments that are never artwork: OS metadata trees + OUR OWN output dir. Our pipeline
 #: writes report.html/manifest.json/etc. under ``analysis/``, so filtering that segment excludes them
@@ -183,6 +200,7 @@ _SCENE_DOC_EXTS = (
     ".wrz",
     ".x3d",
     ".x3dv",  # VRML / X3D world
+    ".stk",  # HyperStudio stack
 )
 
 
@@ -533,14 +551,28 @@ def _add_file_reference_edges(graph: RunGraph, kb: IntakeReport, index: MemberIn
         if src is None:
             continue  # referrer is not a real bundle member — do not invent a node
         via = str(f.detail.get("via", "") or "reader")
+        # A reader that KNOWS a target is a scene document without an extension saying so (a
+        # HyperStudio stack on a Mac disc) lists it under ``navigates``.
+        navigates = f.detail.get("navigates")
+        scene_refs = {str(r) for r in navigates} if isinstance(navigates, list) else set()
+        # ...and one that KNOWS a scene-looking target is not a scene (a Director cast library carved
+        # under a ``.dir`` name) lists it under ``reads`` — the reader's classification wins.
+        reads = f.detail.get("reads")
+        read_refs = {str(r) for r in reads} if isinstance(reads, list) else set()
+        # Per-reference provenance (e.g. the text cast member a data-driven link was read from).
+        prov = f.detail.get("provenance")
+        prov_of = {str(k): str(v) for k, v in prov.items()} if isinstance(prov, dict) else {}
         ref_edges = [
             RefEdge(
                 # a reference to ANOTHER scene/movie document is a control transfer (NAVIGATES — the
                 # authoring-track analogue of a hyperlink: Director ``go to movie``, Flash ``loadMovie``);
                 # a reference to a leaf asset/cast/data file is a READS. The edge carries the semantics.
-                relation=EdgeRelation.NAVIGATES if _is_scene_doc(str(ref)) else EdgeRelation.READS,
+                relation=EdgeRelation.NAVIGATES
+                if (_is_scene_doc(str(ref)) or str(ref) in scene_refs) and str(ref) not in read_refs
+                else EdgeRelation.READS,
                 ref=str(ref),
-                evidence=f"{Path(src).name} references {ref!s} ({via})",
+                evidence=f"{Path(src).name} references {ref!s} ({via}"
+                + (f": {prov_of[str(ref)]})" if str(ref) in prov_of else ")"),
                 tier=1,
             )
             for ref in refs
@@ -594,7 +626,7 @@ def _add_reads_edges(
     so a Director boot chain gets typed even when ProjectorRays never ran.
 
     Implementation: instead of running one boundaried ``re.search`` PER candidate member (which made the
-    whole pass O(members^2 x text) and stalled surface-browser's 2154-member bundle for >30 min), scan
+    whole pass O(members^2 x text) and stalled a Java work's 2154-member bundle for >30 min), scan
     the blob ONCE into filename tokens and look each up in ``base_index``. Each maximal ``[\\w.]`` token
     is decomposed into the whole token PLUS every dot-terminated prefix, exactly reproducing the old
     ``(?<![\\w.])BASE(?![\\w])`` boundary rule (a basename may match as a token, or as a prefix of a
@@ -634,13 +666,10 @@ def _add_reads_edges(
 # ---------------------------------------------------------------------------
 
 _URL_RE = re.compile(r"\b[a-z][a-z0-9+.\-]*://[^\s\"'<>)\]]+", re.IGNORECASE)
-_HOST_RE = re.compile(
-    r"\b(?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+"
-    r"(?:com|net|org|edu|gov|io|de|info|biz|tv|fm|co|me|app|xyz)\b",
-    re.IGNORECASE,
-)
-# A bare IPv4 (with optional :port and path) — covers 192.168.122.1 endpoints.
-_IPV4_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?:/[^\s\"'<>)\]]*)?")
+#: An SGML/XML ``<!DOCTYPE …>`` declaration up to its close or internal subset. Its system identifier
+#: (``http://www.apple.com/DTDs/PropertyList-1.0.dtd``, a W3C XHTML DTD) names the document type;
+#: no player or parser of the work fetches it, so it is not an endpoint the work reaches.
+_DOCTYPE_RE = re.compile(r"<!DOCTYPE[^>\[]*", re.IGNORECASE)
 
 #: Member extensions whose URLs are CODE-DECLARED (a literal in source == a real dependency).
 _SOURCE_MEMBER_EXTS = frozenset(
@@ -673,7 +702,7 @@ _SOURCE_MEMBER_EXTS = frozenset(
 )
 #: DTD / namespace / schema / plugin-download hosts — never the artwork's own dependency.
 _BOILERPLATE_URL_RE = re.compile(
-    r"(?://|\.)(?:w3\.org|purl\.org|xml\.org|oasis-open\.org|apache\.org/xml|"
+    r"(?://|\.)(?:w3\.org|purl\.(?:[a-z]+\.)?org|xml\.org|oasis-open\.org|apache\.org/xml|"
     r"schemas\.(?:xmlsoap|android|microsoft)\.com|java\.sun\.com|sun\.com/(?:xml|j2se)|"
     r"macromedia\.com/(?:go|xml)|adobe\.com/(?:xml|go|products)|ns\.adobe\.com|"
     r"schema\.org|xmlns|/dtd/|/tr/xhtml)",
@@ -721,7 +750,7 @@ def _classify_endpoint(url: str, src: str) -> str:
     return "code-declared" if Path(src).suffix.lower() in _SOURCE_MEMBER_EXTS else "data-scraped"
 
 
-def _add_network_edges(graph: RunGraph, src: str, blob: str) -> None:
+def _add_network_edges(graph: RunGraph, src: str, blob: str, *, binary: bool = False) -> None:
     """Add ``network`` nodes + ``connects`` edges for URLs / hosts / IPs found inside ``src``.
 
     Every candidate is run through the shared URL hygiene (FIX 3): a stray leading byte is stripped
@@ -729,23 +758,31 @@ def _add_network_edges(graph: RunGraph, src: str, blob: str) -> None:
     tokens (``5.12.01.701``) and literal template variables (``URLTOSERVER``) are rejected — STRUCTURAL
     only. Whether a well-formed domain is a real endpoint or a documentation example is the analyst's
     judgment (``origin=placeholder``), not hygiene; real endpoints (Macromedia Xtras, …) are kept.
+    ``binary``: ``blob`` is printable runs of binary data — bare hosts get :func:`clean_host`'s
+    byte-noise checks.
     """
+    blob = _DOCTYPE_RE.sub(" ", blob)
     endpoints: list[str] = []
     for raw in _URL_RE.findall(blob):
         cleaned = clean_url(raw)
         if cleaned is not None:
             endpoints.append(cleaned)
-    # IPs that are not already inside a captured URL and are not a version token.
-    for ip in _IPV4_RE.findall(blob):
-        if any(ip in u for u in endpoints) or is_version_dotted(ip) or _looks_like_version(ip):
-            continue
-        endpoints.append(ip)
+    # "inside an endpoint already captured" = a substring of their newline-joined text (no host or
+    # IP holds a newline). A scan of the list per candidate was quadratic: 845M comparisons, ~5 min
+    # of one graph build on a work naming ~1,000 addresses.
+    captured = "\n".join(endpoints)
+    # Bare IPs not already inside a captured URL, with endpoint context (port / private range).
+    for raw_ip in BARE_IPV4_RE.findall(blob):
+        ip = clean_bare_ip(raw_ip)
+        if ip is not None and ip not in captured:
+            endpoints.append(ip)
+            captured += "\n" + ip
     # Bare hosts not already inside a captured URL, validated (real TLD, not a placeholder).
-    for raw_host in _HOST_RE.findall(blob):
-        host = clean_host(raw_host)
-        if host is not None and not any(host in u for u in endpoints):
+    for raw_host in HOST_RE.findall(blob):
+        host = clean_host(raw_host, binary=binary)
+        if host is not None and host not in captured:
             endpoints.append(host)
-    lines = blob.split("\n")
+            captured += "\n" + host
     seen: set[str] = set()
     for ep in endpoints:
         if ep in seen:
@@ -762,6 +799,15 @@ def _add_network_edges(graph: RunGraph, src: str, blob: str) -> None:
             # URL exists. Deterministic flags + context; the LLM judges load-bearing + revival. (The
             # per-node characterise lead is suppressed by the network-scope gate when there are too many
             # endpoints — the researcher scopes them — exactly as today.)
+            # load > link > written-only across every member that names it (text blobs only: an
+            # attribute context in printable runs of binary data is chance)
+            ref = "" if binary else reference_kind(blob, ep, Path(src).suffix.lower())
+            # per referring member, so a Read Me's hyperlink never lends the work its "link"
+            refs = net.detail.setdefault("references", {}) if ref else None
+            if isinstance(refs, dict) and REFERENCE_RANK.get(ref, 0) > REFERENCE_RANK.get(
+                str(refs.get(src) or ""), 0
+            ):
+                refs[src] = ref
             cls = _classify_endpoint(ep, src)
             prev = net.detail.get("endpoint_class")
             # code-declared upgrades data-scraped across members; a boilerplate URL is terminal.
@@ -776,9 +822,18 @@ def _add_network_edges(graph: RunGraph, src: str, blob: str) -> None:
                 net.detail["referrer"] = src
                 net.detail["method"] = "reach-out"
                 net.detail["source_in_bundle"] = False  # external — no local source to read
-                site = next((ln.strip() for ln in lines if ep in ln), "")
+                site = _first_line_with(blob, ep)
                 if site:
                     net.detail["call_site"] = site[:200]
+
+
+def _first_line_with(blob: str, needle: str) -> str:
+    """The first line of ``blob`` containing ``needle`` (stripped), or ``""``."""
+    at = blob.find(needle)
+    if at < 0:
+        return ""
+    end = blob.find("\n", at)
+    return blob[blob.rfind("\n", 0, at) + 1 : end if end >= 0 else None].strip()
 
 
 def _cap_network_nodes(graph: RunGraph, budget: int) -> None:
@@ -789,6 +844,12 @@ def _cap_network_nodes(graph: RunGraph, budget: int) -> None:
     list. Keep the ``budget`` most-referenced (by in-degree — the endpoints many members point at
     are the load-bearing ones), drop the tail together with its edges, and LOG the count (no silent
     truncation, per the coverage doctrine). Runs BEFORE pagerank so rank reflects the kept set.
+
+    CLUSTER-REPRESENTATIVE: endpoints are first grouped by host+path template
+    (``url_hygiene.endpoint_template``); the best-referenced member of EACH cluster is kept before
+    the remaining budget fills by in-degree, so a 700-URL grid on one host cannot crowd out every
+    other endpoint, and each kept member carries ``cluster`` / ``cluster_size`` so the graph shows
+    the pattern it stands for.
     """
     if budget <= 0:
         return
@@ -799,7 +860,17 @@ def _cap_network_nodes(graph: RunGraph, budget: int) -> None:
     for e in graph.edges:
         indeg[e.dst] = indeg.get(e.dst, 0) + 1
     ranked = sorted(net, key=lambda n: (-indeg.get(n.id, 0), n.id))
-    keep = {n.id for n in ranked[:budget]}
+    clusters = cluster_by_template(ranked, lambda n: n.id)
+    for tpl, members in clusters:
+        if len(members) > 1:
+            for n in members:
+                n.detail["cluster"] = tpl
+                n.detail["cluster_size"] = len(members)
+    reps = [members[0] for _, members in clusters]  # ranked order preserved inside each cluster
+    rep_ids = {n.id for n in reps}
+    reps.sort(key=lambda n: (-indeg.get(n.id, 0), n.id))
+    order = reps + [n for n in ranked if n.id not in rep_ids]
+    keep = {n.id for n in order[:budget]}
     drop = {n.id for n in net if n.id not in keep}
     graph.nodes = [n for n in graph.nodes if n.id not in drop]
     graph.edges = [e for e in graph.edges if e.src not in drop and e.dst not in drop]
@@ -809,23 +880,3 @@ def _cap_network_nodes(graph: RunGraph, budget: int) -> None:
         len(drop),
         len(net),
     )
-
-
-def _looks_like_version(token: str) -> bool:
-    """A dotted-quad like ``1.2.3.4`` with no port/path AND all octets < 256 could be a version.
-
-    We keep real endpoints (with a port or path, or a private/routable look) and drop bare
-    ``a.b.c.d`` tokens that are obviously version numbers. The native-GL-exe endpoint carries a path
-    (``192.168.122.1/?query=``) so it is always kept.
-    """
-    if "/" in token or ":" in token:
-        return False
-    parts = token.split(".")
-    if len(parts) != 4:
-        return False
-    try:
-        octets = [int(p) for p in parts]
-    except ValueError:
-        return False
-    # If any octet exceeds 255 it cannot be an IP; if it is a plausible IP keep it (not a version).
-    return all(o <= 9 for o in octets[1:])  # e.g. 1.2.3.4 (tiny) -> probably a version

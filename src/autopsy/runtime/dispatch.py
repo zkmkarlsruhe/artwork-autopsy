@@ -22,9 +22,11 @@ runtime engine; the graph + projection are the back-half, already built.
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 
 from pydantic import BaseModel, Field
 
+from autopsy.domain.member_id import MemberIndex
 from autopsy.domain.model import (
     Authority,
     Confidence,
@@ -32,8 +34,17 @@ from autopsy.domain.model import (
     IntakeReport,
     Layer,
 )
+from autopsy.domain.scoping import PREVALENCE_MIN_WORKS
+from autopsy.domain.url_hygiene import clean_host, endpoint_host, hosts_named_in
 from autopsy.runtime.catalog import load_catalog
-from autopsy.runtime.models import CatalogModule, Match
+from autopsy.runtime.models import (
+    _EMBED_SCAN,
+    CORROBORATED_MARKERS,
+    CatalogModule,
+    Match,
+    _read_blob,
+    html_is_active,
+)
 
 #: How many head bytes the dispatcher reads per member (shared across all modules — read once).
 _HEAD_BYTES = 64 * 1024
@@ -143,6 +154,17 @@ def _read_head(abspath: str) -> bytes:
         return b""
 
 
+def _library_words(m: Match, prevalence: int) -> bool:
+    """A match decided only by marker WORDS inside a file the corpus shows is a redistributed
+    library (same bytes in >= PREVALENCE_MIN_WORKS other works): the words are the library's
+    vocabulary, not this work's runtime. A definitive marker / magic still decides."""
+    return (
+        prevalence >= PREVALENCE_MIN_WORKS
+        and m.layer_fired == "string"
+        and m.evidence.startswith(CORROBORATED_MARKERS)
+    )
+
+
 def _detect(
     members: list[tuple[str, str]],
     ctx: IntakeReport,
@@ -161,10 +183,37 @@ def _detect(
             # Pass the ABSPATH so a module's deep marker scan can re-read the whole file; rewrite
             # target_path to the member_id (the graph's frame) on the way out.
             m = mod.matches(abspath, head, ctx)
+            if m is not None and _library_words(m, ctx.member_prevalence.get(member_id, 0)):
+                continue
             if m is not None:
                 m = m.model_copy(update={"target_path": member_id})
                 by_module.setdefault(mod.id, []).append(m)
     return by_module
+
+
+def _drop_documentation_html(
+    matches_by_id: dict[str, list[Match]], paths: dict[str, str], ctx: IntakeReport
+) -> None:
+    """Drop web_html matches on PASSIVE pages (documentation) of a work another runtime explains.
+
+    A readme.html beside a screensaver or a projector is documentation, not a web work: it has no
+    script / handler / embed / frame / form, it is not the entry, and the bundle has a non-hub runtime. Such
+    a page does not make the work a period-browser piece (nor pull in web_html's runbook, fidelity
+    notes and phone-home rows). Kept: any active page, the entry page itself, every page when no
+    other runtime matched (plain-HTML net.art) or no entry is resolved yet (nothing to judge by).
+    """
+    pages = matches_by_id.get("web_html")
+    if not pages or ctx.entry_point is None:
+        return
+    # The entry as the member it names (an autorun ``INDEX.HTM`` / a disc-relative path → the member).
+    entry = MemberIndex(paths).resolve(ctx.entry_point.path) or ctx.entry_point.path
+    if not any(ms for mid, ms in matches_by_id.items() if mid not in _BASE_VM_HUB_IDS):
+        return
+    matches_by_id["web_html"] = [
+        m
+        for m in pages
+        if m.composes or m.target_path == entry or html_is_active(paths.get(m.target_path, ""))
+    ]
 
 
 def _best(matches: list[Match]) -> Match:
@@ -209,6 +258,34 @@ def _suppress_generic_pe(
 # ---------------------------------------------------------------------------
 # Composition (LAYER 3) + Finding emission
 # ---------------------------------------------------------------------------
+
+
+def _concrete_host(host: str) -> bool:
+    """Whether a catalog ``known_endpoints`` row names a real host (``swscan.apple.com / …``,
+    ``apple.com/quicktime``) rather than a placeholder (``(per-artwork) original page host``,
+    ``plugin auto-download (…)``). Placeholders are guidance for the analyst, never an endpoint."""
+    first = host.split(None, 1)[0] if host.strip() else ""
+    return clean_host(first.split("/", 1)[0]) is not None
+
+
+def _row_hosts(row: str) -> list[str]:
+    """The hosts a catalog ``known_endpoints`` row names (``"x.com / dl.x.com"`` -> both)."""
+    return [h for p in row.split() if p != "/" and (h := endpoint_host(p))]
+
+
+def _named_template_hosts(members: list[tuple[str, str]], modules: list[CatalogModule]) -> set[str]:
+    """The catalog ``known_endpoints`` hosts of ``modules`` that the members' bytes name."""
+    hosts = {
+        h
+        for m in modules
+        for ep in m.known_endpoints
+        if _concrete_host(row := str(ep.get("host", "")))
+        for h in _row_hosts(row)
+    }
+    if not hosts:
+        return set()
+    # ponytail: first _EMBED_SCAN bytes per member; a host named only deeper in a huge file is missed
+    return hosts_named_in((_read_blob(p, _EMBED_SCAN) for _, p in members), hosts)
 
 
 def _dedup_plan(plan: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -265,6 +342,7 @@ def _compose(
     declared: str | None,
     declared_matched: bool,
     declared_ids: set[str] | None = None,
+    named_hosts: set[str] | None = None,
 ) -> Composition:
     """Compose all matched modules into one plan + the Findings the projection consumes.
 
@@ -286,11 +364,16 @@ def _compose(
         comp.re_runners[mod.id] = dict(mod.re_runner)
         for ep in mod.known_endpoints:
             host = str(ep.get("host", ""))
-            if host and host not in seen_ep:
+            if _concrete_host(host) and host not in seen_ep:
                 seen_ep.add(host)
                 endpoints.append(ep)
         findings.extend(
-            _module_findings(mod, matches_by_id.get(mod.id), human_declared=mod.id in human)
+            _module_findings(
+                mod,
+                matches_by_id.get(mod.id),
+                human_declared=mod.id in human,
+                named_hosts=named_hosts or set(),
+            )
         )
 
     comp.analysis_plan = _dedup_plan(plan)
@@ -303,7 +386,11 @@ def _compose(
 
 
 def _module_findings(
-    mod: CatalogModule, matches: list[Match] | None, *, human_declared: bool = False
+    mod: CatalogModule,
+    matches: list[Match] | None,
+    *,
+    human_declared: bool = False,
+    named_hosts: Collection[str] = (),
 ) -> list[Finding]:
     """The Findings for ONE matched module: runtime + suggestion + fidelity + dead-link seeds.
 
@@ -375,7 +462,8 @@ def _module_findings(
                 kind="fidelity_risk",
                 layer=_risk_layer(risk),
                 summary=f"{mod.name}: {str(risk.get('risk', ''))[:140]}",
-                detail={"module_id": mod.id, **risk},
+                # template: a risk of the runtime family, not observed in this work.
+                detail={"module_id": mod.id, **risk, "basis": "template"},
                 evidence=f"runtime-module {mod.id} fidelity_notes",
                 source_tool="runtime-dispatch (catalog)",
                 confidence=Confidence.MEDIUM,
@@ -383,8 +471,11 @@ def _module_findings(
             )
         )
     for ep in mod.known_endpoints:
-        host = str(ep.get("host", ""))
-        if host:
+        row = str(ep.get("host", ""))
+        # a catalog row is the runtime FAMILY's phone-home, not this work's: it becomes an endpoint
+        # only for the hosts the work's own files name (``named_hosts``)
+        host = " / ".join(p for p in _row_hosts(row) if p in named_hosts)
+        if _concrete_host(row) and host:
             out.append(
                 Finding(
                     kind="dead-link",
@@ -485,6 +576,7 @@ def dispatch(
     by_id = {m.id: m for m in modules}
 
     matches_by_id = _detect(members, ctx, modules)
+    _drop_documentation_html(matches_by_id, dict(members), ctx)
 
     # LAYER 0: declared runtime routes straight to the module(s), even if no member matched yet.
     declared_hits = _declared_modules(declared, modules)
@@ -531,6 +623,7 @@ def dispatch(
         declared=declared,
         declared_matched=declared_matched,
         declared_ids=set(declared_ids),
+        named_hosts=_named_template_hosts(members, ordered),
     )
 
 

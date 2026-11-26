@@ -61,3 +61,9 @@ the unambiguous runtimes; YOU decide the rest, and the boundary is where the art
 
 Return ONE verdict per candidate: the root EXACTLY as given, opaque (true/false), kind, confidence
 (high/medium/low), and a one-line reason grounded in the sample paths. Facts, not a transcript.
+
+DETERMINISTIC FACTS: a candidate may carry "deterministic fact" lines — its members are referenced
+BY NAME from the entry point or from the work's documents outside it (a Lingo `play movie`, a stack's
+button link, an HTML href), it holds the entry point, or it holds most of the bundle's authored
+documents (movies, stacks, scripts). Such a subtree IS the work: the pipeline keeps it whatever you
+return. Use the facts in your reason; never judge it opaque because it is large.

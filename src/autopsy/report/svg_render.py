@@ -44,17 +44,46 @@ def _make_responsive(svg: str) -> str:
     return _SVG_OPEN_RE.sub(_fix, svg, count=1)
 
 
-def render_dot_svg(dot_src: str, *, timeout: float = 20.0) -> str | None:
+#: Layout knobs for a graph too big for the default settings (thousands of nodes): straight edges,
+#: one network-simplex pass, cheap crossing minimisation. Measured on a 2,121-node / 8,615-edge run
+#: graph: 79 s with the defaults, 9 s with these. The picture stays the same graph, just less pretty.
+FAST_LAYOUT = (
+    "-Gconcentrate=false",
+    "-Gsplines=line",
+    "-Gnslimit=1",
+    "-Gnslimit1=1",
+    "-Gmclimit=0.2",
+    "-Gremincross=false",
+)
+
+#: ``unflatten`` staggers the leaves of a wide fan-out (one hub, thousands of children) over several
+#: ranks, so the picture is not one 170,000-pt-tall column.
+_UNFLATTEN = ("unflatten", "-f", "-l", "6", "-c", "40")
+
+
+def render_dot_svg(
+    dot_src: str,
+    *,
+    timeout: float = 20.0,
+    responsive: bool = True,
+    large: bool = False,
+) -> str | None:
     """Lay ``dot_src`` out into an inline, responsive ``<svg>`` element, or ``None`` on any failure.
 
     The XML prolog + ``<!DOCTYPE>`` that ``dot -Tsvg`` emits are stripped so the SVG can be inlined
-    directly in an HTML body."""
+    directly in an HTML body. ``responsive=False`` keeps the natural pt width/height (a print page
+    is sized to it); ``large`` applies :data:`FAST_LAYOUT` + ``unflatten`` for huge graphs."""
     if not dot_available():
         return None
+    src = dot_src.encode("utf-8")
     try:
+        if large and shutil.which(_UNFLATTEN[0]):
+            src = subprocess.run(
+                list(_UNFLATTEN), input=src, capture_output=True, timeout=timeout, check=True
+            ).stdout
         proc = subprocess.run(
-            [_DOT_BIN, "-Tsvg"],
-            input=dot_src.encode("utf-8"),
+            [_DOT_BIN, "-Tsvg", *(FAST_LAYOUT if large else ())],
+            input=src,
             capture_output=True,
             timeout=timeout,
             check=True,
@@ -65,7 +94,7 @@ def render_dot_svg(dot_src: str, *, timeout: float = 20.0) -> str | None:
     start = svg.find("<svg")
     if start == -1:
         return None
-    return _make_responsive(svg[start:])
+    return _make_responsive(svg[start:]) if responsive else svg[start:]
 
 
 __all__ = ["dot_available", "render_dot_svg"]

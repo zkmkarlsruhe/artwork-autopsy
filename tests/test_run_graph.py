@@ -31,7 +31,7 @@ from autopsy.domain.runtime_graph import EdgeRelation, NodeRole, RunGraph
 def test_add_reads_edges_token_decomposition_matches_boundary_semantics() -> None:
     """The reads pass scans each blob ONCE into filename tokens and looks them up in a pre-built
     basename index (O(members x text), not the old O(members^2 x text) per-member re.search that
-    stalled surface-browser's 2154-member bundle). This pins the boundary semantics the token
+    stalled a Java work's 2154-member bundle). This pins the boundary semantics the token
     decomposition must reproduce exactly."""
     from autopsy.domain.graph import _add_reads_edges, _build_reads_basename_index
 
@@ -362,7 +362,7 @@ def test_remark_reachability_classifies_overlay_added_endpoints() -> None:
     remark_reachability must classify them by referrer — else the report lists scraped-content URLs
     (ad tags / image refs in cached scraped pages) as dependencies. A URL referred to ONLY from a
     cached data file (.html) is data-scraped; one referred to from a SOURCE member (.php) is
-    code-declared. Regression: 77/92 endpoints were left 'unclassified' on the Breaking-the-News run."""
+    code-declared. Regression: 77/92 endpoints were left 'unclassified' on a PHP+Flash news work's run."""
     from autopsy.domain.graph import remark_reachability
     from autopsy.domain.runtime_graph import EdgeRelation, NodeRole, RunGraph
 
@@ -932,3 +932,46 @@ def test_pagerank_ranks_and_flows_to_referenced() -> None:
     ranks = {n.id: n.rank for n in g.nodes}
     assert all(v >= 0.0 for v in ranks.values())
     assert ranks["lib.dll"] > ranks["orphan.dat"]
+
+
+def test_network_cap_keeps_one_representative_per_cluster() -> None:
+    """A grid of many URLs on one pattern must not crowd every other endpoint out of the capped graph:
+    each host+path-pattern cluster keeps its best-referenced member, stamped with the cluster size."""
+    from autopsy.domain.graph.edges import _cap_network_nodes
+
+    g = RunGraph()
+    g.upsert("index.html", NodeRole.ENTRY)
+    grid = [f"http://grid.example/c/{i}-{i}.html" for i in range(40)]
+    others = ["http://a.example/x", "http://b.example/y", "http://c.example/z"]
+    for url in grid + others:
+        g.upsert(url, NodeRole.NETWORK, label=url)
+        g.link("index.html", url, EdgeRelation.CONNECTS)
+    g.link("other.html", grid[5], EdgeRelation.CONNECTS)  # grid[5] is the best-referenced member
+    _cap_network_nodes(g, 5)
+    kept = {n.id for n in g.network_nodes()}
+    assert len(kept) == 5
+    assert set(others) <= kept and grid[5] in kept
+    rep = g.get(grid[5])
+    assert rep is not None and rep.detail["cluster_size"] == 40
+    assert rep.detail["cluster"] == "grid.example/c/{n}-{n}.html"
+
+
+def test_lookup_indexes_follow_list_replacement_and_external_appends() -> None:
+    """get/upsert/link use id and edge-key indexes (a linear scan per call made one graph build
+    take ~12 min); they must stay right when a caller filters or appends to the lists directly."""
+    from autopsy.domain.runtime_graph import EdgeRelation, GraphNode, NodeRole, RunGraph
+
+    g = RunGraph()
+    g.upsert("a", NodeRole.ENTRY)
+    g.upsert("b", NodeRole.DATA)
+    g.link("a", "b", EdgeRelation.READS)
+    g.link("a", "b", EdgeRelation.READS)
+    assert len(g.edges) == 1
+    g.nodes = [n for n in g.nodes if n.id != "b"]  # a filter replaces the list
+    g.edges = []
+    assert g.get("b") is None and g.get("a") is not None
+    g.link("a", "b", EdgeRelation.READS)
+    assert len(g.edges) == 1
+    g.nodes.append(GraphNode(id="c", role=NodeRole.DATA, label="c"))  # appended past upsert
+    assert g.get("c") is not None
+    assert g.upsert("c", NodeRole.BINARY).role is NodeRole.BINARY and len(g.nodes) == 2

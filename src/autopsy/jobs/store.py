@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import contextlib
 import json
+import time
 from typing import Any
 
+import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Json
 from psycopg_pool import ConnectionPool
@@ -78,7 +80,59 @@ CREATE TABLE IF NOT EXISTS job_messages (
   consumed  boolean NOT NULL DEFAULT false
 );
 CREATE INDEX IF NOT EXISTS job_messages_job_idx ON job_messages (job_id, id);
+
+-- Cross-corpus member index (commodity-vs-authored by PREVALENCE): one row per (work, member
+-- content digest), with the member's normalised ``name@version`` key when its name carries a
+-- version. A file whose bytes (or name + version) recur in >= 2 OTHER works is commodity; a file
+-- unique to one work is authored. Keyed by WORK, not job: a re-run replaces its work's rows.
+CREATE TABLE IF NOT EXISTS member_index (
+  work      text NOT NULL,
+  digest    text NOT NULL,
+  name_key  text NOT NULL DEFAULT '',
+  PRIMARY KEY (work, digest, name_key)
+);
+CREATE INDEX IF NOT EXISTS member_index_digest_idx ON member_index (digest);
+CREATE INDEX IF NOT EXISTS member_index_name_idx ON member_index (name_key) WHERE name_key <> '';
+
+-- Runner liveness, stamped by each runner's sweeper thread (its own connection). The stale sweep
+-- requeues a job only when its heartbeat is stale AND its claiming runner has stopped stamping: a
+-- live runner whose job heartbeat stalled (one wedged connection) keeps its job.
+CREATE TABLE IF NOT EXISTS runners (
+  runner_id text PRIMARY KEY,
+  seen_at   timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS autopsy_schema (version int NOT NULL);
 """
+
+#: Bump on EVERY change to ``_SCHEMA``. ``ensure_schema`` skips the DDL when the database is already
+#: at this version, so a process start takes no table lock at all: the DDL (ALTER TABLE takes an
+#: AccessExclusiveLock even when the column exists) used to run on every child start and queued
+#: the fleet's heartbeat UPDATEs behind it (bench: DeadlockDetected, then a live job swept as dead).
+_SCHEMA_VERSION = 2
+
+#: A job whose claiming runner is still stamping ``runners`` is requeued only once its heartbeat is
+#: this many stale horizons old — a live runner with a wedged supervise loop must not hold a job
+#: forever. The superseded attempt then finds its claim gone and stops (fenced heartbeat).
+_LIVE_RUNNER_STALE_FACTOR = 10
+
+#: Per-statement bounds for the heartbeat: a stamp stuck behind a lock must fail fast, logged and
+#: retried, instead of silently blocking the supervise loop past the stale horizon.
+_HEARTBEAT_LOCK_TIMEOUT = "5s"
+_HEARTBEAT_STATEMENT_TIMEOUT = "10s"
+
+
+def _liveness_txn(conn: Any) -> None:
+    """Liveness writes (heartbeat, progress events, runner stamps) commit without waiting for the
+    WAL flush. A synchronous commit holds the jobs row lock through the fsync, and on a busy host
+    disk (bench: commit p99 0.5 s, peaks over 5 s while four jobs unpack and decompile) the next
+    stamp on the same row hit its lock timeout. A stamp lost to a database crash is harmless: the
+    next one lands seconds later."""
+    conn.execute("SET LOCAL synchronous_commit = off")
+
+
+#: Advisory-lock key serializing :meth:`JobStore.ensure_schema` across processes (arbitrary, fixed).
+_SCHEMA_LOCK_KEY = 0x6A6F6273  # "jobs"
 
 
 class ActiveJobError(RuntimeError):
@@ -91,17 +145,90 @@ class JobStore:
     def __init__(self, database_url: str, *, pool_size: int = 4) -> None:
         # open=False: connecting is explicit (``ensure_schema``) so constructing the store in
         # tests/CLI paths without a database stays free.
+        self._url = database_url
         self._pool = ConnectionPool(
             database_url, min_size=1, max_size=pool_size, open=False, name="autopsy-jobs"
         )
 
     # -- lifecycle ----------------------------------------------------------
 
+    def open(self) -> None:
+        """Open the pool WITHOUT touching the schema — the hot paths (runner child, sweeper)."""
+        self._pool.open()
+
+    @staticmethod
+    def _schema_version(conn: Any) -> int:
+        row = conn.execute("SELECT to_regclass('autopsy_schema') IS NOT NULL").fetchone()
+        if not row or not row[0]:
+            return 0
+        row = conn.execute("SELECT max(version) FROM autopsy_schema").fetchone()
+        return int(row[0] or 0) if row else 0
+
     def ensure_schema(self) -> None:
-        """Open the pool and apply the idempotent DDL (every process startup path calls this)."""
+        """Open the pool and bring the schema to ``_SCHEMA_VERSION`` (startup/migration only:
+        runner and API start, the seed CLI). A current schema costs one read and no lock."""
         self._pool.open()
         with self._pool.connection() as conn:
+            if self._schema_version(conn) >= _SCHEMA_VERSION:
+                return
+        with self._pool.connection() as conn, conn.transaction():
+            # Serialize the DDL across processes (concurrent CREATE INDEX / ALTER TABLE lock
+            # ladders deadlock); the transaction-scoped advisory lock releases itself at commit.
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_LOCK_KEY,))
+            if self._schema_version(conn) >= _SCHEMA_VERSION:
+                return
+            # Never queue behind a long transaction: every jobs UPDATE would queue behind the DDL.
+            conn.execute("SET LOCAL lock_timeout = '30s'")
             conn.execute(_SCHEMA)
+            conn.execute("DELETE FROM autopsy_schema")
+            conn.execute("INSERT INTO autopsy_schema (version) VALUES (%s)", (_SCHEMA_VERSION,))
+
+    def lock_workspace(self, job_id: str, *, wait_s: float) -> psycopg.Connection[Any] | None:
+        """Hold the job's workspace for this process: a session advisory lock on a dedicated
+        connection (released when the connection closes or the process dies). Waits up to
+        ``wait_s`` for a superseded attempt to stop; ``None`` = still held, do not touch the
+        workspace. The caller closes the returned connection when done."""
+        conn = psycopg.connect(self._url, autocommit=True)
+        deadline = time.monotonic() + wait_s
+        while True:
+            row = conn.execute(
+                "SELECT pg_try_advisory_lock(hashtext(%s))", ("workspace:" + job_id,)
+            ).fetchone()
+            if row and row[0]:
+                return conn
+            if time.monotonic() >= deadline:
+                conn.close()
+                return None
+            time.sleep(2)
+
+    # -- cross-corpus member index -------------------------------------------
+
+    def member_prevalence(self, work: str, keys: set[str]) -> dict[str, int]:
+        """For each digest / ``name@version`` key: the number of distinct OTHER works holding it."""
+        if not keys:
+            return {}
+        sql = """
+          SELECT k, count(DISTINCT work) FROM (
+            SELECT digest AS k, work FROM member_index WHERE digest = ANY(%(k)s)
+            UNION ALL
+            SELECT name_key AS k, work FROM member_index WHERE name_key = ANY(%(k)s)
+          ) hits WHERE work <> %(w)s GROUP BY k"""
+        with self._pool.connection() as conn:
+            rows = conn.execute(sql, {"k": sorted(keys), "w": work}).fetchall()
+        return {str(k): int(n) for k, n in rows}
+
+    def record_members(self, work: str, rows: list[tuple[str, str]]) -> None:
+        """Replace ``work``'s rows with ``(digest, name_key)`` (one transaction)."""
+        with self._pool.connection() as conn, conn.transaction():
+            # one writer per work at a time: two concurrent replacements must not merge
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("member_index:" + work,))
+            conn.execute("DELETE FROM member_index WHERE work = %s", (work,))
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO member_index (work, digest, name_key) VALUES (%s, %s, %s) "
+                    "ON CONFLICT (work, digest, name_key) DO NOTHING",
+                    [(work, d, n) for d, n in rows],
+                )
 
     def close(self) -> None:
         with contextlib.suppress(Exception):
@@ -252,12 +379,52 @@ class JobStore:
             ).fetchone()
             return row is not None
 
-    def heartbeat(self, job_id: str) -> None:
+    def heartbeat(
+        self, job_id: str, *, owner: str | None = None, attempt: int | None = None
+    ) -> bool:
+        """Stamp the claim's heartbeat (active rows only) and return whether the row is still
+        held by this claim identity — ``False`` means the attempt was superseded (requeued,
+        re-claimed or resubmitted) and must stop. Bounded by a lock/statement timeout so a stalled
+        stamp raises instead of blocking its caller past the stale horizon."""
+        guard, params = self._claim_guard(owner, attempt)
         with self._pool.connection() as conn:
+            _liveness_txn(conn)
+            conn.execute(f"SET LOCAL lock_timeout = '{_HEARTBEAT_LOCK_TIMEOUT}'")
+            conn.execute(f"SET LOCAL statement_timeout = '{_HEARTBEAT_STATEMENT_TIMEOUT}'")
+            row = conn.execute(
+                "UPDATE jobs SET heartbeat_at = CASE WHEN status IN ('claimed','running') "
+                "THEN now() ELSE heartbeat_at END WHERE job_id = %(job_id)s"
+                + guard
+                + " RETURNING job_id",
+                {"job_id": job_id, **params},
+            ).fetchone()
+        return row is not None
+
+    def holds_claim(self, job_id: str, *, owner: str, attempt: int | None) -> bool:
+        """Whether ``job_id`` is still claimed by ``owner`` (and ``attempt``): the runner's fencing
+        check. A plain read — no row lock: the child stamps the heartbeat, and a second writer on
+        the same row every period only queued the two stamps behind each other."""
+        guard, params = self._claim_guard(owner, attempt)
+        with self._pool.connection() as conn:
+            # bounded like the stamp: a table lock (DDL) must not stall the supervise loop
+            conn.execute(f"SET LOCAL lock_timeout = '{_HEARTBEAT_LOCK_TIMEOUT}'")
+            conn.execute(f"SET LOCAL statement_timeout = '{_HEARTBEAT_STATEMENT_TIMEOUT}'")
+            row = conn.execute(
+                "SELECT 1 FROM jobs WHERE job_id = %(job_id)s" + guard,
+                {"job_id": job_id, **params},
+            ).fetchone()
+        return row is not None
+
+    def runner_seen(self, runner_id: str) -> None:
+        """Stamp a runner's own liveness (its sweeper thread calls this every heartbeat period)."""
+        with self._pool.connection() as conn:
+            _liveness_txn(conn)
             conn.execute(
-                "UPDATE jobs SET heartbeat_at = now() WHERE job_id = %s AND status IN ('claimed','running')",
-                (job_id,),
+                "INSERT INTO runners (runner_id, seen_at) VALUES (%s, now()) "
+                "ON CONFLICT (runner_id) DO UPDATE SET seen_at = now()",
+                (runner_id,),
             )
+            conn.execute("DELETE FROM runners WHERE seen_at < now() - interval '1 day'")
 
     @staticmethod
     def _claim_guard(owner: str | None, attempt: int | None) -> tuple[str, dict[str, Any]]:
@@ -305,26 +472,29 @@ class JobStore:
         error: str | None = None,
         owner: str | None = None,
         attempt: int | None = None,
-    ) -> None:
+    ) -> bool:
         """Terminal transition (done / done-partial / failed) with the result SUMMARY (not artifacts).
 
         Gated on the caller's claim identity (see :meth:`_claim_guard`) so an orphaned child cannot
-        overwrite the terminal verdict of a worker that superseded it.
+        overwrite the terminal verdict of a worker that superseded it. Returns whether it applied.
         """
         if status not in _TERMINAL:
             raise ValueError(f"not a terminal status: {status!r}")
         guard, params = self._claim_guard(owner, attempt)
         with self._pool.connection() as conn:
-            conn.execute(
-                "UPDATE jobs SET status = %(status)s, result = %(result)s, error = %(error)s, "
-                "finished_at = now() WHERE job_id = %(job_id)s" + guard,
-                {
-                    "status": status,
-                    "result": Json(result) if result is not None else None,
-                    "error": error,
-                    "job_id": job_id,
-                    **params,
-                },
+            return (
+                conn.execute(
+                    "UPDATE jobs SET status = %(status)s, result = %(result)s, error = %(error)s, "
+                    "finished_at = now() WHERE job_id = %(job_id)s" + guard + " RETURNING job_id",
+                    {
+                        "status": status,
+                        "result": Json(result) if result is not None else None,
+                        "error": error,
+                        "job_id": job_id,
+                        **params,
+                    },
+                ).fetchone()
+                is not None
             )
 
     def mark_awaiting(
@@ -370,33 +540,65 @@ class JobStore:
             ).fetchone()
             return row is not None
 
-    def request_cancel(self, job_id: str) -> bool:
+    def request_cancel(
+        self, job_id: str, *, owner: str | None = None, attempt: int | None = None
+    ) -> bool:
         """Flag a running (or paused) job for cooperative cancel. A ``running`` child polls the flag
         and composes a partial; an ``awaiting-confirmation`` job is ended terminally by the API right
-        after (the researcher declined the preflight). Returns whether the job exists + is cancelable."""
+        after (the researcher declined the preflight). Returns whether the job exists + is cancelable.
+        A runner passes its claim identity: its timeout/stop must never cancel a later attempt."""
+        guard, params = self._claim_guard(owner, attempt)
         with self._pool.connection() as conn:
             row = conn.execute(
-                """
-                UPDATE jobs SET cancel_requested = true
-                WHERE job_id = %s AND status IN ('queued','claimed','running','awaiting-confirmation')
-                RETURNING status
-                """,
-                (job_id,),
+                "UPDATE jobs SET cancel_requested = true WHERE job_id = %(job_id)s "
+                "AND status IN ('queued','claimed','running','awaiting-confirmation')"
+                + guard
+                + " RETURNING status",
+                {"job_id": job_id, **params},
             ).fetchone()
             return row is not None
 
-    def is_cancel_requested(self, job_id: str) -> bool:
-        """Child-side poll for the cooperative-cancel flag (cheap; called between analyst turns)."""
+    def is_cancel_requested(
+        self, job_id: str, *, owner: str | None = None, attempt: int | None = None
+    ) -> bool:
+        """Child-side poll for the cooperative-cancel flag (cheap; called between analyst turns).
+
+        With a claim identity it is also True once the row's ``claimed_by``/``attempt`` no longer
+        match: a child whose job was requeued (heartbeat lost during a DB outage) and re-claimed
+        must stop — its row writes already no-op, but its LLM spend and its plain disk write of the
+        final record do not."""
         with self._pool.connection() as conn:
             row = conn.execute(
-                "SELECT cancel_requested FROM jobs WHERE job_id = %s", (job_id,)
+                "SELECT cancel_requested, claimed_by, attempt FROM jobs WHERE job_id = %s",
+                (job_id,),
             ).fetchone()
-            return bool(row and row[0])
+        if row is None:
+            return False
+        return (
+            bool(row[0])
+            or (owner is not None and row[1] != owner)
+            or (attempt is not None and row[2] != attempt)
+        )
 
     def requeue_stale(self, *, stale_after_s: int, staging_stale_after_s: int = 1800) -> list[str]:
         """Recover dead runners' jobs: stale heartbeat -> back to ``queued``; attempts exhausted ->
         ``failed`` with the stale diagnosis. Runners call this opportunistically before claiming —
-        no separate scheduler process. Returns the requeued job ids (for the runner's log)."""
+        no separate scheduler process. Returns the requeued job ids (for the runner's log).
+
+        Dead = heartbeat stale (``stale_after_s`` = stale_after_s/heartbeat_s missed beats) AND the
+        claiming runner no longer stamps ``runners`` — or the heartbeat is
+        ``_LIVE_RUNNER_STALE_FACTOR`` horizons old even though it does (a wedged supervise loop)."""
+        dead = """
+          status IN ('claimed','running')
+          AND heartbeat_at < now() - make_interval(secs => %(stale)s)
+          AND (
+            heartbeat_at < now() - make_interval(secs => %(hard)s)
+            OR NOT EXISTS (
+              SELECT 1 FROM runners r WHERE r.runner_id = jobs.claimed_by
+                AND r.seen_at >= now() - make_interval(secs => %(stale)s)
+            )
+          )"""
+        p = {"stale": stale_after_s, "hard": stale_after_s * _LIVE_RUNNER_STALE_FACTOR}
         with self._pool.connection() as conn:
             # An API that died mid-staging leaves a 'staging' row with no heartbeat and no owner.
             # Staging has its OWN generous horizon (CX7 P1): a multi-GB cross-filesystem copy is
@@ -415,48 +617,67 @@ class JobStore:
                 """
                 UPDATE jobs SET status = 'failed', finished_at = now(),
                   error = 'runner heartbeat went stale ' || attempt || ' time(s) — attempts exhausted'
-                WHERE status IN ('claimed','running')
-                  AND heartbeat_at < now() - make_interval(secs => %(stale)s)
-                  AND attempt >= max_attempts
-                """,
-                {"stale": stale_after_s},
+                WHERE attempt >= max_attempts AND"""
+                + dead,
+                p,
             )
             rows = conn.execute(
                 """
                 UPDATE jobs SET status = 'queued',
                   claimed_by = NULL, claimed_at = NULL, heartbeat_at = NULL
-                WHERE status IN ('claimed','running')
-                  AND heartbeat_at < now() - make_interval(secs => %(stale)s)
-                RETURNING job_id
-                """,
-                {"stale": stale_after_s},
+                WHERE"""
+                + dead
+                + " RETURNING job_id",
+                p,
             ).fetchall()
             return [r[0] for r in rows]
 
-    def fail_if_active(self, job_id: str, error: str) -> bool:
+    def fail_if_active(
+        self, job_id: str, error: str, *, owner: str | None = None, attempt: int | None = None
+    ) -> bool:
         """Terminal ``failed`` ONLY if the job is not already terminal.
 
         Two callers: the runner's timeout path (guards the race where the child finishes
         legitimately inside the TERM->KILL grace window — a just-written ``done`` must not be
         overwritten by the timeout verdict) and the API's staging-failure path (a queued job whose
-        bundle could not be staged must not sit claimable). Returns whether it applied.
+        bundle could not be staged must not sit claimable). Returns whether it applied. The runner
+        passes its claim identity: a superseded attempt's timeout must not fail a later attempt.
         """
+        guard, params = self._claim_guard(owner, attempt)
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "UPDATE jobs SET status = 'failed', error = %(error)s, finished_at = now() "
+                "WHERE job_id = %(job_id)s "
+                "AND status IN ('staging','queued','claimed','running','awaiting-confirmation')"
+                + guard
+                + " RETURNING job_id",
+                {"error": error, "job_id": job_id, **params},
+            ).fetchone()
+            return row is not None
+
+    def cancel_queued(self, job_id: str, error: str) -> bool:
+        """End a job no runner has claimed yet, atomically against a concurrent claim (only a row
+        still ``queued`` — or ``staging``, whose release then fails — flips). Otherwise a cancel waits for a runner slot and a child boot only
+        to stop. Returns whether it applied."""
         with self._pool.connection() as conn:
             row = conn.execute(
                 """
                 UPDATE jobs SET status = 'failed', error = %s, finished_at = now()
-                WHERE job_id = %s
-                  AND status IN ('staging','queued','claimed','running','awaiting-confirmation')
+                WHERE job_id = %s AND status IN ('queued', 'staging')
                 RETURNING job_id
                 """,
                 (error, job_id),
             ).fetchone()
             return row is not None
 
-    def requeue_crashed(self, job_id: str, error: str) -> str:
+    def requeue_crashed(
+        self, job_id: str, error: str, *, owner: str | None = None, attempt: int | None = None
+    ) -> str:
         """After a HARD child death (signal/OOM — not a Python failure, the child reports those
         itself): another attempt if the budget allows, else terminal ``failed``. Returns the
-        resulting status."""
+        resulting status, ``"superseded"`` when the row is no longer this claim's (the runner
+        passes its claim identity: an orphan's exit must never requeue a later attempt)."""
+        guard, params = self._claim_guard(owner, attempt)
         with self._pool.connection() as conn:
             row = conn.execute(
                 """
@@ -465,12 +686,12 @@ class JobStore:
                   error = %(error)s,
                   claimed_by = NULL, claimed_at = NULL, heartbeat_at = NULL,
                   finished_at = CASE WHEN attempt < max_attempts THEN NULL ELSE now() END
-                WHERE job_id = %(job_id)s AND status IN ('claimed','running')
-                RETURNING status
-                """,
-                {"job_id": job_id, "error": error},
+                WHERE job_id = %(job_id)s AND status IN ('claimed','running')"""
+                + guard
+                + " RETURNING status",
+                {"job_id": job_id, "error": error, **params},
             ).fetchone()
-            return row[0] if row else "unknown"
+            return row[0] if row else ("superseded" if guard else "unknown")
 
     # -- progress + reads (child + API side) -------------------------------
 
@@ -482,19 +703,25 @@ class JobStore:
         *,
         done: int | None = None,
         total: int | None = None,
+        owner: str | None = None,
+        attempt: int | None = None,
     ) -> None:
-        """Append a progress event AND stamp the heartbeat (a chatty child proves liveness)."""
+        """Append a progress event AND stamp the heartbeat (a chatty child proves liveness).
+        With a claim identity, a superseded attempt writes neither."""
+        guard, params = self._claim_guard(owner, attempt)
+        p = {"job_id": job_id, **params}
         with self._pool.connection() as conn:
+            _liveness_txn(conn)
             conn.execute(
-                """
-                INSERT INTO job_events (job_id, phase, message, members_done, members_total)
-                VALUES (%s, %s, %s, %s, %s)
-                """,
-                (job_id, phase, message, done, total),
+                "INSERT INTO job_events (job_id, phase, message, members_done, members_total) "
+                "SELECT %(job_id)s, %(phase)s, %(message)s, %(done)s, %(total)s "
+                "WHERE EXISTS (SELECT 1 FROM jobs WHERE job_id = %(job_id)s" + guard + ")",
+                {**p, "phase": phase, "message": message, "done": done, "total": total},
             )
             conn.execute(
-                "UPDATE jobs SET heartbeat_at = now() WHERE job_id = %s AND status IN ('claimed','running')",
-                (job_id,),
+                "UPDATE jobs SET heartbeat_at = now() WHERE job_id = %(job_id)s "
+                "AND status IN ('claimed','running')" + guard,
+                p,
             )
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
@@ -508,6 +735,17 @@ class JobStore:
                 """,
                 (job_id,),
             ).fetchone()
+
+    def recent_jobs(self, *, limit: int = 30) -> list[dict[str, Any]]:
+        """The newest jobs (id, upload file name, status, submitted_at) — the web UI's job list."""
+        with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            return cur.execute(
+                """
+                SELECT job_id, status, submitted_at, payload->'source'->>'filename' AS filename
+                FROM jobs ORDER BY submitted_at DESC LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
 
     def get_payload(self, job_id: str) -> Job | None:
         """The domain Job the runner's child reconstructs (payload is its source of truth)."""
@@ -645,12 +883,29 @@ class PgProgress:
     (``asyncio.to_thread``); the pool hands each call its own connection.
     """
 
-    def __init__(self, store: JobStore, job_id: str) -> None:
+    def __init__(
+        self,
+        store: JobStore,
+        job_id: str,
+        *,
+        owner: str | None = None,
+        attempt: int | None = None,
+    ) -> None:
         self._store = store
         self._job_id = job_id
+        self._owner = owner
+        self._attempt = attempt
 
     def emit(
         self, phase: str, message: str, *, done: int | None = None, total: int | None = None
     ) -> None:
         with contextlib.suppress(Exception):
-            self._store.emit_event(self._job_id, phase, message, done=done, total=total)
+            self._store.emit_event(
+                self._job_id,
+                phase,
+                message,
+                done=done,
+                total=total,
+                owner=self._owner,
+                attempt=self._attempt,
+            )

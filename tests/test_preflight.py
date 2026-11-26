@@ -23,7 +23,7 @@ def _installer_tree(dest: str, members: int, kind: str = "wise") -> Finding:
 
 def test_clean_artwork_no_confirmation() -> None:
     """A clean upload (a projector + its cast, no installer) never prompts."""
-    pf = preflight(_kb(), ["windir-work.exe", "stanza.dir", "assets/img.png"])
+    pf = preflight(_kb(), ["windir-work.exe", "piece.dir", "assets/img.png"])
     assert pf.needs_confirmation is False
     assert pf.message == ""
 
@@ -34,7 +34,7 @@ def test_bundled_runtime_installer_asks() -> None:
     kb = _kb()
     kb.findings.append(_installer_tree("ZKM/Shockwave_Installer_Full.exe.unpacked", 69))
     members = [f"ZKM/Shockwave_Installer_Full.exe.unpacked/f{i}" for i in range(60)]
-    members += ["stanza.dir", "windir-work.exe"]  # the real artwork, a minority
+    members += ["piece.dir", "windir-work.exe"]  # the real artwork, a minority
     pf = preflight(kb, members)
     assert pf.needs_confirmation is True
     assert pf.installer_members >= 60 and pf.total_members == 62
@@ -76,8 +76,17 @@ def test_installer_detected_but_extraction_failed_still_asks() -> None:
             source_tool="unpack",
         )
     )
-    pf = preflight(kb, ["ZKM/Director MX 2004/clau.exe", "stanza.dir", "windir-work.exe"])
+    pf = preflight(kb, ["ZKM/Director MX 2004/clau.exe", "piece.dir", "windir-work.exe"])
     assert pf.needs_confirmation is True
     assert "installer:wise" in pf.installers.values()
     # no misleading "0%" share when extraction failed (no expanded subtree)
     assert "0%" not in pf.message
+
+
+def test_installer_is_shown_as_a_path_inside_the_upload() -> None:
+    """The researcher sees the installer where it sits in THEIR upload, not the runner's disk."""
+    kb = _kb()
+    dest = "/state/jobs/j/up.zip.unpacked/disc/Setup.exe.unpacked"
+    kb.findings.append(_installer_tree(dest, 40))
+    members = [f"disc/Setup.exe.unpacked/f{i}" for i in range(40)] + ["piece.dir"]
+    assert list(preflight(kb, members).installers) == ["disc/Setup.exe"]

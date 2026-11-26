@@ -182,16 +182,14 @@ async def test_degrades_when_no_sidecar(tmp_path: Path) -> None:
 
 
 def test_lingo_parser_extracts_urls_net_lingo_and_casts() -> None:
-    src = (
-        'on mouseUp\n  gotoNetPage "http://www.example.net/enter"\n  go to movie "stanza.dir"\nend'
-    )
+    src = 'on mouseUp\n  gotoNetPage "http://www.example.net/enter"\n  go to movie "piece.dir"\nend'
     out = _lingo_source_to_findings("/x/windir-work.exe", src)
     kinds = {f.kind for f in out}
     assert "dead-link" in kinds
     link = next(f for f in out if f.kind == "dead-link")
     assert link.detail["url"] == "http://www.example.net/enter"
     ref = next(f for f in out if f.kind == "file-reference")
-    assert "stanza.dir" in ref.detail["references"]
+    assert "piece.dir" in ref.detail["references"]
 
 
 def test_lingo_net_handler_without_literal_url_flags_runtime_endpoint() -> None:
@@ -487,11 +485,11 @@ def test_abmp_map_parses_big_endian(tmp_path: Path) -> None:
     _make_afterburner_file(f)
     chunks = _afterburner_chunks(f.read_bytes())
     assert chunks is not None
-    tags = [t for t, _ in chunks]
+    tags = [t for t, _, _ in chunks]
     assert "Lnam" in tags and "Lscr" in tags
-    lscr = next(b for t, b in chunks if t == "Lscr")
+    lscr = next(b for t, _, b in chunks if t == "Lscr")
     assert b"host-ab.invalid" in lscr  # the separately-deflated entry was inflated via the map
-    lnam = next(b for t, b in chunks if t == "Lnam")
+    lnam = next(b for t, _, b in chunks if t == "Lnam")
     assert b"getNetText" in lnam  # the ILS-carried chunk was recovered
 
 
@@ -500,7 +498,7 @@ def test_abmp_map_parses_little_endian(tmp_path: Path) -> None:
     _make_afterburner_file(f, little_endian=True)
     chunks = _afterburner_chunks(f.read_bytes())
     assert chunks is not None
-    assert {t for t, _ in chunks} >= {"Lnam", "Lscr"}
+    assert {t for t, _, _ in chunks} >= {"Lnam", "Lscr"}
 
 
 def test_abmp_non_afterburned_returns_none(tmp_path: Path) -> None:
@@ -608,14 +606,14 @@ def test_real_dcr_abmp_parses() -> None:
         data = p.read_bytes()
         chunks = _afterburner_chunks(data)
         assert chunks, f"{p.name}: ABMP map did not parse"
-        tags = {t for t, _ in chunks}
+        tags = {t for t, _, _ in chunks}
         assert tags & {"CASt", "Lscr", "Lnam", "KEY*", "DRCF"}, f"{p.name}: unexpected tags {tags}"
 
 
 def test_analysis_root_stays_outside_archive_unpacked_tree(tmp_path: Path) -> None:
     """A ``<archive>.unpacked/`` workspace member maps BESIDE the artwork tree, never inside it —
     injected analysis output must not surface as members on a later static round."""
-    member = tmp_path / "jobs" / "j1" / "windir-work.zip.unpacked" / "sub" / "stanza.dir"
+    member = tmp_path / "jobs" / "j1" / "windir-work.zip.unpacked" / "sub" / "piece.dir"
     root = analysis_root(str(member), "director")
     assert ".unpacked" not in str(root)
     assert root == tmp_path / "jobs" / "j1" / "analysis" / "director" / root.name

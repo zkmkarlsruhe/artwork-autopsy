@@ -68,3 +68,21 @@ def test_idempotent_across_turns() -> None:
     first = [p.content for m in msgs for p in m.parts if p.part_kind == "tool-return"]
     proc(msgs)
     assert [p.content for m in msgs for p in m.parts if p.part_kind == "tool-return"] == first
+
+
+def test_whole_request_held_to_the_budget() -> None:
+    """Bench: eight big tool results plus the opening prompt overran a 262k-token window. Over
+    budget the oldest tool results go first, the newest stays; a lone oversize text is clipped."""
+    from autopsy.ai.investigate.prompts import _fit_history
+
+    msgs = _transcript(3)
+    for m in msgs[2::2]:
+        m.parts[0].content = "x" * 10_000
+    _fit_history(15_000)(msgs)
+    returns = [p.content for m in msgs for p in m.parts if p.part_kind == "tool-return"]
+    assert returns[0].startswith(_STUB_PREFIX) and returns[1].startswith(_STUB_PREFIX)
+    assert returns[2] == "x" * 10_000
+
+    msgs = [_Msg("request", [_Part("user-prompt", content="y" * 50_000)])]
+    _fit_history(20_000)(msgs)
+    assert len(msgs[0].parts[0].content) <= 20_000 and "clipped" in msgs[0].parts[0].content

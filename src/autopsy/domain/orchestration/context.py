@@ -10,7 +10,12 @@ the entry point and are held here behind their Protocols.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import logging
+import os
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -37,6 +42,56 @@ class PipelineCancelled(Exception):
     """
 
 
+#: The running plan's cooperative-stop probe. Set by :func:`~autopsy.domain.orchestration.engine.
+#: run_plan` for the duration of the plan, so a long per-item loop anywhere below a phase (eval
+#: grading, synthesis passes, per-file deep reads) can honour a stop without a ``cancel`` parameter
+#: threaded through every port signature. ``to_thread`` copies the context, so threads see it too.
+_CANCEL_PROBE: ContextVar[Callable[[], bool] | None] = ContextVar("cancel_probe", default=None)
+
+
+def cancel_requested() -> bool:
+    """Whether the running plan's cooperative stop was requested — the one call a long per-item
+    loop makes between items. On True the loop BREAKS and its phase returns what it has finished
+    (a graded contract, a read file is kept); the engine's next phase-boundary check then raises
+    :class:`PipelineCancelled`. False outside a plan (no probe) and when the probe itself fails (a
+    store blip must not read as a stop)."""
+    probe = _CANCEL_PROBE.get()
+    if probe is None:
+        return False
+    try:
+        return bool(probe())
+    except Exception:
+        return False
+
+
+def job_time_left() -> float | None:
+    """Seconds until the runner stops this job (``AUTOPSY_JOB_DEADLINE``, epoch seconds), or
+    ``None`` when the job has no deadline (a standalone run, a test)."""
+    try:
+        return float(os.environ["AUTOPSY_JOB_DEADLINE"]) - time.time()
+    except (KeyError, ValueError):
+        return None
+
+
+@contextmanager
+def time_boxed(seconds: float) -> Iterator[None]:
+    """Within the block, :func:`cancel_requested` also turns True once ``seconds`` have passed —
+    the per-item loops below a phase stop and the phase keeps what it finished. The researcher's
+    own stop still counts; the plan's phase-boundary check sees only that one, so the time box
+    ends one phase, never the run."""
+    inner = _CANCEL_PROBE.get()
+    deadline = time.monotonic() + seconds
+
+    def _probe() -> bool:
+        return time.monotonic() >= deadline or bool(inner is not None and inner())
+
+    token = _CANCEL_PROBE.set(_probe)
+    try:
+        yield
+    finally:
+        _CANCEL_PROBE.reset(token)
+
+
 @dataclass(slots=True)
 class PhaseCtx:
     """Everything a phase needs, in one injected value. ``kb`` is the single mutated deliverable;
@@ -60,6 +115,12 @@ class PhaseCtx:
     #: is run config here, not mutable working state.
     job: Job | None = None
     members: list[str] = field(default_factory=list)
+    #: best-effort partial-record flush (jobs layer injects it; domain stays framework-free).
+    #: Receives the live KB; called by the engine after every phase and by the analyst loop after
+    #: every session, so a child killed at the wall clock (SIGTERM/SIGKILL/OOM) still leaves a
+    #: readable record on disk.
+    checkpoint_cb: Callable[[IntakeReport], None] | None = None
+    _checkpoint_warned: bool = False
 
     @property
     def progress(self) -> Progress:
@@ -97,6 +158,22 @@ class PhaseCtx:
         between phases; a phase with a long internal loop may also call it between iterations."""
         if self.host.cancelled():
             raise PipelineCancelled
+
+    def checkpoint(self) -> None:
+        """Flush the record so far — GUARDED: a checkpoint failure must never affect the run
+        (the final ``write_artifacts`` at job end remains the authoritative write). Failures are
+        LOGGED (once per run at warning) — a silently dead checkpoint (read-only dir, ENOSPC)
+        would otherwise disable the whole partial-on-kill guarantee invisibly."""
+        if self.checkpoint_cb is None:
+            return
+        try:
+            self.checkpoint_cb(self.kb)
+        except Exception as exc:
+            if not self._checkpoint_warned:
+                self._checkpoint_warned = True
+                logging.getLogger(__name__).warning(
+                    "checkpoint flush failing (%s) — partial-on-kill record will be stale", exc
+                )
 
     def emit(self, message: str) -> None:
         """Append to the KB phase-trace (which mirrors to the live ``Progress`` sink via the

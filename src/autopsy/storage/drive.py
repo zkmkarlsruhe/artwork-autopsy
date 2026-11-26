@@ -95,7 +95,6 @@ class DriveStorage(Storage):
 
     def reports_path(self, job_id: str) -> str:
         rp = self._drive(job_id).analysis_dir
-        rp.mkdir(parents=True, exist_ok=True)
         return str(rp)
 
     # --- typed stage-1 handoff -----------------------------------------------
@@ -127,6 +126,13 @@ class DriveStorage(Storage):
         """
         adir = self.artwork_path(job_id)
         if filename:
+            # A NAME, never a path. `adir / "/etc/passwd"` is "/etc/passwd" in pathlib, so an
+            # absolute filename passed is_file() and was returned verbatim — stage_bundle then
+            # hardlinked that file into the workspace and the pipeline analysed it as the
+            # artwork. Everything downstream treats the return value as "a file inside
+            # artwork/", so this is where it has to be true.
+            if filename != Path(filename).name or filename in (".", ".."):
+                raise ValueError(f"bundle filename must be a bare name, got {filename!r}")
             if not (adir / filename).is_file():
                 raise FileNotFoundError(f"{filename!r} not found in {adir}")
             return filename
@@ -141,7 +147,9 @@ class DriveStorage(Storage):
         Hardlinked when the filesystem allows (zero copy), else copied. Never modifies
         ``artwork/``. Stale ``*.unpacked`` trees from a previous run are removed first — a rerun
         (job_id == artwork_id supersedes) must analyze THIS bundle, not the last run's leftover
-        tree (codex CX5 P1; mirrors the CLI's clean-workspace rule).
+        tree (codex CX5 P1; mirrors the CLI's clean-workspace rule). The staged file is replaced
+        on every call: a bundle corrected under the same name in ``artwork/`` would otherwise be
+        analysed from the stale hardlink's old inode.
         """
         name = self.resolve_bundle(job_id, filename)
         src = self.artwork_path(job_id) / name
@@ -149,9 +157,9 @@ class DriveStorage(Storage):
         for stale in workspace.glob("*.unpacked"):
             shutil.rmtree(stale, ignore_errors=True)
         dest = workspace / name
-        if not dest.exists():
-            try:
-                dest.hardlink_to(src)
-            except OSError:
-                shutil.copy2(src, dest)
+        dest.unlink(missing_ok=True)
+        try:
+            dest.hardlink_to(src)
+        except OSError:
+            shutil.copy2(src, dest)
         return name

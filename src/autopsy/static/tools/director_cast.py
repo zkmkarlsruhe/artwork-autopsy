@@ -17,9 +17,11 @@ containers (``domain/graph.py``'s ``_DECOMPILE_CONTAINER_EXTS``) and the deep-re
 scanning — it works WITHOUT the ProjectorRays side-car; only the Lingo decompile of the carved movie
 needs it (and that degrades to a flagged note when the side-car is absent, per the charter).
 
-GENERAL, not work-specific: detection is driven by the projector-header structure (a printable
-2-char tag + a big-endian offset that points at a RIFX/XFIR movie) and by a byte scan for RIFX/XFIR
-chunks carrying a ProjectorRays-decompilable codec — no hardcoded filenames or offsets. Bounded and
+GENERAL, not work-specific: detection is driven by the projector-header structure (a ``PJnn`` tag + a
+big-endian offset that points at a RIFX/XFIR container, a 68k ``APPL`` container at byte 0, or a PE
+with an appended movie) and by a byte scan for RIFX/XFIR chunks carrying a ProjectorRays-decompilable
+codec — no hardcoded filenames or offsets. Embedded movies address their chunks by ABSOLUTE projector
+offsets, so each carved MV93/MC95 movie has its memory map rebased to its own start. Bounded and
 guarded: a corrupt or hostile carrier degrades to a ``note``/nothing, never a crash (same discipline
 as ``mac_resource``/``java_fingerprint``).
 
@@ -28,20 +30,23 @@ Lives in ``static/`` — pure Python, no side-car, no ``pydantic_ai`` (charter r
 
 from __future__ import annotations
 
+import re
 import struct
 from pathlib import Path
 from typing import cast
 
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
 from autopsy.static.registry import register_tool
+from autopsy.static.tools._capped_read import read_capped
 
 _SRC = "director_cast_extract (python/struct)"
 
 #: Whole-file read cap — projectors are big but bounded; guards against a hostile huge carrier
 #: (same discipline as ``mac_resource``/``content_scan``: never pull an unbounded file into memory).
 _MAX_READ = 128 * 1024 * 1024  # 128 MiB
-#: Max movies to carve out of one projector (a bundle rarely appends more than a handful).
-_MAX_CASTS = 8
+#: Max movies to carve out of one projector. A projector routinely embeds dozens of linked movies
+#: (one per scene); the cap only bounds a hostile carrier, and hitting it is reported, never silent.
+_MAX_CASTS = 256
 #: Smallest plausible RIFX movie — a valid Director movie carries far more than the 12-byte header.
 _MIN_MOVIE = 64
 
@@ -56,32 +61,58 @@ _RIFX_LE = b"XFIR"
 _UNCOMPRESSED_CODECS = frozenset({b"MV93", b"MC95"})
 _AFTERBURNED_CODECS = frozenset({b"FGDM", b"FGDC"})
 _MOVIE_CODECS = _UNCOMPRESSED_CODECS | _AFTERBURNED_CODECS
+_PROJECTOR_CODEC = b"APPL"
+
+#: Finder file types of Director movie / cast files (Director 4 / 5 / 6). A classic-Mac disc names
+#: them freely — ``3:1_Book``, ``Dummy``, ``N_NVI.DIR`` — so the type, not the suffix, says what they are.
+_DIRECTOR_FINDER_TYPES = frozenset({"MV93", "MV95", "MV97", "MC95"})
+
+
+def looks_like_director_container(path: str) -> bool:
+    """``path`` is a Director movie or cast ProjectorRays can decompile — by content, any name.
+
+    A RIFX/XFIR container whose codec is a movie/cast (``_MOVIE_CODECS``; a projector's ``APPL``
+    wrapper is not), else a Director Finder type in the AppleDouble sidecar. Never raises."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(12)
+    except OSError:
+        head = b""
+    if head[:4] == _RIFX_BE:
+        return head[8:12] in _MOVIE_CODECS
+    if head[:4] == _RIFX_LE:
+        return head[8:12][::-1] in _MOVIE_CODECS
+    from autopsy.static.tools.mac_resource import finder_type
+
+    return finder_type(path) in _DIRECTOR_FINDER_TYPES
+
 
 #: Filename marker on carved members — so a re-run (phase 3) never re-carves its own output.
 _CARVE_MARKER = ".director-cast-"
 
 
-def _read_capped(path: Path, cap: int) -> bytes:
-    with path.open("rb") as fh:
-        return fh.read(cap)
-
-
 def _projector_movie_offset(head: bytes, filesize: int) -> int | None:
-    """Cheap gate: the big-endian offset a Director projector header points its movie at, or ``None``.
+    """Cheap gate: the offset of a classic-Mac Director projector's RIFX container, or ``None``.
 
-    A classic-Mac Director projector data fork begins with a printable 2-char tag (``PJ``…) followed
-    by a big-endian u32 OFFSET to the appended RIFX/XFIR movie — that structural shape (tag + a
-    plausible in-file offset) is the trigger, not any specific tag string. A file that already IS a
-    bare RIFX/XFIR movie is skipped here (nothing to carve; the router handles ``.dir``/``.dcr``
-    directly). Returns the candidate offset for the caller to CONFIRM (a RIFX/XFIR magic must live
-    there) before committing to a full read — so a coincidental 2-letter text file is not scanned.
+    Two data-fork layouts, as ScummVM's ``Window::loadMac`` reads them:
+
+    * PowerPC / fat projector (D4 PPC .. D8.5): ``PJ93`` (stored byte-swapped, ``39JP``), ``PJ95``,
+      ``PJ00`` … — a 4-byte ``PJnn`` tag + a big-endian u32 OFFSET to the projector's RIFX/XFIR
+      container; the PEF code (``Joy!peffpwpc``) follows the header and the container sits after it.
+    * 68k projector (D4): the data fork IS the container — a RIFX/XFIR with the ``APPL`` codec at 0,
+      the code living in the resource fork.
+
+    A file that already IS a bare RIFX/XFIR movie is skipped (nothing to carve; the router handles
+    ``.dir``/``.dcr`` directly). Returns the candidate offset for the caller to CONFIRM (a RIFX/XFIR
+    container must live there) before committing to a full read.
     """
-    if len(head) < 8:
+    if len(head) < 12:
         return None
     if head[:4] in (_RIFX_BE, _RIFX_LE):
-        return None  # already a standalone movie — not a projector to carve
-    # Projector header: 2 printable/alpha tag bytes + a big-endian offset into the file.
-    if head[0:1].isalpha() and head[1:2].isalpha():
+        probe = _codec_at(head, 0)
+        return 0 if probe is not None and probe[0] == _PROJECTOR_CODEC else None
+    tag = head[:4]
+    if (tag[:2] == b"PJ" and tag[2:].isdigit()) or (tag[2:] == b"JP" and tag[:2].isdigit()):
         (off,) = struct.unpack_from(">I", head, 4)
         if 8 <= off < filesize:
             return off
@@ -108,14 +139,34 @@ def _pe_has_appended_movie(path: Path, filesize: int) -> bool:
     return _RIFX_BE in window[64:] or _RIFX_LE in window[64:]
 
 
-def _magic_at(path: Path, off: int) -> bytes:
-    """Read the 4-byte magic at ``off`` (empty on any read error) — the projector-header confirm."""
+def _container_at(path: Path, off: int) -> bool:
+    """True if a RIFX/XFIR projector container or decompilable movie starts at ``off`` — the
+    projector-header confirm (magic AND codec, so a coincidental ``RIFX`` string is not enough)."""
     try:
         with path.open("rb") as fh:
             fh.seek(off)
-            return fh.read(4)
+            probe = _codec_at(fh.read(12), 0)
     except OSError:
-        return b""
+        return False
+    return probe is not None and (probe[0] == _PROJECTOR_CODEC or probe[0] in _MOVIE_CODECS)
+
+
+def mac_projector_container(path: Path, head: bytes) -> int | None:
+    """The CONFIRMED offset of a classic-Mac projector's RIFX/XFIR container, or ``None``.
+
+    The one validated gate (``PJnn`` tag + an in-file offset that lands on a RIFX/XFIR container
+    with a projector/movie codec, or a 68k ``APPL`` container at 0) — shared with the runtime
+    dispatcher so a projector data fork is recognised the same way everywhere."""
+    try:
+        off = _projector_movie_offset(head, path.stat().st_size)
+    except OSError:
+        return None
+    return off if off is not None and _container_at(path, off) else None
+
+
+def embedded_movie_count(data: bytes) -> int:
+    """How many decompilable Director movies (MV93/MC95/FGDM/FGDC) a projector carries."""
+    return len(_find_movies(data))
 
 
 def _codec_at(data: bytes, off: int) -> tuple[bytes, bool] | None:
@@ -180,6 +231,138 @@ def _find_movies(data: bytes) -> list[dict[str, object]]:
     return movies
 
 
+def _rebase_memory_map(movie: bytes, start: int, big_endian: bool) -> bytes:
+    """Make an embedded MV93/MC95 movie's memory map relative to its own start.
+
+    Inside a projector the ``imap`` → ``mmap`` offsets of an embedded movie are ABSOLUTE positions in
+    the projector file; ProjectorRays (``readMemoryMap``) seeks them verbatim, so a carved copy at
+    offset 0 points past its own end. Subtract ``start`` from ``imap.mmapOffset`` and every
+    ``mmap`` entry offset — what ScummVM's ``RIFXArchive::readMemoryMap`` does when it dumps an
+    embedded movie. A map that already resolves movie-relative, or resolves neither way, is left
+    untouched (a movie we cannot validate is carved byte-exact, as before).
+    """
+    e = ">" if big_endian else "<"
+    imap, mmap = (b"imap", b"mmap") if big_endian else (b"pami", b"pamm")
+
+    def is_mmap(at: int) -> bool:
+        return at >= 0 and at + 32 <= len(movie) and movie[at : at + 4] == mmap
+
+    if start == 0 or len(movie) < 28 or movie[12:16] != imap:
+        return movie
+    (abs_mmap,) = struct.unpack_from(e + "I", movie, 24)
+    rel = abs_mmap - start
+    if is_mmap(abs_mmap) or not is_mmap(rel):
+        return movie
+    out = bytearray(movie)
+    struct.pack_into(e + "I", out, 24, rel)
+    (used,) = struct.unpack_from(e + "i", movie, rel + 16)
+    first = rel + 32  # 8-byte chunk header + 24-byte mmap header (ProjectorRays MemoryMapChunk)
+    for i in range(max(0, min(used, (len(movie) - first) // 20))):
+        at = first + i * 20 + 8  # entry: fourCC, len, OFFSET, flags, unk, next
+        (off,) = struct.unpack_from(e + "I", movie, at)
+        if off >= start:
+            struct.pack_into(e + "I", out, at, off - start)
+    return bytes(out)
+
+
+#: Bound on the projector's embedded-file directory (a hostile map must stay O(cap)).
+_MAX_DICT_ENTRIES = 4096
+_MAGIC_RE = re.compile(re.escape(_RIFX_BE) + b"|" + re.escape(_RIFX_LE))
+
+
+def _appl_file_names(data: bytes) -> dict[int, str]:
+    """``{offset of an embedded file: original file name}`` from a projector's ``APPL`` container.
+
+    The projector's own RIFX map holds a ``Dict`` (name table) and a ``List`` (index → ``File`` chunk
+    id) beside the ``File`` chunks that carry each embedded movie/cast/Xtra — the names the movie's
+    Lingo uses (``go(1, "a.dir")``). Layout, as observed on Director 6.5 PPC projectors:
+
+    * ``List``: u32 0, u32 0, u32 count, u32 count, u16 header size, u16 entry size, then entries
+      ``(u32 mmap index of the File chunk, u32 kind)``.
+    * ``Dict``: u32 string-table offset (relative to byte 8), u32 string-table length, then the same
+      list header; entries ``(u32 name offset, u32 List index)``; a name is ``u32 length + bytes``.
+
+    The map addresses chunks by ABSOLUTE projector offsets, and a ``File`` entry points straight at
+    the embedded file's own RIFX header. Malformed or absent tables → ``{}``.
+    """
+    probe: tuple[bytes, bool] | None = None
+    off = -1
+    for hit in _MAGIC_RE.finditer(data):  # one linear pass over both magics
+        probe = _codec_at(data, hit.start())
+        if probe is not None and probe[0] == _PROJECTOR_CODEC:
+            off = hit.start()
+            break
+    if off < 0 or probe is None:
+        return {}
+    be = probe[1]
+    e = ">" if be else "<"
+
+    def cc(at: int) -> bytes:
+        return data[at : at + 4] if be else data[at : at + 4][::-1]
+
+    try:
+        (mmap_at,) = struct.unpack_from(e + "I", data, off + 24)
+        if cc(mmap_at) != b"mmap":
+            mmap_at += off
+        if cc(mmap_at) != b"mmap":
+            return {}
+        hdr, ent = struct.unpack_from(e + "hh", data, mmap_at + 8)
+        (used,) = struct.unpack_from(e + "i", data, mmap_at + 16)
+        chunks: dict[int, tuple[bytes, int, int]] = {}  # mmap index -> (tag, length, offset)
+        for i in range(max(0, min(used, _MAX_DICT_ENTRIES))):
+            at = mmap_at + 8 + hdr + i * ent
+            ln, co = struct.unpack_from(e + "II", data, at + 4)
+            chunks[i] = (cc(at), ln, co)
+
+        def payload(tag: bytes) -> bytes:
+            hit = next((c for c in chunks.values() if c[0] == tag), None)
+            return data[hit[2] + 8 : hit[2] + 8 + hit[1]] if hit else b""
+
+        lst, dct = payload(b"List"), payload(b"Dict")
+        if len(lst) < 20 or len(dct) < 36:
+            return {}
+        (n_list,) = struct.unpack_from(e + "I", lst, 8)
+        l_hdr, l_ent = struct.unpack_from(e + "HH", lst, 16)
+        file_ids = [
+            struct.unpack_from(e + "I", lst, l_hdr + i * l_ent)[0]
+            for i in range(min(n_list, _MAX_DICT_ENTRIES))
+        ]
+        (str_off,) = struct.unpack_from(e + "I", dct, 0)
+        (n_dict,) = struct.unpack_from(e + "I", dct, 16)
+        (d_hdr, d_ent) = struct.unpack_from(e + "HH", dct, 24)
+        names: dict[int, str] = {}
+        for i in range(min(n_dict, _MAX_DICT_ENTRIES)):
+            name_off, idx = struct.unpack_from(e + "II", dct, 8 + d_hdr + i * d_ent)
+            at = 8 + str_off + name_off
+            (n_len,) = struct.unpack_from(e + "I", dct, at)
+            name = dct[at + 4 : at + 4 + min(n_len, 1024)].decode("mac_roman")
+            fid = file_ids[idx] if idx < len(file_ids) else -1
+            if fid in chunks and chunks[fid][0] == b"File" and name:
+                names[chunks[fid][2]] = name  # a File entry points AT the embedded RIFX
+        return names
+    except (struct.error, IndexError):
+        return {}
+
+
+def embedded_movie_names(data: bytes, projector: str) -> dict[str, str]:
+    """``{carved member file name: original embedded file name}`` for the projector named
+    ``projector`` — so a carved ``<projector>.director-cast-<i>.dir`` can be found by the name its
+    siblings' Lingo uses. Mirrors the carve naming in :func:`director_cast_extract`; ``{}`` when the
+    projector carries no name table."""
+    by_offset = _appl_file_names(data)
+    if not by_offset:
+        return {}
+    return {
+        _carve_name(projector, i, bool(m["afterburned"])): by_offset[cast(int, m["offset"])]
+        for i, m in enumerate(_find_movies(data))
+        if cast(int, m["offset"]) in by_offset
+    }
+
+
+def _carve_name(projector: str, i: int, afterburned: bool) -> str:
+    return f"{projector}{_CARVE_MARKER}{i}{_carve_ext(afterburned)}"
+
+
 def _carve_ext(afterburned: bool) -> str:
     """Standalone-movie extension for a carved cast: ``.dcr`` for afterburned/compressed movies
     (published Shockwave), ``.dir`` for an uncompressed editable movie. Both route to ProjectorRays
@@ -210,7 +393,7 @@ def director_cast_extract(target: str, context: IntakeReport) -> list[Finding]:
     try:
         if not p.is_file():
             return []
-        head = _read_capped(p, 16)
+        head = read_capped(p, 32)
         filesize = p.stat().st_size
     except OSError:
         return []
@@ -224,14 +407,13 @@ def director_cast_extract(target: str, context: IntakeReport) -> list[Finding]:
         if not _pe_has_appended_movie(p, filesize):
             return []
     else:
-        off = _projector_movie_offset(head, filesize)
-        # CONFIRM the header actually points at a RIFX/XFIR movie before the full read — rejects a
-        # coincidental 2-letter file whose bytes[4:8] happen to be a plausible offset.
-        if off is None or _magic_at(p, off) not in (_RIFX_BE, _RIFX_LE):
+        # CONFIRM the header actually points at a RIFX/XFIR container before the full read — rejects
+        # a coincidental ``PJnn`` file whose bytes[4:8] happen to be a plausible offset.
+        if mac_projector_container(p, head) is None:
             return []
 
     try:
-        data = _read_capped(p, _MAX_READ)
+        data = read_capped(p, _MAX_READ)
     except OSError as exc:
         return [_note(target, name, f"projector-like carrier but unreadable ({exc})")]
 
@@ -255,30 +437,38 @@ def director_cast_extract(target: str, context: IntakeReport) -> list[Finding]:
 
     findings: list[Finding] = []
     carved: list[str] = []
+    original = _appl_file_names(data)  # the projector's own names for its embedded files
     for i, m in enumerate(movies):
-        ext = _carve_ext(bool(m["afterburned"]))
-        out = p.with_name(f"{name}{_CARVE_MARKER}{i}{ext}")
+        out = p.with_name(_carve_name(name, i, bool(m["afterburned"])))
         off = cast(int, m["offset"])
         length = cast(int, m["length"])
+        blob = data[off : off + length]
+        if m["codec"] in ("MV93", "MC95"):
+            blob = _rebase_memory_map(blob, off, m["endian"] == "big")
         try:
-            if not (out.is_file() and out.stat().st_size == length):  # idempotent re-runs
-                out.write_bytes(data[off : off + length])
+            # idempotent re-runs; compare CONTENT, not size — a stale carve from before the memory-map
+            # rebase has the same length but unreadable absolute offsets.
+            if not (out.is_file() and out.stat().st_size == length and out.read_bytes() == blob):
+                out.write_bytes(blob)
         except OSError as exc:
             findings.append(_note(target, name, f"could not write carved movie {out.name} ({exc})"))
             continue
         carved.append(out.name)
+        embedded_name = original.get(off, "")
         findings.append(
             Finding(
                 kind="director-cast",
                 layer=Layer.GUEST,
                 summary=(
                     f"{name}: carved embedded Director movie -> {out.name} "
-                    f"(codec {m['codec']}, {'afterburned' if m['afterburned'] else 'uncompressed'}) "
+                    + (f'(originally "{embedded_name}") ' if embedded_name else "")
+                    + f"(codec {m['codec']}, {'afterburned' if m['afterburned'] else 'uncompressed'}) "
                     f"— routed to ProjectorRays"
                 ),
                 detail={
                     "from": name,
                     "carved": out.name,
+                    "embedded_name": embedded_name or None,
                     "module_id": "director",
                     "codec": m["codec"],
                     "afterburned": m["afterburned"],
@@ -293,6 +483,11 @@ def director_cast_extract(target: str, context: IntakeReport) -> list[Finding]:
                 confidence=Confidence.HIGH,
                 target_path=target,
             )
+        )
+
+    if len(movies) >= _MAX_CASTS:
+        findings.append(
+            _note(target, name, f"carve cap reached: only the first {_MAX_CASTS} movies carved")
         )
 
     # A runtime verdict on the SOURCE projector so the report names it Director (not just a native
@@ -310,6 +505,8 @@ def director_cast_extract(target: str, context: IntakeReport) -> list[Finding]:
                 "module_id": "director",
                 "kind": "projector",
                 "embedded_casts": carved,
+                "projector_header": "MZ" if head[:2] == b"MZ" else head[:4].decode("latin-1"),
+                "ppc_pef": b"Joy!peff" in head,
                 "deep_reader": "ProjectorRays (Lingo decompile)",
                 "via": "director-cast-extract",
             },
@@ -335,4 +532,4 @@ def _note(target: str, name: str, reason: str) -> Finding:
     )
 
 
-__all__ = ["director_cast_extract"]
+__all__ = ["director_cast_extract", "embedded_movie_names"]

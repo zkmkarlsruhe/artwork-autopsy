@@ -1,4 +1,4 @@
-"""Storage adapters (charter Storage port): local fs (working), artwork drive, S3 (stub).
+"""Storage adapters (charter Storage port): local fs (working), artwork drive.
 
 :func:`build_storage` is the ONE place ``settings.storage.backend`` is consulted —
 the CLI, API, web UI and worker all build their adapter here so they can never
@@ -18,9 +18,9 @@ def build_storage(settings: Settings) -> Storage:
 
         return DriveStorage(root=settings.storage.root)
     if backend == "s3":
-        # The S3 adapter exists (storage/s3.py) but the pipeline still needs a local
-        # materialization step before it is usable end-to-end — refuse loudly rather
-        # than run a job that finds no bundle in its scratch workspace.
+        # No S3 adapter ships (the pipeline needs a local materialization step before one
+        # is usable end-to-end) — refuse loudly rather than run a job that finds no bundle
+        # in its scratch workspace.
         raise NotImplementedError("storage backend 's3' is not wired end-to-end yet")
     from autopsy.storage.local import LocalStorage
 

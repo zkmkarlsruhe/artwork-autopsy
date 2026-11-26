@@ -1,0 +1,13 @@
+{
+  "_comment": "A-line trap names, keyed by the normalised trap word (OS traps: 0xA000|low byte; Toolbox traps: 0xA800|low 10 bits, auto-pop bit removed). Partial: only traps whose number is certain; others are reported by number.",
+  "A000": "_Open", "A001": "_Close", "A002": "_Read", "A003": "_Write", "A004": "_Control", "A005": "_Status",
+  "A01E": "_NewPtr", "A01F": "_DisposePtr", "A022": "_NewHandle", "A023": "_DisposeHandle",
+  "A024": "_SetHandleSize", "A025": "_GetHandleSize", "A029": "_HLock", "A02A": "_HUnlock",
+  "A02E": "_BlockMove", "A02F": "_PostEvent", "A03B": "_Delay", "A06E": "_SlotManager", "A07C": "_ADBOp",
+  "A0AD": "_Gestalt",
+  "A80D": "_Count1Resources", "A80E": "_Get1IndResource", "A815": "_SCSIDispatch", "A81F": "_Get1Resource",
+  "A860": "_WaitNextEvent", "A884": "_DrawString", "A891": "_LineTo", "A893": "_MoveTo",
+  "A970": "_GetNextEvent", "A975": "_TickCount", "A997": "_OpenResFile", "A99A": "_CloseResFile",
+  "A9A0": "_GetResource", "A9A1": "_GetNamedResource", "A9A3": "_ReleaseResource", "A9C8": "_SysBeep",
+  "A9EE": "_Pack7", "A9F4": "_ExitToShell", "A9FF": "_Debugger", "ABFF": "_DebugStr"
+}

@@ -2,6 +2,11 @@
    host / guest / network sections + entry point + fidelity risks + suggestions. ``manifest`` is the
    IntakeReport model dumped to JSON (a dict); ``runbook`` + ``suggestions`` are the other artifacts.
    No further polling — this fragment replaces the live view and the loop stops. #}
+{# One flagged unknown: question + status badge + the citations that answer it. A manifest written
+   before unknowns had a status (the summary is a model, the manifest a raw dict) carries a string. #}
+{% macro unknown_li(u) -%}
+{% if u is string %}<li>{{ u }}</li>{% else %}<li>{{ u.question }} <span class="badge">{{ u.status or "open" }}</span>{% if u.answered_by %}<br><span class="muted">answered by: {% for c in u.answered_by %}<code>{{ c }}</code>{% if not loop.last %}; {% endif %}{% endfor %}</span>{% endif %}{% if u.notes %}<br><span class="muted">unverified notes: {{ u.notes | join("; ") }}</span>{% endif %}</li>{% endif %}
+{%- endmacro %}
 {% set ep = manifest.entry_point %}
 {% set layers = manifest.layers or {} %}
 {% set host = layers.host or {} %}
@@ -17,7 +22,42 @@
       <span class="badge">confidence: {{ manifest.confidence or "?" }}</span>
       {% if manifest.work_kind %}<span class="badge">{{ manifest.work_kind }}</span>{% endif %}
     </p>
+    {% if pdf_pending %}
+    {# provisional record (LLM narration still running): re-render the card until the PDF lands #}
+    <p class="muted" hx-get="/ui/jobs/{{ job_id }}" hx-trigger="every 20s" hx-target="#status" hx-swap="innerHTML">PDF reports are being prepared with the final record&hellip;</p>
+    {% endif %}
   </header>
+  <p class="job-id">job <code>{{ job_id }}</code> &middot; <a href="/">all analyses / new upload</a></p>
+  {% if status == "done-partial" %}
+  <p class="notice">This result is <strong>partial</strong>: the analysis could not settle everything
+    (see &ldquo;What is uncertain&rdquo;). If you know more about how the work ran, add it under
+    &ldquo;Run again with more context&rdquo; at the end of this page.</p>
+  {% elif status == "failed" %}
+  <p class="notice error">The analysis stopped before it finished{% if error %}: <code>{{ error }}</code>{% endif %}.
+    What it found up to that point is shown below.</p>
+  {% endif %}
+
+  {# The revival answer leads: the researcher report's brief (how it starts and runs, what it
+     needs, whether it needs the internet). Escaped + contact-masked by the report renderer. #}
+  {% if brief_html %}<div class="revival">{{ brief_html | safe }}</div>{% endif %}
+  {# Researcher report next (the work in plain language), the technical annex second, the raw
+     record files last (bottom of the card). #}
+  {% if reports and (reports["researcher-report.html"] or reports["researcher-report.pdf"]) %}
+  <p class="actions report-files researcher-report">
+    <b>Researcher report:</b>
+    {% if reports["researcher-report.html"] %}<a href="/jobs/{{ job_id }}/files/researcher-report.html" target="_blank" rel="noopener">View</a>{% endif %}
+    {% if reports["researcher-report.html"] and reports["researcher-report.pdf"] %} &middot; {% endif %}
+    {% if reports["researcher-report.pdf"] %}<a href="/jobs/{{ job_id }}/files/researcher-report.pdf" download>PDF</a>{% endif %}
+  </p>
+  {% endif %}
+  {% if reports and (reports["report.pdf"] or reports["report.html"]) %}
+  <p class="actions report-files technical-annex">
+    <b>Technical annex:</b>
+    {% if reports["report.html"] %}<a href="/jobs/{{ job_id }}/files/report.html" target="_blank" rel="noopener">View</a>{% endif %}
+    {% if reports["report.pdf"] and reports["report.html"] %} &middot; {% endif %}
+    {% if reports["report.pdf"] %}<a href="/jobs/{{ job_id }}/files/report.pdf" download>PDF</a>{% endif %}
+  </p>
+  {% endif %}
 
   {# At a glance — the ~10-second researcher read, assembled deterministically from the manifest
      (autopsy.domain.summary). Leads with what the work IS, then how it runs / behaves / what it
@@ -48,7 +88,7 @@
       {% endif %}
       {% if summary.unknowns %}
       <p>Open questions:</p>
-      <ul>{% for u in summary.unknowns %}<li>{{ u }}</li>{% endfor %}{% if summary.unknowns_overflow %}<li class="muted">(+{{ summary.unknowns_overflow }} more)</li>{% endif %}</ul>
+      <ul>{% for u in summary.unknowns %}{{ unknown_li(u) }}{% endfor %}{% if summary.unknowns_overflow %}<li class="muted">(+{{ summary.unknowns_overflow }} more)</li>{% endif %}</ul>
       {% endif %}
     </div>
     {% if summary.verdict %}<p class="verdict"><strong>Verdict:</strong> {{ summary.verdict }}</p>{% endif %}
@@ -84,7 +124,8 @@
     {% endif %}
     {% if inv.unknowns %}
     <p class="muted">Flagged unknowns:</p>
-    <ul>{% for u in inv.unknowns %}<li>{{ u }}</li>{% endfor %}</ul>
+    {# a manifest from before 2026-10-15 may still list session notes as unknowns: meta, not shown here #}
+    <ul>{% for u in inv.unknowns %}{% set q = u if u is string else u.question %}{% if "session incomplete:" not in q and "citation(s) failed grounding" not in q %}{{ unknown_li(u) }}{% endif %}{% endfor %}</ul>
     {% endif %}
     {% if inv.unexplored %}
     <p class="muted">Deliberately unexplored:</p>
@@ -103,6 +144,10 @@
       {% if ep.evidence %}<p class="muted">{{ ep.evidence }}</p>{% endif %}
     {% else %}
       <p class="muted">Unresolved.</p>
+      {% for f in manifest.findings or [] if f.kind == "entry-candidates" %}
+      <p class="muted">{{ f.summary }}</p>
+      <ul>{% for c in f.detail.applications or f.detail.stacks or [] %}<li><code>{{ c.path }}</code></li>{% endfor %}</ul>
+      {% endfor %}
     {% endif %}
   </section>
 
@@ -167,6 +212,23 @@
   </section>
   {% endif %}
 
+  {# The classic-Mac Finder layer: icon layouts read from the disc catalog, schematics served by
+     the finder-layout route from the job's analysis/finder-layout/ dir. #}
+  {% set finder = (manifest.findings or []) | selectattr("kind", "equalto", "finder-layout") | list %}
+  {% if finder %}
+  <section class="finder-layout">
+    <h3>Finder layer</h3>
+    {# the carrier tag decides: AppleDouble sidecars in an archive are no disc (pre-tag records read as a catalog) #}
+    {% set on_disc = (finder | selectattr("detail.carrier", "equalto", "hfs-catalog") | list) or (finder | rejectattr("detail.carrier", "defined") | list) %}
+    <p class="section-help">What the Mac Finder shows of this {{ "disc" if on_disc else "copy" }} before any program runs: where each icon sits in each folder window and on the desktop, and which custom icons the items carry. Read from {{ "the disc&rsquo;s catalog"|safe if on_disc else "Mac Finder metadata files (AppleDouble) that came with the copied files" }}; the pictures redraw the stored icons at their stored positions. Whether a running Finder keeps these positions is checked in a live run.</p>
+    <ul>
+    {% for f in finder %}
+      <li>{{ f.summary }}{% if f.detail and f.detail.schematic %}<br><img alt="icon layout schematic" loading="lazy" style="max-width:100%;image-rendering:pixelated" src="/ui/jobs/{{ job_id }}/{{ f.detail.schematic }}">{% endif %}</li>
+    {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+
   {# The 3 conservation layers (DESIGN §1B). #}
   <section class="layers">
     <p class="section-help">The work described in three layers: the <strong>machine</strong> it expects (operating system, screen, attached hardware), the <strong>application</strong> itself (the software it runs inside and the other files it needs), and what it reaches out to on the <strong>internet</strong>.</p>
@@ -174,7 +236,7 @@
       <h3>Host / machine</h3>
       <ul>
         <li>Base OS: {{ host.base_os or "?" }}</li>
-        <li>Arch: {{ host.arch or "?" }}</li>
+        <li>Work code arch: {{ host.arch or "?" }}</li>
         <li>Display: {{ host.display or "?" }}</li>
         <li>Resolution: {{ host.resolution or "?" }}</li>
       </ul>
@@ -275,7 +337,21 @@
   </details>
   {% endif %}
 
+  {% if understand_html %}
+  <details class="understand">
+    <summary>Understanding &mdash; the analysis' narration of what the work is and how it runs</summary>
+    {{ understand_html | safe }}
+  </details>
+  {% endif %}
+
+  {% include "_results.html" %}
+
   <p class="actions">
+    {% if reports and reports["researcher-report.pdf"] %}<a href="/jobs/{{ job_id }}/files/researcher-report.pdf" download>Researcher report (PDF)</a> &middot; {% endif %}
+    {% if reports and reports["report.pdf"] %}<a href="/jobs/{{ job_id }}/files/report.pdf" download>Technical annex (PDF)</a> &middot; {% endif %}
+    {% if reports and reports["report.html"] %}<a href="/jobs/{{ job_id }}/files/report.html" target="_blank" rel="noopener">Technical annex (HTML)</a> &middot; {% endif %}
     <a href="/jobs/{{ job_id }}/artifacts">Download artifacts (KB · Runbook · Suggestions)</a>
   </p>
+
+  {% include "_rerun.html" %}
 </div>

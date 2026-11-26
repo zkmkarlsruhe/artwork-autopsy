@@ -2,14 +2,15 @@
 value objects it groups with.
 
 PURE pydantic, dumb data. NO framework imports (charter rule #4). Depends only on the shared
-enums (``.enums``) and stdlib.
+enums (``.enums``), the leaf ``autopsy.textutil`` and stdlib.
 """
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from autopsy.domain.model.enums import Authority, Confidence, CopyRole, Layer
+from autopsy.textutil import mask_personal_contacts_in
 
 # ---------------------------------------------------------------------------
 # The atomic unit of knowledge: a Finding
@@ -40,9 +41,48 @@ class Finding(BaseModel):
     evidence: str = Field(description="What backs the claim (e.g. 'PE imports: qtmlclient.dll').")
     source_tool: str = Field(description="Tool + version that produced it, e.g. 'siegfried 1.11'.")
     confidence: Confidence = Field(default=Confidence.HIGH)
+    #: WHO says so — the precedence that decides a conflict (DESIGN §3 / §9.1). Defaults to
+    #: DETERMINISTIC because almost every Finding is parsed from bytes by a tool; the conservator
+    #: intake (``domain.context``) and the LLM seams set theirs explicitly. This used to live in
+    #: ``detail["authority"]``, which NOTHING read — so a conservator's "no IP network" lost to a
+    #: strings hit and the report asserted internet traffic for an offline 1994 work.
+    authority: Authority = Field(default=Authority.DETERMINISTIC)
     target_path: str | None = Field(
         default=None, description="Member path the finding is about, if file-scoped."
     )
+    target_sha256: str | None = Field(
+        default=None,
+        description="sha256 of the target member's bytes (the run-graph node digest), stamped at "
+        "fold time; None when the target maps to no graphed member. Not part of ``finding_key``.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _authority_from_legacy_detail(cls, data: object) -> object:
+        """Recover ``authority`` from the pre-field ``detail["authority"]`` when re-reading an old
+        manifest. Every manifest written before the field existed carries the conservator's
+        authority only in that dict key; ``corpus_narrate.py`` re-narrates exactly those, so
+        without this the evaluation harness cannot measure the thing the field was added for."""
+        if isinstance(data, dict) and "authority" not in data:
+            legacy = (data.get("detail") or {}).get("authority")
+            if legacy:
+                return {**data, "authority": legacy}
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def _mask_personal_contacts(cls, data: object) -> object:
+        """Personal e-mail addresses / phone numbers lifted from work content (a speaker's text on a
+        conference disc, a readme) are masked HERE, where every fact enters the record — so the KB,
+        the reports and every prompt built from findings carry ``j…@example.org``, never the
+        address. ``target_path`` is a member path and stays the real one."""
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        for key in ("summary", "evidence", "detail"):
+            if key in out:
+                out[key] = mask_personal_contacts_in(out[key])
+        return out
 
 
 class DecompileResult(BaseModel):
@@ -70,6 +110,24 @@ class DecompileResult(BaseModel):
     report_path: str | None = Field(
         default=None,
         description="Optional decompiler report/manifest path, if the reader wrote one.",
+    )
+
+
+class ContentCopies(BaseModel):
+    """Byte-identical decompile targets that were deep-read ONCE (``domain.phases.deepread``).
+
+    The typed alias channel from deep-read to the causal pass: ``read_as`` is the member actually
+    decompiled, ``copies`` every member sharing its bytes (``read_as`` first), ``outdirs`` the
+    decompiled trees that read produced. The causal pass re-anchors those trees' results onto each copy
+    that lives in a different directory, where its relative references resolve differently."""
+
+    model_config = ConfigDict(frozen=True)
+
+    read_as: str = Field(description="Member id of the copy that was deep-read.")
+    copies: list[str] = Field(description="Member ids sharing its bytes, read_as first.")
+    sha256: str = Field(description="The shared content hash.")
+    outdirs: list[str] = Field(
+        default_factory=list, description="Decompiled-source trees the one read produced."
     )
 
 
@@ -108,6 +166,13 @@ class EntryPoint(BaseModel):
     )
     evidence: str = Field(description="e.g. 'PE subsystem GUI; autorun.inf open=PLAY.exe'.")
     confidence: Confidence = Field(default=Confidence.HIGH)
+
+    @field_validator("path")
+    @classmethod
+    def _member_path(cls, v: str) -> str:
+        """A member path, never the analyst's jail address of it: the ``unpacked:`` root label
+        names the same member root the deterministic paths are relative to."""
+        return v.removeprefix("unpacked:").lstrip("/") if v.startswith("unpacked:") else v
 
 
 # ---------------------------------------------------------------------------

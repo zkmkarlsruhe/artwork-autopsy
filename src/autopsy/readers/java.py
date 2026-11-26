@@ -288,6 +288,14 @@ _JADX_SCAN_CAP = 8 * 1024 * 1024
 #: Bounded budget for the pure-Python .class/jar constant-pool net-primitive string scan.
 _CLASS_STRINGS_CAP = 4 * 1024 * 1024
 _CLASS_ENTRY_CAP = 8 * 1024 * 1024  # skip a single (possibly zip-bomb) .class larger than this
+#: Cap on the MANIFEST.MF inflate. A real manifest is a few KB of text; a jar is free to DECLARE a
+#: gigabyte one that compresses to nothing, and jars are deliberately exempt from the nested-archive
+#: guard, so this is the only thing standing between a hostile jar and the runner's memory. Read the
+#: prefix through ``ZipFile.open`` (streamed, stops at the cap) rather than ``ZipFile.read`` (which
+#: inflates the whole member first, then slices — too late).
+_MANIFEST_CAP = 1024 * 1024  # 1 MiB
+#: Bytes of a ``.class`` needed for the era probe: CAFEBABE + minor + major.
+_CLASS_HEAD_BYTES = 8
 _CLASS_ENTRIES_CAP = 2000
 _PRINTABLE_RUN = re.compile(rb"[\x20-\x7e]{4,}")
 
@@ -465,7 +473,9 @@ def _manifest_and_era_findings(target: str) -> list[Finding]:
         # -- MANIFEST.MF --
         main_class: str | None = None
         if "META-INF/MANIFEST.MF" in names:
-            attrs = _parse_manifest(zf.read("META-INF/MANIFEST.MF").decode("utf-8", "replace"))
+            with zf.open("META-INF/MANIFEST.MF") as fh:
+                raw = fh.read(_MANIFEST_CAP)
+            attrs = _parse_manifest(raw.decode("utf-8", "replace"))
             main_class = attrs.get("Main-Class") or None
             class_path = attrs.get("Class-Path") or ""
             if main_class:
@@ -553,7 +563,9 @@ def _era_finding(target: str, era: str, name: str) -> Finding:
 def _class_era_from_zip(zf: zipfile.ZipFile, names: list[str]) -> str | None:
     for n in names:
         if n.endswith(".class"):
-            head = zf.read(n)[:8]
+            # Stream the 8-byte header out; ``zf.read(n)`` would inflate the entire class first.
+            with zf.open(n) as fh:
+                head = fh.read(_CLASS_HEAD_BYTES)
             return _class_era(head)
     return None
 

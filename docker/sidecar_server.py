@@ -3,7 +3,7 @@
 One stateless FastAPI app fronts a decompiler (ProjectorRays / FFDec / JADX / ilspycmd /
 AssetRipper). The caller POSTs an artifact to ``/decompile`` and gets the tool's output tree back
 as a tar stream — NO shared ``/state`` mount, NO ``docker exec``, no host==container path
-assumption (the coupling that silently hid netarium's Lingo when the workspace wasn't at ``/state``).
+assumption (the coupling that silently hid a Japanese Director work's Lingo when the workspace wasn't at ``/state``).
 
 Deliberately dependency-light: ``fastapi`` / ``uvicorn`` / ``python-multipart`` + stdlib only. It
 does NOT import ``autopsy`` — it ships in the side-car image, not the worker. The ONLY per-runtime

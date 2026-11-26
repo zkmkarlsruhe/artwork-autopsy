@@ -17,7 +17,7 @@
 # structural fact even when THIS side-car is ABSENT — then the FFDec decompile degrades to a flagged
 # note (the graceful-degradation contract).
 
-FROM eclipse-temurin:26-jre AS flash-deep-read
+FROM eclipse-temurin:26-jre@sha256:0dbf52b3861a84e2a19c503245504e5a71a5f071ccb9c48997efd4a3454a52b7 AS flash-deep-read
 
 # Pinned JPEXS FFDec release. Bump deliberately; verify on the box.
 ARG FFDEC_VERSION=26.2.1
@@ -26,6 +26,17 @@ ARG FFDEC_VERSION=26.2.1
 # (non-root) uid can run the exporter without a writable home of its own.
 ENV HOME=/tmp
 
+# Outbound port 80 is blocked on this network, and every Debian/Ubuntu base ships apt sources
+# pointing at http://. The build then dies on "Could not connect to archive.ubuntu.com:80 …
+# connection timed out", and because apt ends up with no package lists it reports the
+# package as having "no installation candidate" — which reads like the package was removed
+# upstream and sends you looking in entirely the wrong place. Port 443 works fine: verified
+# on the same host, same image, https sources, python3 installs in seconds.
+# Only Ubuntu's sources: Debian's CDN answers on 80 today, and debian:*-slim ships without
+# ca-certificates, so forcing https there would break a build that currently works.
+RUN [ -f /etc/apt/sources.list.d/ubuntu.sources ] \
+    && sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources || true \
+    ; printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/99-retries
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip \
     # --- JPEXS FFDec (cross-platform zip: ffdec.sh + ffdec.jar + lib/) → /opt/ffdec ---
     && curl -fsSL "https://github.com/jindrapetrik/jpexs-decompiler/releases/download/version${FFDEC_VERSION}/ffdec_${FFDEC_VERSION}.zip" -o /tmp/ffdec.zip \

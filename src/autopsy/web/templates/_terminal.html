@@ -2,8 +2,9 @@
    with no polls — it must NOT fall back to the live view, whose /head poll would return the terminal
    reload trigger and loop the full-view fetch every 2s (the redraw bug this fragment fixes). #}
 <div class="live">
-  <p class="job-id">job <code>{{ job_id }}</code></p>
+  <p class="job-id">job <code>{{ job_id }}</code> &middot; <a href="/">all analyses / new upload</a></p>
   <p class="phase{% if status == 'failed' %} error{% endif %}">{{ status }}</p>
   {% if error %}<p class="error">{{ error }}</p>{% endif %}
   <p class="muted">No report artifacts were produced for this job.</p>
+  {% include "_rerun.html" %}
 </div>

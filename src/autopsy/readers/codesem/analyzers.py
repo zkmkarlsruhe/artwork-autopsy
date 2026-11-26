@@ -14,7 +14,7 @@ control-flow shapes (via ``.scm``), trace arguments a shallow (single-file, same
 their source (via the resolution helpers). The façade converts the facts to Findings. Adding a
 language = drop its ``.scm`` queries + register its analyzers here; the interface never changes.
 
-Coverage today (the Breaking-the-News target set):
+Coverage today (the PHP+Flash news-work target set):
   * dispatch_php   — front-controller: ``$_GET['m']`` → ``switch($m)`` → per-case ``include`` handler
   * sinks_php      — ``exec``/``shell_exec``/``system``/… command sinks (+ the ``.sh`` they run)
   * includes_php   — ``include``/``require`` of a URL / constructed arg (RFI) + what it ships
@@ -30,6 +30,7 @@ import re
 from collections.abc import Callable
 from typing import Any
 
+from autopsy.domain.url_hygiene import names_namespace
 from autopsy.readers.codesem import nethost as NH
 from autopsy.readers.codesem import parse as P
 from autopsy.readers.codesem import queryrun as Q
@@ -252,6 +253,22 @@ def _declarator_name(func: Any) -> Any | None:
     return None
 
 
+#: The text before a literal that makes it the operand of a comparison or a ``case`` label.
+_COMPARED = re.compile(
+    r"(?:[=!]==?|\.(?:Equals|StartsWith|EndsWith|equals|startsWith)\()\s*$|\bcase\s+$"
+)
+#: ``<modifiers> <type> Name = `` right before a literal on its line: the holder.
+_LINE_HOLDER = re.compile(r"(?:^|[\s(,{;])([A-Za-z_]\w*)\s*=\s*$")
+
+
+def _line_prefix(parsed: P.ParsedSource, node: Any) -> str:
+    """The source text from the start of ``node``'s line up to ``node``, without the literal's own
+    opening quote / ``@`` / ``$`` (a grammar may hand over the inner fragment of a string)."""
+    start = int(node.start_byte)
+    head = parsed.src[parsed.src.rfind(b"\n", 0, start) + 1 : start]
+    return head.decode("utf-8", "replace").rstrip("\"'`@$")
+
+
 def causal(parsed: P.ParsedSource, member: str, trigger_hint: str = "") -> list[CodeFact]:
     """Seam-first invocation causality: for every URL/file-ref seam literal, the static path UP to it —
     trigger (why) → invoker (by-what) → mechanism (how) → seam. Generic across all grammars; the
@@ -272,8 +289,14 @@ def causal(parsed: P.ParsedSource, member: str, trigger_hint: str = "") -> list[
             continue
         mech = inv = ""
         trig = trigger_hint or _path_trigger(member)
+        prefix = _line_prefix(parsed, s)
+        if _COMPARED.search(prefix):
+            continue  # ``x == "http://…"`` / ``case "http://…":`` compares an identifier, reaches nothing
+        broken = False  # an ERROR node below the holder: the tree's holder is a guess
         cur = s.parent
         while cur is not None:
+            if not mech and cur.type == "ERROR":
+                broken = True
             if not mech and cur.type in (_CALL_TYPES | _ASSIGN_TYPES | _DECL_TYPES):
                 mech = _callee(parsed, cur)
             if not inv and cur.type in _FUNC_TYPES:
@@ -282,6 +305,10 @@ def causal(parsed: P.ParsedSource, member: str, trigger_hint: str = "") -> list[
                 if not trig:
                     trig = _trigger_of(parsed, cur)
             cur = cur.parent
+        if broken and (held := _LINE_HOLDER.search(prefix)):
+            # a large decompiled file can defeat the grammar (error recovery folded a class's
+            # constants into one bogus initializer of ``num``): the line itself names the holder
+            mech = held.group(1) + " ="
         if markup is not None:
             mech, trig = markup[0], (trig or markup[1])
         # Need a real mechanism (a call/assignment/declaration that HOLDS the seam) or markup context.
@@ -294,17 +321,26 @@ def causal(parsed: P.ParsedSource, member: str, trigger_hint: str = "") -> list[
             continue
         seen.add(key)
         why = trig or "load"
+        # ``JsonNamespaceUri = "http://…"``: an XML/JSON namespace identifier, never a reach
+        ns = bool(host) and names_namespace(mech)
         facts.append(
             CodeFact(
-                kind="fetch-mechanism" if host else "behavior",
+                kind="fetch-mechanism" if host and not ns else "behavior",
                 summary=f"on {why}: {mech}(→ {val[:70]})",
                 detail={
-                    "behavior_kind": "network-call" if host else "navigation",
+                    "behavior_kind": "namespace-identifier"
+                    if ns
+                    else "network-call"
+                    if host
+                    else "navigation",
                     "seam": val,
                     "mechanism": mech,
                     "invoker_site": inv or member.rsplit("/", 1)[-1],
                     "trigger": why,
                     "via": "seam-causal",
+                    # the literal IS the value assigned (``x = "http://…"``), not an argument of a
+                    # call inside the assignment (``x = Client.Get("http://…")``)
+                    "held_literal": bool(_LINE_HOLDER.search(prefix)),
                     **({"host": host} if host else {}),
                 },
                 evidence=f"seam-path in {member}",

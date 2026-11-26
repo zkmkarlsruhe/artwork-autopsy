@@ -1,7 +1,7 @@
 """Static tools: the Amiga file family — ``amiga_iff`` / ``amiga_hunk`` / ``amiga_icon``.
 
 A 1990s Amiga artwork is three formats in a trenchcoat, and none of them announce themselves by
-extension (AmigaDOS never needed one). Border Patrol's video side is 111 IFF ILBM frames, 124 HUNK
+extension (AmigaDOS never needed one). One 1994 installation's video side is 111 IFF ILBM frames, 124 HUNK
 executables and 65 Workbench icons — all of which read as anonymous binary blobs without a walker.
 Each tool answers what bytes can settle on their own, parse-never-execute, every read bounded:
 
@@ -28,6 +28,7 @@ from typing import Any
 
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
 from autopsy.static.registry import register_tool
+from autopsy.static.tools.hardware_bus import bus_finding, bus_strings, catalog
 
 _SRC_IFF = "amiga_iff (python IFF walker)"
 _SRC_HUNK = "amiga_hunk (python hunk walker)"
@@ -206,8 +207,8 @@ def amiga_hunk(target: str, context: IntakeReport) -> list[Finding]:
         raw = path.read_bytes()[:_MAX_BYTES]
     except OSError:
         return []
-    if raw[:4] not in (b"\x00\x00\x03\xf3", b"\x00\x00\x03\xe7"):
-        return []
+    if not hunk_kind_of(raw[:_HEADER_SCAN]):
+        return []  # no magic, or 00 00 03 F3 without a HUNK_HEADER behind it (a data collision)
     name = path.name
     try:
         parsed = _read_hunk(target)
@@ -292,7 +293,42 @@ def amiga_hunk(target: str, context: IntakeReport) -> list[Finding]:
                 target_path=target,
             )
         )
+    findings.extend(_hardware_findings(target, name, devices, payload))
     return findings
+
+
+def _hardware_findings(
+    target: str, name: str, devices: list[str], payload: bytes = b""
+) -> list[Finding]:
+    """One ``hardware`` finding per catalogued bus a ``*.device`` opens (serial.device -> serial).
+
+    A catalogued device on that bus is named when its signature is in the program (``MIDI`` in a
+    program that opens ``serial.device`` = a MIDI interface on the serial port).
+    """
+    cat = catalog()
+    out = []
+    for bus, spec in cat["buses"].items():
+        for dev in spec.get("amiga_devices", []):
+            if dev not in devices:
+                continue
+            on_bus = [
+                d["id"]
+                for d in cat["devices"]
+                if d["bus"] == bus and any(s.encode() in payload for s in d.get("strings", []))
+            ]
+            out.append(
+                bus_finding(
+                    target,
+                    name,
+                    bus,
+                    "amiga",
+                    f"opens {dev}",
+                    Confidence.HIGH,
+                    devices=on_bus,
+                    extra={"device_strings": bus_strings(payload, bus)},
+                )
+            )
+    return out
 
 
 #: AmigaDOS resolves a shared library at RUN time via OpenLibrary("name.library") — the name is a
@@ -401,18 +437,81 @@ HUNK_LOAD_BASE = 0x00021000
 
 
 def hunk_kind(target: str | Path) -> str:
-    """``'executable'`` / ``'object'`` / ``''`` — which AmigaDOS HUNK magic ``target`` carries.
+    """``'executable'`` / ``'object'`` / ``''`` — which AmigaDOS HUNK container ``target`` carries.
 
-    AmigaDOS files carry no extension, so the leading magic is the ONLY dispatch signal. Shared by
+    AmigaDOS files carry no extension, so the leading bytes are the ONLY dispatch signal. Shared by
     the run-graph's role classifier (an extension-less HUNK program seeds as a DATA node and would
-    never reach a decompiler) and the m68k deep-reader, so all three agree on what a HUNK file is.
+    never reach a decompiler), the m68k deep-reader and the runtime dispatcher, so all agree on what
+    a HUNK file is.
     """
     try:
         with open(target, "rb") as fh:
-            head = fh.read(4)
+            head = fh.read(_HEADER_SCAN)
     except OSError:
         return ""
-    return {b"\x00\x00\x03\xf3": "executable", b"\x00\x00\x03\xe7": "object"}.get(head, "")
+    return hunk_kind_of(head)
+
+
+#: How much of a file the HUNK_HEADER check reads: the resident-library list + the hunk size table.
+_HEADER_SCAN = 64 * 1024
+#: The block types the FIRST hunk after a HUNK_HEADER can open with (memory flags masked off).
+#: HUNK_DEBUG: SAS/C executables carry a debug block right after the size table (amitools reads it).
+_FIRST_HUNK_TYPES = frozenset({0x3E8, 0x3E9, 0x3EA, 0x3EB, 0x3F1})
+
+
+def _valid_hunk_header(head: bytes) -> bool:
+    """Whether ``head`` is a STRUCTURALLY valid HUNK_HEADER, not just its four magic bytes.
+
+    ``00 00 03 F3`` alone is any big-endian 1011 — a Mac/PC data file can open with it. The loader
+    format after it is strict: a zero-terminated resident-library name list, then table size / first
+    / last hunk (first <= last < table size), one size longword per hunk (memory flags in the top
+    two bits, 11 = an extra attribute longword follows), and the first hunk block (NAME/CODE/DATA/
+    BSS, or a SAS/C DEBUG block). Everything must fit inside ``head``.
+    """
+    try:
+        off, names = 4, 0
+        while (n := _u32(head, off)) != 0:
+            names += 1
+            if names > 64 or n > 256:
+                return False
+            off += 4 + n * 4
+        off += 4
+        table, first, last = _u32(head, off), _u32(head, off + 4), _u32(head, off + 8)
+        if not (0 < table <= _MAX_HUNKS and first <= last < table):
+            return False
+        off += 12
+        for _ in range(last - first + 1):
+            size = _u32(head, off)
+            off += 8 if size >> 30 == 3 else 4
+        return _u32(head, off) & 0x3FFFFFFF in _FIRST_HUNK_TYPES
+    except ValueError:  # truncated — the header ran past the bytes we hold
+        return False
+
+
+def hunk_kind_of(head: bytes) -> str:
+    """:func:`hunk_kind` over bytes already read (an executable needs a valid HUNK_HEADER)."""
+    if head[:4] == b"\x00\x00\x03\xf3":
+        return "executable" if _valid_hunk_header(head) else ""
+    return "object" if head[:4] == b"\x00\x00\x03\xe7" else ""
+
+
+def is_amiga_head(head: bytes) -> bool:
+    """Whether ``head`` carries REAL Amiga evidence, beyond a bare signature collision.
+
+    The runtime dispatcher's gate for the ``amiga`` module: a structurally valid HUNK container, an
+    IFF ``FORM`` whose type is Amiga media (``FORM....AIFF`` is Apple/SGI audio, the common case on a
+    Mac disc), a Workbench DiskObject, or a disk image's AmigaDOS boot block (``DOS`` + a 0-7 flag
+    byte) / Rigid Disk Block.
+    """
+    if hunk_kind_of(head):
+        return True
+    if head[:4] == b"FORM":
+        return head[8:12].decode("latin-1") in _IFF_AMIGA_TYPES
+    if head[:4] == _ICON_MAGIC + b"\x00\x01":
+        return len(head) >= _DISKOBJECT_LEN
+    if head[:3] == b"DOS":
+        return len(head) > 3 and head[3] <= 7
+    return head[:4] == b"RDSK"
 
 
 def hunk_relocated_image(target: str) -> tuple[bytes, list[dict[str, object]]]:

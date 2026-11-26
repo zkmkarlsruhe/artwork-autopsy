@@ -169,3 +169,44 @@ def test_digest_keeps_ambiguous_commodity_for_researcher():
     # confident node SUBTRACTED
     assert "[runtime-dependency] runtime-dependency:guava" not in d
     assert "SUBTRACTED from the authored structure" in d
+
+
+def test_narration_prompt_is_bounded_to_the_model_context(monkeypatch):
+    """Corpus regression 2026-10-07: the understand prompt of a large record overran gwdg-max's
+    window (ContextWindowExceeded, then a paid fallback). The prompt now fits the configured
+    budget and says what was cut."""
+    import asyncio
+
+    from autopsy.ai.understand import LLMUnderstander
+    from autopsy.config import Settings
+    from autopsy.domain.model import IntakeReport, SourceInfo
+
+    m = BehaviorMap()
+    m.upsert("component:entry.html", K.COMPONENT, label="entry.html", summary="the entry page")
+    for i in range(3000):
+        m.upsert(f"component:c{i}", K.COMPONENT, label=f"page{i}.html", summary="x" * 80)
+        m.link(f"component:c{i}", "component:entry.html", R.INVOKES)
+    kb = IntakeReport(job_id="job-big", source=SourceInfo(key="local", filename="w.zip"))
+    kb.behavior_map = m
+    settings = Settings()
+    settings.llm.prompt_budget_tokens = 4000
+    seen: list[str] = []
+
+    class _Agent:
+        async def run(self, prompt, output_type=None):
+            seen.append(prompt)
+            raise RuntimeError("stop here")
+
+    u = LLMUnderstander(settings)
+    monkeypatch.setattr(u, "_get_agent", lambda: _Agent())
+    asyncio.run(u.narrate(kb))
+    assert seen and len(seen[0]) <= 4000 * 3
+    assert "omitted to fit the model's context window" in seen[0]
+
+
+def test_fit_to_budget_never_returns_more_than_the_budget_allows():
+    from autopsy.ai.understand import fit_to_budget
+
+    big = "x" * 50_000
+    out = fit_to_budget(big, 20, what="behavior-map")
+    assert "xxxx" not in out and "omitted" in out  # no room: the marker alone, never the line

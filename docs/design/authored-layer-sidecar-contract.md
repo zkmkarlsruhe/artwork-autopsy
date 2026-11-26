@@ -16,9 +16,9 @@ per-format assumptions**:
 - `.ls` line comments led by `--`, C-family `//`, block `/* */`, HTML `<!--`;
 - email / copyright regexes over the raw text.
 
-Two things are wrong with that, both surfaced by a real Japanese-Director work (netarium):
+Two things are wrong with that, both surfaced by a real Japanese-Director work:
 
-1. **Format knowledge in the wrong layer (overfit).** netarium's Lingo carries *no* `--` comments;
+1. **Format knowledge in the wrong layer (overfit).** its Lingo carries *no* `--` comments;
    its authored layer is the artist's Japanese **`getBehaviorDescription` / `getBehaviorTooltip`
    return strings** and the **descriptive cast-member names**. Capturing those would mean teaching
    `artist_hand.py` the Director behavior-description convention — and then the next runtime's
@@ -119,7 +119,7 @@ plus the ORIGINAL-source text harvest for sidecar-less works.
 
 1. **Contract + Director slice.** Add the `authored` field to the OpenAPI model + `_meta.json`;
    implement the ProjectorRays pass (names + descriptions + on-screen text, UTF-8). Wire
-   `director.py` to fold it in. Prove on netarium: the Japanese descriptions + names populate the
+   `director.py` to fold it in. Prove on that work: the Japanese descriptions + names populate the
    artist's-hand + Cast & scripts sections, 0 mojibake, no in-core Director knowledge.
 2. **Narrow the core harvest** to original source; delete the decompiled-tree walk + `decode_source`
    from `artist_hand.py` once Director proves the path.
@@ -176,7 +176,7 @@ is just extra keys there (already surfaced on `SidecarResult.meta`). The drift-g
 3. **Tests** — `tests/test_sidecar_*`: `_director_authored` on a synthetic prays tree (a Shift-JIS
    name + a `getBehaviorDescription` return) yields UTF-8 `name`+`description` entries; a director
    deep-read test asserts the authored meta becomes `artist-note` findings.
-4. **Deploy + prove** — CI rebuilds the director side-car image; bench auto-updates; rerun netarium:
+4. **Deploy + prove** — CI rebuilds the director side-car image; bench auto-updates; rerun that work:
    the Japanese descriptions + names populate the artist's-hand + Cast & scripts sections, 0 mojibake,
    zero Director convention in autopsy's core.
 

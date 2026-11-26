@@ -10,13 +10,16 @@ from __future__ import annotations
 import contextlib
 import logging
 import re
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from autopsy.domain.model import IntakeReport, Workspace
+from autopsy.domain.model import IntakeReport, Unknown, Workspace
+from autopsy.domain.own_records import is_own_record
 from autopsy.domain.ports import DeepReader
+from autopsy.textutil import mask_personal_contacts
 
 if TYPE_CHECKING:  # avoid an import cycle — only the annotation needs it
     from autopsy.ai.investigate.report import _EndpointOut
@@ -40,6 +43,24 @@ class InvestigationAborted(Exception):
 # ---------------------------------------------------------------------------
 
 
+#: How many recent PROGRESS labels the repeat detector remembers, and how often the same one may
+#: appear in that window before it stops counting as progress. Small on purpose: a real
+#: investigation moves on, so it never fills the window with one label; a model stuck re-reading
+#: the same member does. This is NOT a budget — nothing is capped, the call still runs and still
+#: returns its evidence; it just no longer keeps the idle detector alive.
+_PROGRESS_WINDOW = 12
+_MAX_REPEATS_IN_WINDOW = 4
+
+# Context-budget (measured on a real 39-turn Groq transcript): tool-return payloads accumulate and
+# get re-sent EVERY turn — a linear blow-up (~40k→48k tok/turn) that TPM-kills long runs at ~turn 50.
+# Keep the last N turns' tool results verbatim; stub OLDER ones (the payload is still on disk, so the
+# analyst re-reads if it needs it — lossless). N=8 caps context at a flat ~20k/turn (~2x tail
+# throughput on a fixed TPM cap); the experiment found 6-8 the sweet spot, stub == drop >> summarize.
+KEEP_LAST_TOOL_TURNS = 8
+#: What a stopped explorer thought, kept for the finalizer (it never wrote its draft verdict).
+_MAX_THOUGHTS = 20
+
+
 @dataclass
 class InvestigationDeps:
     """Everything one analyst session's tools operate on."""
@@ -52,6 +73,9 @@ class InvestigationDeps:
     # call (which truncates + 400s on capped-completion models like qwen3.6-27b's 16k limit). Merged
     # with any endpoints the model still inlines in ``final_result`` (back-compat) in ``_to_report``.
     recorded_endpoints: list[_EndpointOut] = field(default_factory=list)
+    # Open questions recorded via ``record_unknown`` / ``resolve_unknown``, seeded from the prior
+    # session's report so a status set in one session carries into the next.
+    unknowns: list[Unknown] = field(default_factory=list)
     deep_reader: DeepReader | None = None
     deadline: float | None = (
         None  # time.monotonic() horizon; None = UNBOUNDED (default — no time cap)
@@ -79,28 +103,34 @@ class InvestigationDeps:
     last_reasoning: str = (
         ""  # last emitted reasoning line (dedup — a restating model shouldn't spam)
     )
+    #: The analyst's own reasoning lines (``think`` + narration), newest last, bounded. A session
+    #: stopped for churn never writes its draft verdict; these carry what it had worked out (the
+    #: boot chain, what the work shows) to the finalizer instead of dropping it.
+    thoughts: deque[str] = field(default_factory=lambda: deque(maxlen=_MAX_THOUGHTS))
     tool_calls: int = 0
     # PROGRESS tool calls only — advances for every tool EXCEPT the no-yield reflective ones
     # (``think`` / ``check_messages``), which touch no evidence. The idle-node loop detector keys on
     # this (not ``tool_calls``) so a model churning purely on think/check_messages — which still bump
     # ``tool_calls`` — is recognised as non-progress and terminated instead of running forever.
     progress_calls: int = 0
+    #: The last few PROGRESS activity labels ("deep-reading x.exe", "noting behavior: …"). A label
+    #: is stable per (tool, target), so a model that keeps re-issuing the SAME call — or alternates
+    #: between two — repeats itself here. The idle detector keys on ``progress_calls``, and a
+    #: repeated real call used to advance it, which is the one way a session could churn forever at
+    #: full LLM cost while the loop believed it was progressing. See ``_checkpoint``.
+    recent_progress: deque[str] = field(default_factory=lambda: deque(maxlen=_PROGRESS_WINDOW))
     resolve_archive_calls: int = (
         0  # spent wayback-specialist spawns (bounded — each is a ~180s sub-agent)
     )
-    self_eval_window: int = 0  # which _SELF_EVAL_EVERY window last fired a self-check (dedup)
-    notes_at_self_eval: int = 0  # yield (notes + recorded endpoints) at the last self-check
-    stall_windows: int = 0  # CONSECUTIVE self-check windows with ~no new yield (loop detector)
+    identity_research_calls: int = 0  # spent research_identity lookups (bounded per session)
+    #: Per (tool, arguments): the digest of the last result, how many calls in a row returned it,
+    #: and the ``tool_calls`` count when it was last delivered in full — the repeat short-circuit
+    #: (``tools.repeat_guard``).
+    call_results: dict[str, tuple[str, int, int]] = field(default_factory=dict)
+    #: Repeats ``repeat_guard`` short-circuited in a row (ends the session past a ceiling).
+    short_circuited: int = 0
     force_finalize: bool = (
         False  # set when stalled too long → the loop breaks to compose the partial
-    )
-    # A3 plan-switch seam. ``falsify`` is the Tier-B1 hook (NOT wired yet): given a stalled hypothesis,
-    # run a refuting experiment against the running VM / archive replay and return a verdict note. When
-    # a stall trips, the loop tries to SWITCH the plan (falsify, else ask the human to redirect) before
-    # finalizing — bounded by ``stall_reroutes`` ≤ ``_MAX_STALL_REROUTES``.
-    falsify: Callable[[str], str | None] | None = None
-    stall_reroutes: int = (
-        0  # how many stalls we've already rerouted (bounded → a real stall still ends)
     )
     # Line ranges the analyst ACTUALLY read, keyed by resolved-file string → [(start, end), ...].
     # Populated by read_slice (the contiguous slice returned) and grep_sources (each hit line). A cited
@@ -136,10 +166,13 @@ class _JailDeps(Protocol):
 def _resolve_jailed(deps: _JailDeps, path: str) -> Path | None:
     """Resolve ``path`` to a real file/dir INSIDE one of the jail roots, or ``None``.
 
-    Accepts ``label:relative/path`` or a bare relative path (tried against every root, first hit
-    wins). The candidate is fully resolved (symlinks followed) and must land inside its root —
-    a ``../`` traversal or a symlink pointing outside the workspace resolves outside and is
-    rejected. Absolute paths are re-anchored as relative (never trusted as-is).
+    Accepts ``label:relative/path``, ``label/relative/path`` (the label written as a folder), the
+    host path a finding records (``detail.outdir`` of a decompile) when it lies inside a root, or a
+    bare relative path (tried against every root, first hit wins). The candidate is fully resolved
+    (symlinks followed) and must land inside its root — a ``../`` traversal or a symlink pointing
+    outside the workspace resolves outside and is rejected. An absolute path outside every root is
+    re-anchored as relative (never trusted as-is). Autopsy's own record files (``is_own_record``)
+    do not exist inside the jail — they are not evidence.
     """
     raw = (path or "").strip()
     label = None
@@ -150,12 +183,23 @@ def _resolve_jailed(deps: _JailDeps, path: str) -> Path | None:
     rel = raw.lstrip("/").strip()
     if not rel or rel in (".", ".."):
         return None
-    for lbl, root in deps.roots:
-        if label is not None and lbl != label:
-            continue
-        cand = (root / rel).resolve()
-        if cand.exists() and cand.is_relative_to(root):
-            return cand
+    tries: list[tuple[str | None, str]] = [(label, rel)]
+    if label is None:
+        head, _, rest = rel.partition("/")
+        if rest and any(head == lbl for lbl, _ in deps.roots):
+            tries.append((head, rest))  # "analysis/flash/…" = "analysis:flash/…"
+    for want, sub in tries:
+        for lbl, root in deps.roots:
+            if want is not None and lbl != want:
+                continue
+            cand = (root / sub).resolve()
+            if cand.exists() and cand.is_relative_to(root) and not is_own_record(cand):
+                return cand
+    if raw.startswith("/"):  # a recorded host path: the file itself, when it lies in a root
+        cand = Path(raw).resolve()
+        for lbl, root in deps.roots:
+            if (label is None or lbl == label) and cand.is_relative_to(root):
+                return cand if cand.exists() and not is_own_record(cand) else None
     return None
 
 
@@ -176,7 +220,8 @@ def _activity(deps: _JailDeps, msg: str) -> None:
     and why. Telemetry only: a broken sink never touches the analysis."""
     if deps.on_activity is None:
         return
-    text = _scrub_text(str(msg or "")).strip()
+    # the analyst may quote what it read: personal contact data never reaches the live view
+    text = mask_personal_contacts(_scrub_text(str(msg or ""))).strip()
     if not text:
         return
     with contextlib.suppress(Exception):
@@ -201,4 +246,6 @@ def _emit_reasoning(deps: _JailDeps, node: Any) -> None:
         if not txt or txt == deps.last_reasoning:
             continue
         deps.last_reasoning = txt
+        if (kept := getattr(deps, "thoughts", None)) is not None:  # the cartographer keeps none
+            kept.append(txt)
         _activity(deps, f"thinking: {txt}")

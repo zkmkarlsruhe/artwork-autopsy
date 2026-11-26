@@ -38,7 +38,9 @@ def test_context_findings_tagged_by_layer() -> None:
     )
     findings = context_findings(ctx)
     assert findings  # non-empty
-    assert all(f.detail.get("authority") == Authority.HUMAN.value for f in findings)
+    # the FIELD, not a detail key: the dict form was written and never read, which is how a
+    # conservator's "no IP network" lost to a strings hit (see test_human_authority_reaches_narrator)
+    assert all(f.authority is Authority.HUMAN for f in findings)
     layers = {f.kind: f.layer for f in findings}
     assert layers["intended-host"] is Layer.HOST
     assert layers["peripherals"] is Layer.HOST

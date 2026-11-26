@@ -15,29 +15,41 @@ from pathlib import Path
 from typing import Any
 
 from autopsy.ai.graph_nav import graph_accessors, score_entry_candidates
-from autopsy.ai.investigate.deps import InvestigationDeps, _emit_reasoning, _resolved_roots
+from autopsy.ai.investigate.deps import (
+    KEEP_LAST_TOOL_TURNS,
+    InvestigationDeps,
+    _emit_reasoning,
+    _resolved_roots,
+)
 from autopsy.ai.investigate.prompts import (
     _finalize_prompt,
+    _fit_history,
     _repair_tool_names,
     _system_prompt,
     _trim_tool_history,
     _user_prompt,
 )
-from autopsy.ai.investigate.report import _InvestigationOutput, _partial_report, _to_report
+from autopsy.ai.investigate.report import (
+    _carried_unknowns,
+    _InvestigationOutput,
+    _partial_report,
+    _to_report,
+)
 from autopsy.ai.investigate.tools import register
-from autopsy.ai.investigate.tools.accumulator import _STALL_FORCE_WINDOWS, _checkpoint
+from autopsy.ai.investigate.tools.accumulator import _checkpoint
+from autopsy.ai.throttle import is_transient_provider_error
+from autopsy.ai.understand import _CHARS_PER_TOKEN
 from autopsy.config import Settings
-from autopsy.domain.model import IntakeReport, InvestigationReport, Workspace
+from autopsy.domain.model import (
+    IdentityResearchRecord,
+    IntakeReport,
+    InvestigationReport,
+    Workspace,
+)
 from autopsy.domain.ports import DeepReader
 
 _log = logging.getLogger("autopsy.ai.investigate")
 
-# Context-budget (measured on a real 39-turn Groq transcript): tool-return payloads accumulate and
-# get re-sent EVERY turn — a linear blow-up (~40k→48k tok/turn) that TPM-kills long runs at ~turn 50.
-# Keep the last N turns' tool results verbatim; stub OLDER ones (the payload is still on disk, so the
-# analyst re-reads if it needs it — lossless). N=8 caps context at a flat ~20k/turn (~2x tail
-# throughput on a fixed TPM cap); the experiment found 6-8 the sweet spot, stub == drop >> summarize.
-_KEEP_LAST_TOOL_TURNS = 8
 #: The tool-step stall detector can't see a NO-TOOL churn — a weakly-agentic model emitting text
 #: instead of tool calls loops with zero tool execution, so ``tool_calls`` never advances. Break the run
 #: after this many consecutive iter-loop nodes with NO tool executed. High enough that a healthy turn
@@ -111,6 +123,9 @@ async def run_investigation(
     wraps it off the event loop); ``guidance`` drains the researcher's unsolicited notes each turn.
     Both absent → the analyst runs fully autonomously (headless/CLI/tests unchanged).
     """
+    if not settings.identity_research.enabled and kb.identity_research.enabled:
+        # the config switch binds every entry path (enrich builds its KB without run_pipeline)
+        kb.identity_research = IdentityResearchRecord(enabled=False, disabled_by="config")
     deps = InvestigationDeps(
         kb=kb,
         roots=_resolved_roots(workspace),
@@ -122,6 +137,7 @@ async def run_investigation(
         guidance=guidance,
         spawn_wayback=spawn_wayback,
         prognose_archives=prognose_archives,
+        unknowns=_carried_unknowns(kb),
     )
     if not deps.roots:
         return _partial_report(deps, "empty evidence workspace (no readable roots)")
@@ -149,13 +165,17 @@ async def run_investigation(
         model,
         deps_type=InvestigationDeps,
         output_type=_InvestigationOutput,
-        system_prompt=_system_prompt(settings.investigate.prompt),
+        system_prompt=_system_prompt(
+            settings.investigate.prompt, identity_research=kb.identity_research.enabled
+        ),
         toolsets=list(extra_toolsets or []),
         capabilities=[
             ProcessHistory(_repair_tool_names(_valid_tools)),
             # Bound the growing context: stub tool-return payloads older than the recent window so
-            # long runs don't blow past the provider's per-minute token cap (see _KEEP_LAST_TOOL_TURNS).
-            ProcessHistory(_trim_tool_history(_KEEP_LAST_TOOL_TURNS)),
+            # long runs don't blow past the provider's per-minute token cap (see KEEP_LAST_TOOL_TURNS).
+            ProcessHistory(_trim_tool_history(KEEP_LAST_TOOL_TURNS)),
+            # ... and the whole request to the configured prompt budget (the model's window).
+            ProcessHistory(_fit_history(settings.llm.prompt_budget_tokens * _CHARS_PER_TOKEN)),
         ],
         # A flaky model HALLUCINATES a tool name (a flaky-model session case: called ``read_bytes``, which does not exist) —
         # with pydantic-ai's default retries=1 a single bad call raises UnexpectedModelBehavior and
@@ -165,10 +185,13 @@ async def run_investigation(
     )
 
     # Bind the analyst tool set (identical names/signatures/docstrings/order to the former closures).
-    register(agent)
+    register(agent, identity_research=kb.identity_research.enabled)
 
-    # NO step cap by default — the wall-clock deadline (checked in every tool) is the honest bound,
-    # so a work with any number of endpoints gets reviewed to completion or gracefully cut on time.
+    # NO step cap by default — a work with any number of endpoints gets reviewed to completion.
+    # What actually bounds a pathological run is NOT the wall-clock deadline this comment used to
+    # point at (that is opt-in and off by default): it is the idle-node churn detector below, now
+    # that a REPEATED real call no longer counts as progress, plus the session ceiling
+    # (``max_sessions``). Keep those honest rather than reaching for a cap.
     # A positive max_steps is only a runaway backstop; None → request_limit unset (unlimited).
     cap = step_cap if step_cap is not None else settings.investigate.max_steps
     # ``UsageLimits()`` DEFAULTS request_limit to 50 — so "no cap" must pass request_limit=None
@@ -185,6 +208,7 @@ async def run_investigation(
     # reasoning to the researcher between tool calls — the transparency win. Same result object at the
     # end (``run.result`` == what ``agent.run`` returns), same usage_limits, same partial doctrine.
     explore_died: str | None = None
+    died_transient = False
     try:
         result = None
         # No-PROGRESS churn detector: a weakly-agentic model (qwen3.6-27b, gemini-flash) can emit its
@@ -208,6 +232,9 @@ async def run_investigation(
                         "investigate: no-tool churn (%d idle nodes) — forcing finalize", idle_nodes
                     )
                     deps.force_finalize = True
+                # the cooperative stop also between model turns (MCP tools never checkpoint)
+                if deps.cancel is not None and deps.cancel():
+                    deps.force_finalize = True
                 if (
                     deps.force_finalize
                 ):  # loop detector tripped — stop a non-converging model gracefully
@@ -215,8 +242,11 @@ async def run_investigation(
                     break
             result = run.result
     except Exception as exc:  # wall-clock / gateway / tool death → the partial doctrine
-        _log.warning("investigate session died (%s: %s)", type(exc).__name__, exc)
+        _log.warning("investigate session died (%s: %s)", type(exc).__name__, exc, exc_info=True)
         explore_died = f"{type(exc).__name__}: {exc}"[:300]
+        # The ONE classifier decides (a 400 "internal server error" is a provider hiccup, not a
+        # rejection) — the pipeline's fail-fast must not stop the analysis on it.
+        died_transient = is_transient_provider_error(exc)
     with contextlib.suppress(
         Exception
     ):  # env-gated transcript dump (context-budget experiment; no-op normally)
@@ -231,6 +261,10 @@ async def run_investigation(
     # ALL the accumulated evidence, no tools — that a reasoning model does best (and is flaky at in the
     # tool loop). On a dedicated FINALIZE-tier model it synthesizes the report from the evidence even
     # when the explorer churned / died mid-loop, which is exactly when it matters most.
+    # A session stopped by its time cap still gets its verdict synthesized: from here on only the
+    # researcher's own cancel counts (the expired cap would abort the finalize at once).
+    if getattr(deps.cancel, "why", ""):
+        deps.cancel = getattr(deps.cancel, "inner", None)
     if finalize_model is not None:
         try:
             final_out = await _finalize(
@@ -249,11 +283,10 @@ async def run_investigation(
     if explore_died:  # nothing to parse → graceful partial from the accumulated evidence
         reason = explore_died
     elif deps.force_finalize:
-        reason = (
-            f"stalled — no new findings for {deps.stall_windows} self-check window(s) (loop detected)"
-            if deps.stall_windows >= _STALL_FORCE_WINDOWS
-            else "no-tool churn — the model emitted non-actionable turns without calling tools (loop detected)"
-        )
+        reason = "churn — the model stopped making progress (repeated or non-actionable turns)"
     else:
         reason = "investigation ended without a result"
-    return _partial_report(deps, reason)
+    report = _partial_report(deps, reason)
+    if died_transient:
+        report.grounding["died_transient"] = True
+    return report

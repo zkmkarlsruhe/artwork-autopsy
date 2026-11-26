@@ -1,0 +1,11 @@
+{# Analyse the SAME upload again with more context — no re-upload; the re-run replaces this result.
+   Pre-filled with the context the job ran with. #}
+<details class="context rerun">
+  <summary>Run again with more context</summary>
+  <p class="muted">The same .zip is analysed again and this result is replaced. What you write here
+    is treated as stated by the researcher; where the files say otherwise, the files win.</p>
+  <form hx-post="/ui/jobs/{{ job_id }}/rerun" hx-target="#status" hx-swap="innerHTML">
+    {% include "_context_fields.html" %}
+    <button type="submit">Run again</button>
+  </form>
+</details>

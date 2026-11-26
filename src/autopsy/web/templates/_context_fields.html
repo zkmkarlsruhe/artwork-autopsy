@@ -1,0 +1,19 @@
+{# The researcher's intake — all optional. ONE free-text field for what they already know (it is
+   treated as researcher-stated; the files win where they disagree), plus title/artist/year. How the
+   work starts and which platform it needs are NOT asked: autopsy works them out and asks in the
+   chat only what a researcher can plausibly answer. Shared by the upload and the re-run form. #}
+{% set c = ctx or {} %}
+<label class="known">What do you already know about how this work ran?
+  <span class="muted">(optional &mdash; how it started, which computer or software, earlier
+  exhibitions, documentation)</span>
+  <textarea name="context" rows="4"
+            placeholder="Leave empty if you know nothing about it &mdash; the analysis works from the files.">{{ c.text or '' }}</textarea>
+</label>
+<div class="context-grid">
+  <label>Title<input type="text" name="title" value="{{ c.title or '' }}" /></label>
+  <label>Artist<input type="text" name="artist" value="{{ c.artist or '' }}" /></label>
+  <label>Year<input type="text" name="year" value="{{ c.year or '' }}" placeholder="1999" /></label>
+</div>
+<label class="checkbox"><input type="checkbox" name="offline_identity" value="true"{% if offline %} checked{% endif %} />
+  No external catalogue searches (names and titles found in the files are not looked up in the
+  Internet Archive, Wikidata or Open Library; the configured LLM still reads them)</label>

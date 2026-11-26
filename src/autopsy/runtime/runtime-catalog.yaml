@@ -28,13 +28,28 @@
 #   magic_bytes       [{offset, hex, ascii, note}] — byte signatures (high confidence)
 #   container         structural signals (RIFF chunks, ZIP members, PE dirs, atom 4ccs)
 #   embedded_strings  ASCII/import signatures that pin a PACKAGED projector/runtime EXE
+#   content_markers   text tokens in a non-binary member (layer 4 string); content_markers_in limits
+#                     them to member-name suffixes (the runtime's OWN file types — ordinary words
+#                     never count elsewhere), content_markers_min = distinct markers that must co-occur
+#   require_magic     the extension alone never decides (collision-prone extensions)
 #   pronom            PUID(s) where they exist (many legacy-art formats have none)
 #   confidence        confidence of a *positive* match on the STRONGEST signal present
 #   era_os_hint       era → base-OS class (feeds suggestions.base_vm)
 #   analysis_plan     runtime-specific deep-read: {tool, extract:[...]} — NOT generic
-#   env_recipe        ORDERED steps to actually RUN it (base_os, then install/config) — the runbook
+#   env_recipe        ORDERED steps to actually RUN it (base_os, then install/config) — the runbook.
+#                     A step that only holds on some platforms carries `platform: [windows|mac|
+#                     macosx]` (mac = classic Mac OS); the runbook drops it when the work shows no
+#                     evidence of any of them. Untagged steps always render. `launch: true` marks a
+#                     direct-launch step, dropped when the entry is host-loaded (screen saver, OS X
+#                     bundle) or a document (stack, movie); `unless_bundled: true` marks a
+#                     player-install step, dropped when the work ships the runtime in its own projector.
+#                     `when:` (see fidelity_notes) keeps a step only where the work's evidence holds.
 #   re_runner         {modern:[...], original:[...]} engines (Ruffle/DirPlayer/X_ITE/CheerpJ/…)
-#   fidelity_notes    identity-defining experiential risks for THIS runtime (variable-media)
+#   fidelity_notes    identity-defining experiential risks for THIS runtime (variable-media). A note
+#                     is listed as the WORK's risk only where its `when:` clause holds over the work's
+#                     evidence (domain/evidence_when.py: imports / finding / display / entry; a list
+#                     = any clause); untriggered notes go to the annex as generic family risks.
+#                     `topic:` terms mark an analyst's flag that merely restates the note (dropped).
 #   known_endpoints   the runtime's known (now-dead) servers → network layer / wayback proxy
 #   transport_prior   per-RUN-MODE net-transport prior {projector|standalone: raw_socket, plugin|
 #                     browser: proxy_aware} — the autopsy→rvmc handoff hint. Keyed on RUN MODE, NOT
@@ -64,6 +79,14 @@ modules:
     magic_bytes:
       - {offset: 0, hex: "52 49 46 58", ascii: "RIFX", note: "RIFF-like container, BIG-endian (PPC/Mac authoring lineage)"}
       - {offset: 0, hex: "58 46 49 52", ascii: "XFIR", note: "byte-reversed: LITTLE-endian on-disk form (Win/Intel). In XFIR every 4cc is also byte-reversed."}
+    # Finder metadata (AppleDouble ._name sidecar), fnmatch patterns over the version digits. Measured
+    # on real discs: APPL/PJ93 + APPL/PJ97 projectors, MV93/MD93 movies. A PPC projector's DATA fork
+    # carries the generation tag (PJ93 byte-swapped, PJ95, PJ00 - ScummVM Window::loadMac) and is
+    # detected without Finder metadata by the director_cast gate (tag + offset + RIFX/XFIR codec).
+    finder_info:
+      - {type: "APPL", creator: "PJ??", note: "a Director projector (PJ93 = D4, later generations by year)"}
+      - {type: "MV??", creator: "*", note: "a Director movie file"}
+      - {type: "*", creator: "MD??", note: "a document saved by the Director authoring application"}
     container:
       header: "[magic(4)][int32 len-8 in container endianness][codec 4cc @ offset 8]"
       codec_4cc:    # the 4cc at offset 8 decides DIR vs cast vs compressed (BE form shown; XFIR stores reversed)
@@ -94,19 +117,23 @@ modules:
       - {tool: "director-files-extract", action: "carve projector EXE", extract: ["embedded movies/casts via APPL scan"], url: "https://github.com/n0samu/director-files-extract"}
       - {tool: "DirectorCastRipper", action: "export assets", extract: ["images", "sounds", "scripts"], url: "https://github.com/n0samu/DirectorCastRipper"}
     env_recipe:
-      - {layer: host,  step: "Provision a Win-XP-class VM (Win98/2000/XP per era hint) — or SheepShaver for a Mac projector."}
-      - {layer: guest, step: "Install the matching Shockwave/Director Player runtime IN THE VM (EOL 2019 — use an archived installer)."}
-      - {layer: guest, step: "Place any Xtras/ folder beside the projector (DLLs the movie links: IML32/DIRAPI/custom Xtras)."}
-      - {layer: guest, step: "Launch the projector .exe (or the .dcr via the period browser+Shockwave plugin). Original assets stay untouched."}
+      - {layer: host,  platform: [windows], step: "Windows projector: provision a Win-XP-class VM (Win98/2000/XP per era hint)."}
+      - {layer: host,  platform: [mac], step: "Mac projector: a classic Mac OS base for the projector's CPU — PPC or fat (cfrg / Joy!peff) → mac-os-9 (Mac OS 9.2.2, QEMU mac99); 68k (CODE only) → system-7.5.3 (System 7.5.3, Quadra 800 under QEMU q800), or Mac OS 9's built-in 68k emulator as the alternative."}
+      - {layer: guest, unless_bundled: true, step: "A movie WITHOUT a projector (.dir/.dxr/.dcr): install the matching Shockwave Player (EOL 2019 — archived installer) or Director in the VM. A projector embeds its own player and needs none."}
+      - {layer: guest, platform: [windows], step: "Windows projector: place any Xtras/ folder beside the projector (DLLs the movie links: IML32/DIRAPI/custom Xtras)."}
+      - {layer: guest, platform: [mac], step: "Mac projector: keep any Xtras folder shipped beside it in place; Xtras bound into the projector's resource fork need nothing."}
+      - {layer: guest, platform: [windows], launch: true, step: "Launch the projector .exe. Original assets stay untouched."}
+      - {layer: guest, platform: [mac], launch: true, step: "Launch the Mac projector (type APPL) from the mounted volume. Original assets stay untouched."}
+      - {layer: guest, unless_bundled: true, step: "A .dcr without a projector: open it via the period browser + Shockwave plugin."}
       - {layer: guest, step: "ALT modern path: run via DirPlayer (Rust/WASM) or ScummVM Director engine — best-effort, test per title."}
     re_runner:
       modern:   ["DirPlayer (igorlira/dirplayer-rs, Rust/WASM, runs Lingo; v0.6.0 2026)", "ScummVM Director engine (D2-D11, ~1595 titles)"]
       original: ["Shockwave Player (EOL 2019) in a period browser/VM", "Director projector in a period Windows/Mac VM"]
       decompile_only: ["ProjectorRays (.dcr/.dxr → .dir + Lingo; does NOT run)"]
     fidelity_notes:
-      - {layer: guest, risk: "frame-rate/tempo timing — playback speed = min(tempo, render cost, CPU); runs TOO FAST on modern CPUs (pacing IS the work)."}
-      - {layer: host,  risk: "stage size / scaling / aspect — fixed authored pixel dims; rescaling alters composition."}
-      - {layer: host,  risk: "if fullscreen: CRT-vs-LCD look (palette, dithering tuned for phosphor)."}
+      - {layer: guest, risk: "frame-rate/tempo timing — playback speed = min(tempo, render cost, CPU); runs TOO FAST on modern CPUs (pacing IS the work).", topic: [frame-rate, tempo]}  # the score reader's per-movie tempo risk is the evidence
+      - {layer: host,  risk: "stage size / scaling / aspect — fixed authored pixel dims; rescaling alters composition.", when: {display: {stage: true}}, topic: [stage size, rescal]}
+      - {layer: host,  risk: "if fullscreen: CRT-vs-LCD look (palette, dithering tuned for phosphor).", when: {display: {full_screen: true, max_width: 640, max_depth: 8}}, topic: [crt, phosphor]}
     known_endpoints:
       - {host: "download.macromedia.com",  use: "Director Xtras on-demand auto-download + Shockwave CABs", status: "dead → wayback/pywb proxy"}
       - {host: "fpdownload.macromedia.com", use: "Shockwave/Flash component CABs", status: "dead"}
@@ -385,15 +412,15 @@ modules:
       - {tool: "exiftool", action: "metadata walk", extract: ["-v3 atom structure", "QT metadata / tooling fingerprint"], url: "https://exiftool.org/"}
     env_recipe:
       - {layer: guest, step: "Atom-dump (MP4Box) + codec id (ffprobe). If codec ∈ {cvid,rle,jpeg}: ffmpeg/VLC transcode-for-access suffices."}
-      - {layer: guest, step: "If codec ∈ {SVQ1/SVQ3, QDM2/QDMC} or QTVR: install QuickTime 7 in a period VM (keep OFFLINE — EOL/insecure)."}
-      - {layer: host,  step: "Mac-only QTVR / classic .mov: SheepShaver (Mac OS 9) or an OS X VM."}
-      - {layer: guest, step: "STANDALONE WIN APP importing QTMLClient.dll: install QuickTime-for-Windows runtime in the VM (the app won't launch without it)."}
+      - {layer: guest, when: {finding: {kind: runtime, detail: {module_id: quicktime, verdict: needs_quicktime}}}, step: "If codec ∈ {SVQ1/SVQ3, QDM2/QDMC} or QTVR: install QuickTime 7 in a period VM (keep OFFLINE — EOL/insecure)."}
+      - {layer: host,  platform: [mac, macosx], when: {finding: {kind: runtime, detail: {module_id: quicktime, verdict: needs_quicktime}}}, step: "Mac-only QTVR / classic .mov: a classic Mac base (system-7.5.3 for 68k, mac-os-9 for PPC) or an OS X VM."}
+      - {layer: guest, platform: [windows], step: "STANDALONE WIN APP importing QTMLClient.dll: install QuickTime-for-Windows runtime in the VM (the app won't launch without it)."}
     re_runner:
       modern:   ["ffmpeg/VLC (transcode common codecs to H.264/MP4 for access)"]
       original: ["QuickTime Player 7 in a Win-XP/7 or Mac OS X VM (Sorenson/QDesign/QTVR)", "FreePV (QTVR panoramas)"]
     fidelity_notes:
-      - {layer: host,  risk: "codec generational loss — SVQ1/SVQ3/QDM2 are lossy; transcoding stacks a 2nd pass; the codec's artifacts are part of the look."}
-      - {layer: host,  risk: "Mac↔PC gamma shift (Mac 1.8 vs Win 2.2) — same file washes out / darkens cross-platform; which gamma is 'correct' is curatorial."}
+      - {layer: host,  risk: "codec generational loss — SVQ1/SVQ3/QDM2 are lossy; transcoding stacks a 2nd pass; the codec's artifacts are part of the look.", when: {finding: {kind: runtime, detail: {module_id: quicktime, codecs: [SVQ1, SVQ3, QDM2, QDMC]}}}, topic: [generational, second lossy, transcod]}
+      - {layer: host,  risk: "Mac↔PC gamma shift (Mac 1.8 vs Win 2.2) — same file washes out / darkens cross-platform; which gamma is 'correct' is curatorial.", topic: [gamma]}
     known_endpoints:
       - {host: "swscan.apple.com / swcdn.apple.com", use: "QuickTime component/codec Software Update", status: "dead → proxy/archived component"}
       - {host: "apple.com/quicktime", use: "player/component pages", status: "QT-for-Windows discontinued 2016"}
@@ -550,19 +577,20 @@ modules:
       - {tool: "capa", action: "capability triage", extract: ["high-level capabilities before deep RE"], url: "https://github.com/mandiant/capa"}
       - {tool: "LIEF", action: "header parse", extract: ["subsystem (GUI/console)", "import DLL list → dll_runtime_map", "CLR dir 14 → .NET"]}
     env_recipe:
-      - {layer: host,  step: "Provision a period Windows VM per era hint (3.1 / 98 / XP). Install original GPU drivers IN the VM for OpenGL."}
-      - {layer: guest, step: "Install the runtime(s) the import map named: VB6 runtime, VC redist, .NET Framework version, MFC, QuickTime (if QTMLClient)."}
-      - {layer: guest, step: "Launch the GUI entry .exe. Original assets/config (e.g. params.txt) untouched on disk."}
-      - {layer: host,  step: "Old DirectDraw/D3D8/9 on modern GPU: add dgVoodoo2 or dxwrapper (dxwrapper supports XP)."}
+      - {layer: host,  step: "Provision a period Windows VM per era hint (3.1 / 98 / XP)."}
+      - {layer: host,  when: {imports: [ddraw.dll, d3d8.dll, d3d9.dll, d3dim.dll, d3dim700.dll, wglGetProcAddress]}, step: "Install original GPU drivers IN the VM — the work drives hardware 3D (DirectX, or OpenGL extensions)."}
+      - {layer: guest, when: {imports: [msvbvm50.dll, msvbvm60.dll, mfc42.dll, mfc70.dll, mfc71.dll, mfc80.dll, mfc90.dll, msvcp60.dll, msvcp70.dll, msvcp71.dll, msvcr70.dll, msvcr71.dll, msvcp80.dll, msvcr80.dll, msvcp90.dll, msvcr90.dll, msvcp100.dll, msvcr100.dll, mscoree.dll, qtmlclient.dll]}, step: "Install the runtime(s) the import map named: VB6 runtime, VC redist, .NET Framework version, MFC, QuickTime (if QTMLClient)."}
+      - {layer: guest, launch: true, step: "Launch the GUI entry .exe. Original assets/config (e.g. params.txt) untouched on disk."}
+      - {layer: host,  when: {imports: [ddraw.dll, d3d8.dll, d3d9.dll, d3dim.dll, d3dim700.dll]}, step: "Old DirectDraw/D3D8/9 on modern GPU: add dgVoodoo2 or dxwrapper (dxwrapper supports XP)."}
       - {layer: host,  step: "ALT: Wine/Proton for many Win32-GUI apps; wrap everything in bwFLA/EaaS for a browsable curated service."}
     re_runner:
       modern:   ["period Windows VM under QEMU/VirtualBox/86Box (period-accurate)", "Wine/Proton (+DXVK)", "dgVoodoo2 / dxwrapper (legacy DirectDraw/D3D)"]
       original: ["the original OS in a VM is the faithful path"]
     fidelity_notes:
-      - {layer: host,  risk: "CRT-vs-LCD look (scanlines/phosphor/aperture-grille; dithering tuned for phosphor blending) — the CRT is a SIGNIFICANT PROPERTY (cf. JODI Untitled Game)."}
-      - {layer: host,  risk: "refresh-rate-coupled animation (logic tied to 60/50Hz vsync runs wrong at 120/144Hz)."}
-      - {layer: guest, risk: "WinMM timeGetTime + GUI loop → timing-sensitive playback."}
-      - {layer: host,  risk: "8-bit/palettized color + palette cycling: motion lives in the palette; truecolor pipelines lose it."}
+      - {layer: host,  risk: "CRT-vs-LCD look (scanlines/phosphor/aperture-grille; dithering tuned for phosphor blending) — the CRT can be a SIGNIFICANT PROPERTY.", when: [{imports: [ChangeDisplaySettingsA, ChangeDisplaySettingsW, ChangeDisplaySettingsExA, ChangeDisplaySettingsExW, ddraw.dll]}, {imports: [opengl32.dll, d3d8.dll, d3d9.dll], entry: [full_screen, fullscreen]}], topic: [crt, phosphor]}
+      - {layer: host,  risk: "refresh-rate-coupled animation (logic tied to 60/50Hz vsync runs wrong at 120/144Hz).", when: {imports: [ddraw.dll, d3d8.dll, d3d9.dll, SwapBuffers]}, topic: [refresh-rate, vsync]}
+      - {layer: guest, risk: "WinMM timeGetTime + GUI loop → timing-sensitive playback.", when: {imports: [timeGetTime, timeBeginPeriod]}, topic: [winmm, timegettime]}
+      - {layer: host,  risk: "8-bit/palettized color + palette cycling: motion lives in the palette; truecolor pipelines lose it.", when: {imports: [AnimatePalette, SetPaletteEntries]}, topic: [palette cycling, palettized]}
     known_endpoints: []   # per-artwork; surfaced by Ghidra string/URL extraction (e.g. exe→config→endpoint)
     notes: >
       Decision tree: MZ? → seek e_lfanew → PE/NE/LE → for PE read Magic(32/64) + Subsystem(GUI/console);
@@ -604,7 +632,7 @@ modules:
     env_recipe:
       - {layer: host,  step: "Provision a Windows VM matching the framework era (XP for FW1-2, Win7 for FW3.5-4)."}
       - {layer: guest, step: "Install the exact .NET Framework version the metadata names (side-by-side runtimes)."}
-      - {layer: guest, step: "Launch the managed .exe. ALT: Mono/.NET on Linux for portable cases."}
+      - {layer: guest, launch: true, step: "Launch the managed .exe. ALT: Mono/.NET on Linux for portable cases."}
     re_runner:
       modern:   ["Mono / modern .NET runtime (portable cases)"]
       original: ["matching .NET Framework version in a period Windows VM"]
@@ -659,14 +687,14 @@ modules:
       - {tool: "HyperCardPreview", action: "parse stack (visual/graphics)", extract: ["STAK block tree", "cards/backgrounds/scripts", "card bitmaps"], url: "https://github.com/PierreLorenzi/HyperCardPreview"}
     env_recipe:
       - {layer: host,  step: "PRESERVE the resource fork — do NOT zip-flatten (DESIGN §9.1 fork_aware_disk_image_first). Treat carriers as disk images."}
-      - {layer: host,  step: "Provision SheepShaver (PPC, Mac OS 7.5-9) or Basilisk II/Mini vMac (68k) per era."}
-      - {layer: guest, step: "STACK (type STAK / creator WILD → mac_resource kind=hypercard): install HyperCard/SuperCard, open the stack. APPLICATION (type APPL, cfrg=PPC or CODE=68k → kind=application): launch the app directly — no HyperCard needed."}
+      - {layer: host,  platform: [mac], step: "Provision the classic Mac base for the work's CPU: mac-os-9 (PPC, QEMU mac99) or system-7.5.3 (68k, QEMU q800)."}
+      - {layer: guest, when: [{finding: {kind: runtime, detail: {kind: hypercard}}}, {finding: {kind: runtime, detail: {module_id: hypercard}}}], step: "STACK (type STAK / creator WILD → mac_resource kind=hypercard): install HyperCard/SuperCard, open the stack. APPLICATION (type APPL, cfrg=PPC or CODE=68k → kind=application): launch the app directly — no HyperCard needed."}
     re_runner:
       modern:   ["partial: HyperCard.js / Stacksmith (not production-grade)"]
       original: ["SheepShaver (PPC Mac OS 7.5-9.0.4)", "Basilisk II (68k System 7)", "Mini vMac (early 68k)", "QEMU/PearPC (PPC)"]
     fidelity_notes:
-      - {layer: host,  risk: "1-bit / indexed-color CRT look of classic Mac; B/W dithering is the aesthetic."}
-      - {layer: guest, risk: "HyperTalk/SuperTalk timing + sound tied to period hardware."}
+      - {layer: host,  risk: "1-bit / indexed-color CRT look of classic Mac; B/W dithering is the aesthetic.", when: [{display: {max_depth: 1}}, {finding: {kind: runtime, detail: {kind: hypercard}}}, {finding: {kind: runtime, detail: {module_id: hypercard}}}], topic: [1-bit, b/w dithering]}
+      - {layer: guest, risk: "HyperTalk/SuperTalk timing + sound tied to period hardware.", when: [{finding: {kind: runtime, detail: {kind: hypercard}}}, {finding: {kind: runtime, detail: {module_id: hypercard}}}], topic: [hypertalk, supertalk]}
     known_endpoints: []
     notes: "PRONOM has NO HyperCard entry (playbook fork_aware_disk_image_first). The fork carrier MUST survive intake — flag fork_carriers in structure, never plan a fork-stripping probe."
     investigation_hints: >
@@ -677,6 +705,63 @@ modules:
       Network-era classic-Mac works reach out via MacTCP/OpenTransport calls and helper-app bridges
       (AppleEvents / "tell application" to a period browser) — look in the resource fork and
       embedded strings, not only the data fork.
+
+  # ═══════════════════════════════════════════ MAC OS X NATIVE (Mach-O) ══════════════════════════
+  - name: Mac OS X native code (Mach-O app / bundle)
+    id: macosx_native
+    aliases: [mac os x, os x, osx, mach-o, macho, cocoa, screen saver bundle, saver bundle]
+    layer: guest
+    # A bundle (.app/.saver/.plugin/.bundle/.prefPane) is a DIRECTORY; its executable sits extensionless
+    # in Contents/MacOS/<CFBundleExecutable>. Detection is by MAGIC on that file, never by a suffix.
+    extensions: []
+    magic_bytes:
+      - {offset: 0, hex: "FE ED FA CE", ascii: "(none)", note: "Mach-O 32-bit, big-endian (PPC)"}
+      - {offset: 0, hex: "CE FA ED FE", ascii: "(none)", note: "Mach-O 32-bit, little-endian (i386 / arm)"}
+      - {offset: 0, hex: "FE ED FA CF", ascii: "(none)", note: "Mach-O 64-bit, big-endian (ppc64)"}
+      - {offset: 0, hex: "CF FA ED FE", ascii: "(none)", note: "Mach-O 64-bit, little-endian (x86_64 / arm64)"}
+      - {offset: 0, hex: "CA FE BA BE", ascii: "(none)", note: "FAT/universal — COLLIDES with Java .class; confirmed only when BE u32 @4 (nfat_arch) is 1..19"}
+      - {offset: 0, hex: "CA FE BA BF", ascii: "(none)", note: "FAT_MAGIC_64 universal (same nfat_arch gate)"}
+    container:
+      bundle: "<name>.app|.saver|.plugin|.bundle|.prefPane/Contents/{Info.plist, MacOS/<CFBundleExecutable>, Resources/}. Info.plist (XML or binary plist): CFBundleExecutable names the code, CFBundlePackageType APPL = launched app vs BNDL = HOST-LOADED code (ScreenSaverEngine / System Preferences / a host app instantiates NSPrincipalClass), LSMinimumSystemVersion = minimum OS."
+      slices: "per architecture slice: cputype (ppc / ppc64 / i386 / x86_64 / arm64) + LC_VERSION_MIN_MACOSX / LC_BUILD_VERSION minos. CPU alone never fixes the OS: a ppc slice is Mac OS X 10.0-10.5 (or Rosetta 10.4-10.6), NOT classic Mac OS 9."
+      file_type: "MH_EXECUTE = program, MH_BUNDLE = loadable plug-in (saver/prefpane), MH_DYLIB = shared library"
+    pronom: []
+    confidence: high     # the Mach-O header + Info.plist are deterministic
+    era_os_hint:
+      eras:
+        - {era: "PPC Mach-O 2001-2006", os: "PPC Mac OS X 10.2-10.5 (rvmc base mac-os-x-tiger when the minimum allows)"}
+        - {era: "i386 / universal 2006-2011", os: "Mac OS X 10.4-10.6 Intel (rvmc base macos-10.6)"}
+        - {era: "x86_64 / arm64 2009+", os: "macOS 10.6+ / 11+ (arm64)"}
+      base_vm: osx-legacy   # placeholder class; the projection refines it from the slices + LSMinimumSystemVersion
+    analysis_plan:
+      - {tool: "LIEF", action: "header parse", extract: ["per-slice cputype + file type (execute / bundle / dylib)", "LC_VERSION_MIN_MACOSX / LC_BUILD_VERSION minimum OS", "linked frameworks (Cocoa / Carbon / ScreenSaver / OpenGL / QuickTime)"]}
+      - {tool: "Info.plist parse (plistlib)", action: "read the bundle manifest", extract: ["CFBundleExecutable", "CFBundlePackageType (APPL vs BNDL)", "NSPrincipalClass", "LSMinimumSystemVersion", "CFBundleIdentifier + version"]}
+      - {tool: "Ghidra (pyghidra-mcp)", action: "decompile", extract: ["Objective-C classes + selectors (the NSPrincipalClass and its animateOneFrame / drawRect loop)", "strings/URLs", "file references"], url: "https://github.com/NationalSecurityAgency/ghidra"}
+    env_recipe:
+      - {layer: host,  platform: [macosx], step: "Provision a Mac OS X VM matching the slice the run will use: PPC-only → PPC Mac OS X (10.4 Tiger base under the qemu-ppc mac99 fork; 10.5 Leopard if LSMinimumSystemVersion / LC_VERSION_MIN says so); i386/x86_64 → Intel Mac OS X 10.6. Never classic Mac OS 9 — it cannot load Mach-O."}
+      - {layer: guest, platform: [macosx], step: "APPL bundle: copy the .app and launch it. BNDL host-loaded bundle: install it where its host looks (.saver → ~/Library/Screen Savers, opened by ScreenSaverEngine via System Preferences; .prefPane → ~/Library/PreferencePanes; .plugin → the host app's plug-in folder) — it is never run directly."}
+      - {layer: guest, platform: [macosx], step: "Install the frameworks the load commands name if they are not part of the base OS (QuickTime, a bundled .framework in Contents/Frameworks)."}
+    re_runner:
+      modern:   []   # no modern re-runner for period Mach-O; a recompile is a port
+      original: ["PPC Mac OS X 10.4/10.5 under QEMU mac99 (TCG)", "Intel Mac OS X 10.6 under QEMU/KVM (OpenCore)", "Rosetta on 10.4-10.6 Intel for PPC-only code (not for host-loaded bundles in a 64-bit host)"]
+    fidelity_notes:
+      - {layer: host,  risk: "PPC emulation is TCG-only (no KVM): frame-timed animation (a screen saver's animateOneFrame) runs at the emulator's speed, not the period G4/G5 speed.", when: {finding: {kind: toolchain, detail: {format: macho, arch: ppc}}, imports: [.objc_class_name_ScreenSaverView, .objc_class_name_NSTimer, CVDisplayLinkCreateWithActiveCGDisplays]}, topic: [tcg]}
+      - {layer: guest, risk: "a host-loaded bundle depends on its host: a 32-bit / PPC .saver does not load into a 64-bit ScreenSaverEngine (10.6+ x86_64 hosts) — the host OS, not just the CPU, decides.", when: {finding: {kind: macos-bundle, detail: {launch: host-loaded}}}, topic: [screensaverengine]}
+      - {layer: host,  risk: "OpenGL output through an emulated GPU differs from the period ATI/NVIDIA renderer (precision, vsync, multisampling).", when: {imports: [OpenGL, AGL]}, topic: [emulated gpu]}
+      - {layer: host,  risk: "QuickDraw 3D / Quesa scenes render through an emulated GPU (or a software path) unlike the period 3D accelerator — geometry, shading and texture filtering can differ or fail.", when: {imports: [Quesa, QuickDraw3D, QD3D]}, topic: [quesa, quickdraw 3d]}
+    known_endpoints: []
+    notes: >
+      Separate the three axes: CARRIER (HFS/HFS+/ISO, AppleDouble forks) says how the files travelled,
+      CPU (Mach-O cputype) says which instruction set, EXECUTION ENVIRONMENT (Mach-O = Mac OS X, never
+      Mac OS 9; minimum version from LSMinimumSystemVersion / LC_VERSION_MIN_MACOSX / LC_BUILD_VERSION)
+      says which OS. A classic PEF/CFM ('Joy!peffpwpc') or 68k CODE app is classic_mac, not this module.
+    investigation_hints: >
+      Info.plist is the launch manifest: CFBundleExecutable names the code, CFBundlePackageType APPL
+      vs BNDL decides launched-vs-host-loaded, NSPrincipalClass names the class a host instantiates
+      (a ScreenSaverView subclass for a .saver — its animateOneFrame/drawRect is the render loop).
+      Linked frameworks (LC_LOAD_DYLIB) map the runtime surface: ScreenSaver, OpenGL, QuickTime,
+      Carbon vs Cocoa. Network idioms: NSURLConnection / CFNetwork / BSD sockets; preferences under
+      ScreenSaverDefaults / NSUserDefaults carry parameters the code itself does not.
 
   # ═══════════════════════════════════════════ HYPERCARD ═══════════════════════════════════════
   - name: HyperCard stack (HyperTalk)
@@ -703,16 +788,16 @@ modules:
       - {tool: "HyperCardPreview", action: "parse stack (visual/graphics)", extract: ["card bitmaps", "backgrounds", "layout"], url: "https://github.com/PierreLorenzi/HyperCardPreview"}
     env_recipe:
       - {layer: host,  step: "PRESERVE the resource fork (XCMD/XFCN externals live there) — carrier handling per classic_mac; never zip-flatten."}
-      - {layer: host,  step: "Provision Mini vMac / Basilisk II (68k, System 6/7) or SheepShaver (PPC, Mac OS 8/9) per era."}
+      - {layer: host,  platform: [mac], step: "Provision the classic Mac base per era: system-7.5.3 (68k, QEMU q800) or mac-os-9 (PPC, QEMU mac99); System 6-only stacks need a System 6 machine outside the catalog (Mini vMac class)."}
       - {layer: guest, step: "Install HyperCard (2.4.1 for late stacks; the run-only HyperCard Player suffices for distribution stacks) IN the emulated Mac, then open the stack — the stack is data, HyperCard is the engine."}
       - {layer: network, step: "Network-capable stacks (XCMD/URLDownLoad/'open url') point at dead hosts → wayback/pywb proxy reachable from the emulated network."}
     re_runner:
       modern:   ["partial: HyperCard.js / Stacksmith re-implementations (not production-grade — verify per stack)"]
       original: ["HyperCard 2.x in Basilisk II / SheepShaver (the faithful path)", "HyperCard Player (run-only) in the same emulators"]
     fidelity_notes:
-      - {layer: guest, risk: "HyperTalk timing ('wait', visual-effect speeds, sound sync) tuned to period 68k/PPC CPUs — emulation runs scripts faster; pacing is the work."}
-      - {layer: host,  risk: "1-bit B/W dithering on a classic Mac CRT is the aesthetic — color-depth emulation / LCD smoothing changes the image."}
-      - {layer: guest, risk: "XCMD/XFCN externals lost with a stripped resource fork → buttons silently no-op; verify the fork survived before judging behaviour."}
+      - {layer: guest, risk: "HyperTalk timing ('wait', visual-effect speeds, sound sync) tuned to period 68k/PPC CPUs — emulation runs scripts faster; pacing is the work.", when: [{finding: {kind: runtime, detail: {kind: hypercard}}}, {finding: {kind: runtime, detail: {module_id: hypercard}}}], topic: [hypertalk]}
+      - {layer: host,  risk: "1-bit B/W dithering on a classic Mac CRT is the aesthetic — color-depth emulation / LCD smoothing changes the image.", when: [{display: {max_depth: 1}}, {finding: {kind: runtime, detail: {kind: hypercard}}}, {finding: {kind: runtime, detail: {module_id: hypercard}}}], topic: [1-bit, b/w dithering]}
+      - {layer: guest, risk: "XCMD/XFCN externals lost with a stripped resource fork → buttons silently no-op; verify the fork survived before judging behaviour.", when: {finding: {kind: runtime, detail: {resource_types: [XCMD, XFCN]}}}, topic: [xcmd, xfcn]}
     known_endpoints: []
     notes: >
       The STACK-format module — composes with classic_mac (the CARRIER module: forks,
@@ -727,6 +812,65 @@ modules:
       URLDownLoad, "open url", AppleScript/AppleEvent bridges to a period browser); check whether
       targets are literals or assembled with & concatenation. Fidelity to watch: script pacing
       (wait/visual effect) and the 1-bit dither look are period-hardware-coupled.
+
+  # ═══════════════════════════════════════════ HYPERSTUDIO ═════════════════════════════════════
+  - name: HyperStudio stack (Roger Wagner Publishing)
+    id: hyperstudio
+    aliases: [hyperstudio, hyperstudio stack, hyperlogo, new button action]
+    layer: guest
+    extensions: [".stk"]   # the IANA application/hyperstudio extension on every platform; Mac copies usually carry none
+    magic_bytes:
+      - {offset: 0, hex: "41 50 50 4C 48 53 54 55", ascii: "APPLHSTU", note: "PkgInfo of a HyperStudio player/editor .app bundle (OS X 5.x Legacy Player) — the engine, not the work"}
+    # Finder metadata from the AppleDouble ._name sidecar — case-sensitive (HyperCard is STAK/WILD).
+    finder_info:
+      - {type: "Stak", creator: "HSTU", note: "a stack"}
+      - {type: "APPL", creator: "HSTU", note: "the HyperStudio editor/player application — the engine, not the work"}
+    container:
+      stack: "data fork, big-endian, no published spec (IANA registration says so). Measured layout: 0x80-byte header (u16 card count @4, card width/height @0x38, u32 resource-chain offset @0x3C), card chain [u16 id][u32 len] from 0x80, resource chain (FntL/Icon/Snd /Actn/WKSp/Hlnk) to EOF. No 'STAK' at offset 4 — never a HyperCard stack."
+      finder_metadata: "type Stak / creator HSTU on a Mac FS (LOST on non-Mac filesystems — the data-fork header detects stripped copies and Windows .stk)."
+      references: "button actions reference other stacks, sounds and QuickTime movies by FULL Mac path (volume:folder:file) + leaf name — the volume names of the authoring disk, so only the tail resolves on the delivered copy."
+      externals: "NBAs (New Button Actions) are 68k code resources (type 'NBAs') embedded in the stack's RESOURCE fork, plus loose NBA files beside the stacks — the fork must survive intake (classic_mac carrier rules)."
+    embedded_strings: {hyperstudio: ["HyperStudio", "StakHSTU"]}
+    pronom: []   # PRONOM has NO HyperStudio entry
+    confidence: high     # header shape + resource-chain pointer landing on a 4cc is decisive
+    era_os_hint:
+      eras:
+        - {era: "HyperStudio 2.x-3.x 1993-1998 (68k/PPC, System 7 - Mac OS 8; Windows 3.1/95 player)", os: "Basilisk II / SheepShaver; Windows 95/98 VM for .stk"}
+        - {era: "HyperStudio 4.x 1999-2003 (PPC Mac OS 8-9 / OS X Classic; Windows 98-XP)", os: "SheepShaver / QEMU-PPC; Windows XP VM"}
+        - {era: "HyperStudio 5 / 5 Legacy Player 2008+ (Mac OS X 10.4+, PPC/Intel, 32-bit)", os: "QEMU-PPC OS X 10.4/10.5 (osx-legacy)"}
+      # The stack format is cross-platform; the PLAYER and the code it needs pick the OS — classic-Mac
+      # evidence (68k NBAs, forks) → Mac OS 9, a Mach-O player → OS X, a Windows player → Windows.
+      # A mac-era default here would count as classic evidence and outvote a Mach-O player.
+      base_vm: any
+    analysis_plan:
+      - {tool: "hyperstudio deep-reader (pure-Python stack walk, readers/hyperstudio.py)", action: "parse stack", extract: ["header: card count, card size, format word", "card chain: card ids + names, button names", "resource chain: embedded sounds/fonts/icons, Actn/WKSp HyperLogo + Hlnk text", "file references (stacks/sounds/movies) → graph edges"]}
+      - {tool: "mac_resource", action: "parse ._ sidecar", extract: ["type Stak / creator HSTU", "NBAs code resources (68k) → arch"]}
+    env_recipe:
+      - {layer: host,  step: "PRESERVE the resource fork (embedded NBAs, icons) — carrier handling per classic_mac; never zip-flatten. Keep the stacks at their original relative paths: references name volume:folder:file."}
+      - {layer: host,  platform: [mac], step: "Provision the classic Mac base per the stack era: mac-os-9 (PPC, QEMU mac99) or system-7.5.3 (68k, QEMU q800); a 68k NBA needs classic Mac OS (Mac OS 9 runs it via the 68k emulator)."}
+      - {layer: guest, platform: [mac], step: "Install the HyperStudio player/editor of the stack's era IN the emulated Mac and open the stack the work starts from — the stack is data, HyperStudio is the engine. Mount the delivery under the volume name the references expect."}
+      - {layer: guest, platform: [macosx], step: "ALT (Mac OS X): HyperStudio 5 Legacy Player (PPC, OS X 10.4/10.5 in QEMU-PPC) opens 3.x/4.x stacks; the player cannot run 68k code; it re-implements some NBAs natively by name — the nba-support finding lists which the stacks use and which it lacks; verify every NBA-driven button."}
+      - {layer: guest, platform: [windows], step: "Windows .stk: the HyperStudio Windows player of the same era in a Windows 95/98/XP VM."}
+    re_runner:
+      modern:   ["none — no open HyperStudio engine; HyperStudio 5 (MacKiev) is the only maintained successor"]
+      original: ["HyperStudio 3.x/4.x player in SheepShaver / Basilisk II", "HyperStudio 5 Legacy Player in QEMU-PPC OS X", "HyperStudio for Windows player in a period Windows VM"]
+    fidelity_notes:
+      - {layer: guest, risk: "NBAs are 68k code: a player that can neither run nor re-implement one (a non-68k player, Windows) leaves its buttons alive but doing nothing — where an nba-support finding exists it names exactly which NBAs the bundled player lacks.", topic: [nba]}  # the nba-support finding is the evidence
+      - {layer: guest, risk: "Animation, transition and sound timing tuned to period CPUs; emulation can run them fast."}
+      - {layer: host,  risk: "QuickTime movies and sounds are referenced by absolute Mac path; a renamed volume or moved folder breaks them without an error.", when: {finding: {kind: file-reference, detail: {mac_paths: true}}}, topic: [absolute mac path]}
+    known_endpoints: []
+    notes: >
+      The STACK-format module — composes with classic_mac (the CARRIER module: forks, AppleDouble,
+      HFS images). A bundled HyperStudio player/editor (APPL/HSTU, or a .app with PkgInfo APPLHSTU)
+      is the ENGINE and never the entry: the stacks are the work, and which stack it starts from is
+      read from the stack reference graph (a stack no other stack points at), then judged.
+    investigation_hints: >
+      Start from the stack reference graph: the file-reference findings list which stacks, sounds
+      and movies each stack's buttons reach; a stack nothing points at is a start candidate. Named
+      cards and Actn/WKSp text (HyperLogo: MOVETOCARD, MAKE, RANDOM …) show authored logic beyond
+      plain navigation. NBAs in the resource fork (and loose NBA files) mark where behaviour leaves
+      the stack for 68k code — that decides whether a modern player can be used at all. Check the
+      Mac paths' volume names: they tell which disk layout the references assume.
 
   # ═══════════════════════════════════════════ WEB / HTML+JS (net.art) ═════════════════════════
   - name: Web / HTML+JS (period-browser net.art)
@@ -812,7 +956,7 @@ modules:
       - {tool: "Ghidra (16/32-bit)", action: "decompile", extract: ["real-mode/extended code", "strings"]}
     env_recipe:
       - {layer: host,  step: "Provision DOSBox-X (Win3.x/9x DOS apps) or DOSBox Staging (games). DOS4GW bundled in DOSBox-X."}
-      - {layer: guest, step: "Mount the bundle dir, run the entry .exe/.com."}
+      - {layer: guest, launch: true, step: "Mount the bundle dir, run the entry .exe/.com."}
     re_runner:
       modern:   ["DOSBox-X (accuracy, Win3.x apps)", "DOSBox Staging (games)", "DOSBox-Pure (libretro core)"]
       original: ["a real MS-DOS in QEMU/86Box for exact timing"]
@@ -855,7 +999,7 @@ modules:
       modern:   ["RetroArch (libretro cores — the canonical supply-the-engine move for ROMs)", "standalone Mesen (NES/SNES, cycle-accurate)"]
       original: ["real cartridge on original hardware", "FPGA re-implementation (MiSTer / Analogue) for hardware-accurate replay"]
     fidelity_notes:
-      - {layer: host,  risk: "CRT-vs-LCD look — scanlines / phosphor / aperture-grille; 8-bit palettes were tuned for a CRT (the CRT is a SIGNIFICANT PROPERTY, cf. JODI Untitled Game / SOD)."}
+      - {layer: host,  risk: "CRT-vs-LCD look — scanlines / phosphor / aperture-grille; 8-bit palettes were tuned for a CRT (the CRT can be a SIGNIFICANT PROPERTY)."}
       - {layer: host,  risk: "PAL vs NTSC — 50 Hz vs 60 Hz changes both playback SPEED and the palette; the wrong region silently alters the work's timing."}
       - {layer: guest, risk: "input latency + controller mapping — run-and-gun/rhythm behaviour depends on frame-tight input; emulator input lag is an identity risk."}
       - {layer: guest, risk: "audio chip emulation (NES 2A03 APU, SNES SPC700, Genesis YM2612) — core-dependent accuracy; expansion audio (VRC6/FDS) needs core support."}
@@ -944,6 +1088,9 @@ modules:
       - {offset: 0, hex: "00 00 03 e7", ascii: "(HUNK_UNIT)", note: "AmigaDOS object/library unit (linker input). DEFINITIVE."}
       - {offset: 0, hex: "e3 10 00 01", ascii: "(DiskObject)", note: "Workbench .info icon — carries the DEFAULT TOOL and TOOLTYPES, i.e. the launch wiring. DEFINITIVE."}
       - {offset: 0, hex: "46 4f 52 4d", ascii: "FORM", note: "IFF container; the FORM type at offset 8 decides — ILBM/PBM (bitmap), 8SVX (sample), ANIM (animation), SMUS (music). AIFF/AIFC are NOT Amiga media."}
+      - {offset: 0, hex: "44 4f 53", ascii: "DOS", note: "AmigaDOS boot block of a floppy/disk image (.adf); the 4th byte is the filesystem flag 0-7 (OFS/FFS/intl/dircache)."}
+      - {offset: 0, hex: "52 44 53 4b", ascii: "RDSK", note: "Rigid Disk Block — an Amiga hard-disk image (.hdf)."}
+    require_magic: true  # every signature above is CONFIRMED structurally (runtime/models.py); .info/.iff/.adf alone are no Amiga evidence
     container:
       structure: "HUNK: header (0x3F3) with a resident-library name list, hunk size table (top 2 bits = memory flags), then CODE/DATA/BSS blocks each followed by RELOC32 and END. IFF: 4-char chunk id + big-endian length, odd lengths padded; ILBM carries BMHD (geometry, bitplanes, ByteRun1 compression), CMAP (palette) and CAMG (Amiga viewport mode). .info: 78-byte DiskObject, optional 56-byte DrawerData, one or two struct Image blocks (20-byte header + word-aligned planar data), then the DefaultTool and ToolTypes strings."
       display_mode: "CAMG is identity-defining, not cosmetic: hires (0x8000), lace (0x4), HAM (0x800), EHB (0x80). The same frames shown at the wrong mode are the wrong work — 736x482 hires+lace is NTSC overscan, 736x574 would be PAL."
@@ -952,7 +1099,7 @@ modules:
       - {puid: "fmt/1054", desc: "Amiga Hunk executable"}
       - {puid: "x-fmt/376", desc: "IFF Interleaved Bitmap (ILBM)"}
       - {puid: "fmt/337",   desc: "IFF 8-bit sampled voice (8SVX)"}
-    confidence: high     # all three magics are decisive
+    confidence: high     # each magic is decisive once confirmed structurally
     era_os_hint:
       eras:
         - {era: "1985-1996 AmigaOS 1.x-3.x", os: "AmigaOS on m68k (A500/A2000/A3000/A4000)"}
@@ -995,6 +1142,7 @@ modules:
       externals: "object classes outside the stock Max/MSP/Jitter (jit.*, mc.*) vocabulary are candidate third-party externals (a package the patch won't open without) — surfaced as candidates, not asserted."
     embedded_strings:
       maxpat: ["\"patcher\"", "\"maxclass\"", "\"appversion\"", "\"patchline\"", "\"boxes\""]
+    content_markers_min: 2   # one JSON key ("appversion", "patcher") is any app's config; a patch carries several
     content_markers:
       - '"maxclass"'
       - '"patcher"'
@@ -1004,18 +1152,25 @@ modules:
     confidence: high     # a .maxpat's "maxclass"/"patcher" JSON keys (or the .mxf mx@c magic) are decisive
     era_os_hint:
       eras:
+        - {era: "Max 2.x/3.x (1990-1999, Opcode; binary 'pmax' or 'max v2;' text patches)", os: "classic Mac OS System 6-7.6 on 68k (MAXplay runtime)"}
         - {era: "Max 4 (2003-2006)", os: "Mac OS X 10.3-10.4 / Windows XP"}
         - {era: "Max 5 (2008-2011)", os: "Mac OS X 10.5-10.6 / Windows XP-7"}
         - {era: "Max 6-8 (2011-2023)", os: "macOS / Windows — modern Max still opens Max 5 patches with drift"}
       base_vm: any   # the runtime anchor is the Max APP + version, not the desktop OS; revival often re-implements the dataflow and drops Max entirely
     analysis_plan:
       - {tool: "max_patch (json-walker)", action: "parse-only", extract: ["appversion (Max major)", "object class inventory + patchline graph", "net/hardware capability objects (jit.uldl/udpsend/serial/mxj/shell)", "literal URLs + host:port from object/message text → network layer", "candidate third-party externals + referenced abstractions"], note: ".maxpat is JSON — read it directly; a lone .mxf degrades to a strings URL scan + a point at the missing .maxpat sidecar"}
+    # `unless: *max_old` drops the Max 4+ steps for a Max 2/3 patch (binary 'pmax' or 'max v2;' text);
+    # ponytail: a bundle mixing Max 2/3 and Max 4+ patches then loses the modern steps, split per patch
+    # if such a bundle turns up.
     env_recipe:
-      - {layer: host,  step: "Provision the OS matching the Max major's era (Max 5 → 10.6 / Win7), OR use modern Max — it opens Max 4/5 patches with some object drift."}
-      - {layer: guest, step: "Install Max at the era-matching major (a Max 5 patch in Max 8 mostly loads but some deprecated objects/UI drift); OR run the free Max Runtime for playback-only."}
-      - {layer: guest, step: "Resolve third-party EXTERNALS from the Package Manager / period archives (e.g. sadam, CNMAT-OSC, cv.jit); a missing external opens the patch with a broken red object box → dead patch."}
-      - {layer: guest, step: "Wire hardware: serial objects expect a named port at a baud rate (Arduino/microcontroller); jit.uldl/udp objects expect a live endpoint — see the network layer."}
-      - {layer: network, step: "For each mined endpoint: an http:// download may now 301→https and break a redirect-blind fetcher (jit.uldl) — serve from archive/proxy (wbc/pywb) or repoint. Screen-scraper patches (jit.str.regexp over an HTML page) also break on any page redesign."}
+      - {layer: host,  when: &max_old {finding: {kind: content-type, detail: {container: [max-patch-binary, max-patch-text]}}}, step: "Provision a classic Mac OS of the patch's era (Max 2.x/3.x: System 6.0.x–7.6 on a 68k Mac, or the emulators MAME / QEMU q800 / Basilisk II with the machine's own ROM). Max 4 and later cannot open these patches."}
+      - {layer: guest, when: *max_old, step: "Install the period runtime the work shipped with (MAXplay or Max 2/3) and keep the patch, its settings files and its externals in the same folder as the runtime — Max 2/3 externals are classic-Mac resource-fork files and resolve by folder, not by a package manager."}
+      - {layer: guest, when: *max_old, step: "Check every custom external's hardware and data dependencies before the first run (SCSI devices, serial/MIDI ports, settings files read by `coll`): without them the patch opens and runs, but does nothing."}
+      - {layer: host,  unless: *max_old, step: "Provision the OS matching the Max major's era (Max 5 → 10.6 / Win7), OR use modern Max — it opens Max 4/5 patches with some object drift."}
+      - {layer: guest, unless: *max_old, step: "Install Max at the era-matching major (a Max 5 patch in Max 8 mostly loads but some deprecated objects/UI drift); OR run the free Max Runtime for playback-only."}
+      - {layer: guest, unless: *max_old, step: "Resolve third-party EXTERNALS from the Package Manager / period archives (e.g. sadam, CNMAT-OSC, cv.jit); a missing external opens the patch with a broken red object box → dead patch."}
+      - {layer: guest, when: [{finding: {kind: dependency, detail: {capability: serial}}}, {finding: {kind: dependency, detail: {reaches_network: true, module_id: max_msp}}}], step: "Wire hardware: serial objects expect a named port at a baud rate (Arduino/microcontroller); jit.uldl/udp objects expect a live endpoint — see the network layer."}
+      - {layer: network, when: {finding: {kind: dependency, detail: {reaches_network: true, module_id: max_msp}}}, step: "For each mined endpoint: an http:// download may now 301→https and break a redirect-blind fetcher (jit.uldl) — serve from archive/proxy (wbc/pywb) or repoint. Screen-scraper patches (jit.str.regexp over an HTML page) also break on any page redesign."}
     re_runner:
       modern:   ["modern Max 8/9 (opens Max 4-5 patches with drift; free Max Runtime for playback)", "re-implement the dataflow in Python/SuperCollider/Pd when Max licensing or a dead external blocks a faithful run — the extracted object graph + endpoint contract IS the spec"]
       original: ["the Max major named in appversion (Max 4 / 5 / 6) on a period OS, with the original externals installed"]
@@ -1043,6 +1198,82 @@ modules:
       and to http→https redirects a redirect-blind fetcher won't follow). Unrecognised object classes are
       candidate third-party externals — verify against the Max Package Manager. A '_recorded'/offline
       sibling patch is the artist's own dead-feed fallback: preserve it.
+
+  # ═══════════════════════════════════════════ ANYFLO ═════════════════════════════════════════
+  - name: Anyflo (an artist's own real-time 3-D art language)
+    id: anyflo
+    aliases: [anyflo, fon, anyflo.exe]
+    layer: guest
+    extensions: [".fon", ".fonc"]   # .fon = "fonction" SOURCE TEXT — collides with Windows .fon FONTS (NE/PE binary); content decides
+    magic_bytes:
+      - {offset: 0, hex: "(text)", ascii: "/* NAME =", note: "Anyflo source convention: opening comment names the file. Text only — an MZ/NE header at offset 0 means Windows FONT, not Anyflo."}
+    container:
+      structure: >
+        A work = anyflo.<ver>.exe (the interpreter, generic) + env/*.h (interpreter environment:
+        enva/envb/envc + koma/komb/komc command files + mesa/mesb/mesc + indexa/indexb, loaded via
+        the env= argument and an initb.h list) + uti/*.fon (the WORK's program in the Anyflo
+        language) + optional data files (.tab.cap recorded sensor data, param/param0 state).
+        Launch line: anyflo.exe env=<dir> lan="<f>() <entry>(args)" win=ful — conventionally kept
+        in a WSH .js/.bat launcher; that launcher IS part of the work (works self-restart via
+        system("<launcher>.js") after a frame-count budget).
+      sensors: >
+        The interpreter senses through builtins, not imports: audio (microphone amplitude INPUT —
+        never assume playback), souris (mouse), video (camera), periph (replay of recorded sensor
+        data, e.g. *.tab.cap — the artist's own sensorless/demo mode). gare writes the parameter
+        file; system() spawns files (self-restart, doc pages).
+    embedded_strings:
+      exe: ["anyflo", "www.anyflo.com"]   # the interpreter PE carries its own name + home URL
+    # Structural evidence only: the markers are ordinary words / call shapes ("interaction ",
+    # "vol(") that every JavaScript file can hold, so they count inside the language's OWN source
+    # files only, and the extension alone (a Windows FONT wears .fon too) never decides.
+    require_magic: true
+    content_markers_in: [".fon", ".fonc"]
+    content_markers:
+      - 'include "externes()"'
+      - "interaction "
+      - "fonc("
+      - "vol("
+    pronom: []
+    confidence: medium   # ext alone is WEAK (font collision); vocabulary-scored content is decisive
+    era_os_hint:
+      eras:
+        - {era: "Anyflo on SGI (1985-~2000, IRIX/INDIGO/INDY; the language is its artist-author's own, pseudo-compiled, user-extensible)", os: "SGI IRIX"}
+        - {era: "Anyflo 6-9 (2000-2018, OpenGL/GLUT port)", os: "Windows XP-10"}
+      base_vm: windows   # surviving distributions are the Windows OpenGL builds
+    analysis_plan:
+      - {tool: "anyflo_fon (text-walker)", action: "parse-only", extract: ["function inventory + entry-point candidates for the lan= call", "header comment (author/revision — artist hand)", "sensor capabilities (audio/souris/video/periph)", "system() spawn targets (self-restart loop, doc pages)", "gare state-file writes", "keyboard interaction map (ascii→fonc bindings)", "file references (#include / nom(..) / filename literals) → run graph"]}
+    env_recipe:
+      - {layer: host,  step: "Provision era Windows (XP-10) with OpenGL drivers; the interpreter is a 32-bit GLUT app (bundled glut32.dll)."}
+      - {layer: guest, step: "Keep the bundle layout intact: anyflo.exe + env/ + uti/ are path-relative; run from the bundle directory."}
+      - {layer: guest, step: "Launch via the work's own .js/.bat launcher (needs Windows Script Host for WScript.Shell) — it carries the canonical env=/lan= invocation and is the self-restart target."}
+      - {layer: guest, step: "Wire the sensor: audio works need a microphone input device reaching the interpreter's audio builtin (calibration is usually a bound key); periph/DAT works replay a recorded .cap file and need none."}
+    re_runner:
+      modern:   ["the Anyflo source is READABLE — the .fon program + extracted behavior signals are the spec for a re-implementation when the interpreter won't run", "the current anyflo.com distribution (site.zip, still served as of 2026, frozen ~2023) — CAUTION: the language was RENAMED to English builtins (fonc→func, oeil→eye, souris→mouse, valider→validate, vitesse→speed, grille→grid, brou→fog, periph→device); whether it still accepts French-era sources is UNVERIFIED"]
+      original: ["the bundled anyflo.<ver>.exe on era Windows with OpenGL — the safe runner for French-era (≤9.x) sources"]
+    fidelity_notes:
+      - {layer: guest, risk: "frame-count timing — loop budgets and hour counters assume the era frame rate (~25 fps); a modern GPU/vsync changes wall-clock behavior of self-restart and effect periods."}
+      - {layer: guest, risk: "audio-input calibration — microphone gain + the work's sensitivity coefficient shape the interaction; wrong gain = a dead or hypersensitive work. The artist bound a live calibration key; preserve the param file GARE writes."}
+      - {layer: host,  risk: "fullscreen GLUT (win=ful) at the era resolution; aspect/scaling drift on modern displays changes composition."}
+    known_endpoints:
+      - {url: "http://www.anyflo.com", role: "engine home / distribution (full builtin help + site.zip) — ALIVE as of 2026-09, frozen ~2023; engine-level, NOT a work runtime dependency"}
+    notes: >
+      Anyflo works rarely network from work code — but the periph/device builtin CAN bind live
+      socket/UDP peripherals (engine speaks recvfrom/WSA through it), so a periph-using work may
+      have a live network/sensor leg: judge per work. anyflo.com strings in the exe or the
+      bundled documentation HTML are engine/doc-level. TWO LANGUAGE DIALECTS: era works (≤9.x)
+      use FRENCH builtin names; the current distribution renamed everything to English — an era
+      source and a current interpreter may not match. The .fon extension is a trap in both
+      directions: a Windows FONT wearing .fon is binary (MZ/NE) and not ours; an Anyflo source
+      judged by extension alone gets misfiled as a font asset and the whole work behavior is lost
+      (the lesson of a 1990 anyflo installation).
+    investigation_hints: >
+      Read the .fon source directly — it is plain text and the ONLY place work behavior lives
+      (the exe is a generic interpreter). Find the entry function the launcher's lan= names;
+      follow the per-frame function (interaction fonc(..) bindings, conventionally F2) for the
+      behavior loop. audio is an INPUT builtin (amplitude), not playback. system("<launcher>")
+      inside the source = a deliberate self-restart loop, count frames to get the period.
+      periph/DAT mode replaying a .cap file is the artist's own sensorless fallback — a
+      first-class preservation artifact, not test debris.
 
   # ═══════════════════════════════════════════ ScummVM-engine multimedia ═══════════════════════
   - name: ScummVM-engine multimedia (mTropolis / MediaStation / Groovie)
@@ -1172,7 +1403,7 @@ modules:
       xul_overlay: "install.rdf (RDF/XML: em:id/em:name/em:version, em:targetApplication → em:minVersion/em:maxVersion pins the Firefox range) + optional chrome.manifest, chrome/ (XUL overlays), components/ (XPCOM), defaults/preferences. Firefox <57 (pre-2017). Some ship a bootstrap.js (restartless)."
       webextension: "manifest.json (manifest_version 2 or 3; name/version/permissions/host_permissions/content_scripts[].{matches,js}/background/browser_specific_settings.gecko.{id,strict_min_version}). Firefox 57+ (2017+); runs on a MODERN Firefox."
       npapi_bundle: "binary plugins/ or platform*/{*.dll,*.so,*.dylib} — an NPAPI plugin bundled in the xpi (needs the plugin's OWN runtime; NPAPI removed from Firefox 52+)."
-      jetpack_sdk: "Add-on SDK / Jetpack SOURCE (2010-2017, the bridge era between XUL and WebExtensions): package.json with an em-style `id` (e.g. dev@add-art.org), `engines.firefox`, a `main` (index.js), + lib/ (require(\"sdk/…\") modules: sdk/self, sdk/tabs, sdk/page-mod, sdk/panel) + data/ (web assets) + a .jpmignore. Built with cfx/jpm into an .xpi (install.rdf GENERATED at build — the raw source has NO install.rdf/manifest.json). Runs on the period Firefox the SDK targeted (jpm-era Firefox ~35-56)."
+      jetpack_sdk: "Add-on SDK / Jetpack SOURCE (2010-2017, the bridge era between XUL and WebExtensions): package.json with an em-style `id` (e.g. dev@example.org), `engines.firefox`, a `main` (index.js), + lib/ (require(\"sdk/…\") modules: sdk/self, sdk/tabs, sdk/page-mod, sdk/panel) + data/ (web assets) + a .jpmignore. Built with cfx/jpm into an .xpi (install.rdf GENERATED at build — the raw source has NO install.rdf/manifest.json). Runs on the period Firefox the SDK targeted (jpm-era Firefox ~35-56)."
     embedded_strings:
       xul: ["<em:targetApplication", "{ec8030f7-c20a-464f-9b0e-13a3a9e97384}", "chrome://", "install.rdf", "XPCOMUtils"]
       webext: ["\"manifest_version\"", "browser.runtime", "chrome.runtime", "content_scripts"]
@@ -1244,6 +1475,7 @@ modules:
       app_extension_note: "Safari 10+ (2016) introduced App-Store-only Safari App Extensions (a macOS .app + Swift/JS); legacy .safariextz was deprecated at Safari 12 and CUT OFF at Safari 13 (2018) — it can no longer install on a modern Safari, so a period macOS is mandatory."
     embedded_strings:
       plist: ["ExtensionInfoDictionaryVersion", "Builder Version", "Website Access", "Global Page", "Update Manifest URL"]
+    content_markers_in: [".plist"]   # "global page" / "builder version" are English phrases outside an Info.plist
     content_markers:   # Safari-SPECIFIC Info.plist keys (a Chrome/.crx or Firefox/.xpi manifest has NONE of these)
       - 'extensioninfodictionaryversion'
       - 'builder version'
@@ -1276,8 +1508,8 @@ modules:
       - {host: "(per-artwork) Update Manifest URL (self-hosted update.plist)", use: "extension auto-update", status: "dead → strip / serve-from-archive"}
       - {host: "extensions.apple.com (Safari Extensions Gallery)", use: "legacy gallery distribution", status: "shut down 2018 → dead"}
     notes: >
-      Some browser-artworks shipped a Safari build alongside Chrome + Firefox (e.g. the F.A.T. Lab
-      ad-blockers: Olwimpics/Dash-Out/Tinted-Sheen). Detection: the xar! magic for a packaged
+      Some browser-artworks shipped a Safari build alongside Chrome + Firefox (e.g. a 2010s
+      artist-collective series of satirical ad-blockers). Detection: the xar! magic for a packaged
       .safariextz, OR the Safari-only Info.plist keys (ExtensionInfoDictionaryVersion / Builder
       Version / Global Page / Update Manifest URL) inside a .safariextension/ bundle — none of which a
       Chrome (.crx/modern_web) or Firefox (.xpi/firefox_extension) manifest carries. Composes with

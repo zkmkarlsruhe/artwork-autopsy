@@ -37,13 +37,48 @@
         }
       });
     })();
+
+    // A refused request (415 not a zip, 413 too large, 409 already running, 404 unknown job) comes
+    // back as an explanatory HTML fragment — htmx drops 4xx bodies by default, which left the
+    // researcher looking at nothing. Swap them in like any other answer.
+    document.addEventListener("htmx:beforeSwap", (e) => {
+      const st = e.detail.xhr.status;
+      if (st >= 400 && st < 600 && e.detail.serverResponse) {
+        e.detail.shouldSwap = true;
+        e.detail.isError = false;
+      }
+    });
+
+    // Upload feedback: a bundle with disc images is hundreds of MB — show the bytes going up and
+    // keep the button from being pressed twice; the server's answer (live view or error) follows.
+    document.addEventListener("htmx:xhr:progress", (e) => {
+      if (e.target.id !== "drop" || !e.detail.lengthComputable) return;
+      const bar = document.getElementById("upload-progress");
+      const pct = Math.round((e.detail.loaded / e.detail.total) * 100);
+      bar.hidden = false;
+      bar.value = pct;
+      document.getElementById("upload-note").textContent =
+        pct < 100 ? `uploading… ${pct}%` : "upload complete — checking the zip…";
+    });
+    document.addEventListener("htmx:beforeRequest", (e) => {
+      if (e.target.id === "drop") document.getElementById("analyze").disabled = true;
+    });
+    document.addEventListener("htmx:afterRequest", (e) => {
+      if (e.target.id !== "drop") return;
+      document.getElementById("analyze").disabled = false;
+      document.getElementById("upload-progress").hidden = true;
+      document.getElementById("upload-note").textContent = e.detail.successful
+        ? "" : "the upload did not go through — see the message below";
+    });
   </script>
+  <link rel="icon" href="data:," />
   <link rel="stylesheet" href="/static/app.css{% if css_v %}?v={{ css_v }}{% endif %}" />
 </head>
 <body>
   <main class="wrap">
-    <h1>artwork-autopsy</h1>
-    <p class="tagline">Tear into a born-digital artwork, work out what it is, figure out how to run it again.</p>
+    <h1><a href="/" class="home">artwork-autopsy</a></h1>
+    <p class="tagline">How do we bring this work back to life? Upload the work as one .zip &mdash;
+      autopsy works out what it is, how it starts and what it needs to run again.</p>
     <p class="tagline"><a href="/about">About this system — architecture, approach, roadmap, contribute →</a></p>
 
     <!-- Drop zone -> POST /ui/jobs (multipart). htmx swaps the status panel with the live view. -->
@@ -53,31 +88,19 @@
           hx-target="#status"
           hx-swap="innerHTML">
       <label class="dropzone">
-        <input type="file" name="file" required />
-        <span>Drop an archive (zip / disc image / bundle)</span>
+        <input type="file" name="file" accept=".zip,application/zip" required />
+        <span>Drop the work as one .zip (folders, disc images such as .iso / .cdr / .toast / .dmg,
+          documentation &mdash; everything inside is analysed)</span>
       </label>
       <input type="hidden" name="mode" value="intake" />
 
-      <!-- Conservator intake context — HUMAN-authority priors (DESIGN §9.1). All optional. -->
-      <details class="context">
-        <summary>Add intake context (optional)</summary>
-        <label>Notes
-          <textarea name="context" rows="3"
-                    placeholder="What is this work? Intended hardware/display, behaviour, anything the bytes can't reveal…"></textarea>
-        </label>
-        <div class="context-grid">
-          <label>Host OS<input type="text" name="host_os" placeholder="windows-xp" /></label>
-          <label>Runtime<input type="text" name="runtime" placeholder="Director / OpenGL" /></label>
-          <label>Year<input type="text" name="year" placeholder="1999" /></label>
-          <label>Artist<input type="text" name="artist" /></label>
-          <label>Title<input type="text" name="title" /></label>
-          <label>Peripherals<input type="text" name="peripherals" placeholder="trackball, CRT" /></label>
-          <label>Network notes<input type="text" name="network_notes" placeholder="dead server 192.168.122.1" /></label>
-          <label>Intended behaviour<input type="text" name="intended_behaviour" placeholder="full-screen, runs forever" /></label>
-        </div>
-      </details>
+      <div class="context">
+        {% include "_context_fields.html" %}
+      </div>
 
-      <button type="submit">Analyze</button>
+      <button type="submit" id="analyze">Analyze</button>
+      <progress id="upload-progress" value="0" max="100" hidden></progress>
+      <span id="upload-note" class="muted"></span>
     </form>
 
     <!-- ?job=<id>: load that job's view once into #status (shareable full-page URL). The loader is a
@@ -93,6 +116,23 @@
     <section id="status" class="status">
       <p class="muted">{% if job_id %}Loading job {{ job_id }}…{% else %}No job yet.{% endif %}</p>
     </section>
+
+    {% if jobs %}
+    <section class="job-list">
+      <h3>Recent analyses</h3>
+      <table>
+        <thead><tr><th>job</th><th>upload</th><th>status</th><th>submitted</th></tr></thead>
+        <tbody>
+        {% for j in jobs %}
+          <tr><td><a href="/?job={{ j.job_id }}"><code>{{ j.job_id }}</code></a></td>
+              <td>{{ j.filename }}</td>
+              <td><span class="badge status-{{ j.status }}">{{ j.status }}</span></td>
+              <td class="muted">{{ j.submitted_at.strftime("%Y-%m-%d %H:%M") if j.submitted_at.strftime is defined else j.submitted_at }}</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </section>
+    {% endif %}
   </main>
 </body>
 </html>

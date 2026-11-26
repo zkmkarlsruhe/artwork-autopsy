@@ -158,3 +158,22 @@ def test_quicktime_via_registry_spec(svq3_mov: Path, empty_kb: IntakeReport) -> 
     spec = REGISTRY.get("quicktime")
     findings = spec(str(svq3_mov), empty_kb)
     assert any(f.kind == "content-type" for f in findings)
+
+
+def test_modern_codecs_do_not_raise_a_false_alarm(tmp_path: Path, empty_kb: IntakeReport) -> None:
+    """H.264/AAC are the most common codecs there are; calling them unrecognized costs attention.
+
+    The table listed only the 1990s codecs the tool was written to worry about, so a work shipping a
+    modern MP4 was reported as "unrecognized codec — human triage needed" at LOW confidence. Measured
+    on a real file: verdict went from `unknown-codec` to `ffmpeg_suffices`.
+    """
+    from autopsy.static.tools.quicktime import _FFMPEG_CODECS, _QT_ONLY_CODECS
+
+    for modern in ("avc1", "hvc1", "mp4v", "mp4a", "alac", "sowt"):
+        assert modern in _FFMPEG_CODECS, modern
+        assert modern not in _QT_ONLY_CODECS, modern
+
+    # the legacy verdict must survive: these still need a period QuickTime, not ffmpeg
+    for legacy in ("SVQ1", "SVQ3", "QDM2", "rpza"):
+        assert legacy in _QT_ONLY_CODECS
+        assert legacy not in _FFMPEG_CODECS

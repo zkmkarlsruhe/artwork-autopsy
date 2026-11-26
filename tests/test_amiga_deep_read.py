@@ -295,7 +295,7 @@ async def test_a_failing_batch_keeps_the_functions_that_did_decompile(
     monkeypatch.setattr(reader, "_call", _fake_call)
     monkeypatch.setattr("autopsy.readers.ghidra._BATCH", 1)
 
-    source, recovered = await reader._pseudo_c("bin", ["a", "b"])
+    source, recovered = await reader._pseudo_c("bin", [("a", "a"), ("b", "b")])
 
     assert seen == [["a"], ["b"]]
     assert recovered == 1 and "void b(void){}" in source
@@ -308,14 +308,14 @@ async def test_function_list_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
     binary has thousands of functions and the selection has to see them to choose."""
     reader = _reader()
     monkeypatch.setattr("autopsy.readers.ghidra._SYMBOL_LIMIT", 2)
-    symbols = [{"name": f"FUN_{i:04d}"} for i in range(5)]
+    symbols = [{"name": f"FUN_{i:04d}", "address": f"{i:04d}"} for i in range(5)]
 
     async def _fake_call(_tool: str, _args: dict[str, Any]) -> object:
         return _FakeResult(json.dumps({"symbols": symbols}))
 
     monkeypatch.setattr(reader, "_call", _fake_call)
 
-    assert await reader._function_names("bin") == ["FUN_0000", "FUN_0001"]
+    assert await reader._function_names("bin") == [("FUN_0000", "0000"), ("FUN_0001", "0001")]
 
 
 @pytest.mark.asyncio

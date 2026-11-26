@@ -247,3 +247,50 @@ def test_a_maxl_resource_without_68k_code_stays_unknown(tmp_path: Path) -> None:
     assert verdict is not None
     assert verdict["arch"] == "unknown"
     assert verdict["kind"] == "max-external"
+
+
+def test_resource_id_lookup_walks_past_the_list_limit() -> None:
+    """The ID is matched on the reference entry, so 4096+ resources of the same type ahead of it
+    (the ``resources()`` limit) never hide it."""
+    import struct as _s
+
+    from autopsy.static.tools.mac_resource import _resource_body
+
+    ids = [*range(4097), -16455]
+    data = b"".join(_s.pack(">I", 2) + _s.pack(">h", i) for i in ids)  # body = its own ID
+    data_offset = 256
+    map_offset = data_offset + len(data)
+    refs = b"".join(
+        _s.pack(">hHB", i, 0xFFFF, 0) + (6 * k).to_bytes(3, "big") + b"\0" * 4
+        for k, i in enumerate(ids)
+    )
+    type_list = _s.pack(">H4sHH", 0, b"ics#", len(ids) - 1, 10)
+    rmap = bytearray(28) + type_list + refs
+    _s.pack_into(">HH", rmap, 24, 28, len(rmap))
+    fork = _s.pack(">4I", data_offset, map_offset, len(data), len(rmap))
+    fork = fork.ljust(data_offset, b"\0") + data + bytes(rmap)
+    assert _resource_body(fork, "ics#", 16, rid=-16455) == _s.pack(">h", -16455)
+    assert _resource_body(fork, "ics#", 16, rid=7) == _s.pack(">h", 7)
+    assert _resource_body(fork, "ics#", 16, rid=-1) == b""
+
+
+def test_hostile_repeated_type_entries_do_not_multiply_the_reference_walk() -> None:
+    """4096 type entries all naming one 65536-entry reference list whose bodies lie outside the
+    fork: nothing matches, and the walk stops at the references the fork can hold."""
+    import struct as _s
+    import time
+
+    from autopsy.static.tools.mac_resource import resources
+
+    n_types, n_refs = 4096, 0x10000
+    type_list = (
+        _s.pack(">H", n_types - 1)
+        + _s.pack(">4sHH", b"ics#", n_refs - 1, 2 + 8 * n_types) * n_types
+    )
+    refs = _s.pack(">hHB", 1, 0xFFFF, 0) + b"\xff\xff\xff" + b"\0" * 4
+    rmap = bytearray(28) + type_list + refs * n_refs
+    _s.pack_into(">HH", rmap, 24, 28, 0)  # typeListOffset; no name list
+    fork = _s.pack(">4I", 16, 16, 0, len(rmap)) + bytes(rmap)
+    start = time.monotonic()
+    assert resources(fork, "ics#", rid=-16455) == []
+    assert time.monotonic() - start < 5  # uncapped: 4096 x 65536 reference visits

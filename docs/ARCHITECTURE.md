@@ -178,7 +178,7 @@ flowchart TD
 | Intake + human context | `domain/context.py`, `api/`, `web/`, `cli.py`, `jobs/` (Postgres store + runner) |
 | Reconciling classifier / detection | `runtime/dispatch.py` + `runtime/models.py` (`CatalogModule.matches`), `domain/enums.py` (`Authority`) |
 | Orient + scope collapse | `domain/phases/orient.py` + `domain/scoping/` (portrait, anchors, opaque detector) |
-| Runtime-module dispatch | `runtime/runtime-catalog.yaml` (data, 21 modules) + `runtime/catalog.py` (loader/dispatcher) |
+| Runtime-module dispatch | `runtime/runtime-catalog.yaml` (data, 26 modules + `_fallback`) + `runtime/catalog.py` (loader/dispatcher) |
 | RoutingDeepReader | `readers/routing.py` + per-runtime readers (`readers/{director,dotnet,flash,unity,java,hypercard,ghidra}.py`), HTTP side-cars |
 | Run graph + 3-layer | `domain/runtime_graph.py`, `domain/graph/` (build/edges/metrics/projection), `domain/model/` (findings/layers/report) |
 | The analyst | `ai/investigate/` (loop/leads/report/tools), `ai/pydanticai.py`, `ai/tiers.py`, `ai/prompts/` |

@@ -25,9 +25,13 @@ the enums must already be present to break what would otherwise be a circular im
 
 from __future__ import annotations
 
-# --- enums FIRST (leaf; binds Layer/Confidence on the package to break the behavior_map cycle) ---
 from autopsy.domain.model.enums import (
     _AUTHORITY_RANK as _AUTHORITY_RANK,
+)
+
+# --- enums FIRST (leaf; binds Layer/Confidence on the package to break the behavior_map cycle) ---
+from autopsy.domain.model.enums import (
+    AnswerStatus as AnswerStatus,
 )
 from autopsy.domain.model.enums import (
     Authority as Authority,
@@ -51,6 +55,9 @@ from autopsy.domain.model.enums import (
 # --- findings / entry-point / file-tree / provenance value objects ---
 from autopsy.domain.model.findings import (
     DEFAULT_MAX_FINDINGS as DEFAULT_MAX_FINDINGS,
+)
+from autopsy.domain.model.findings import (
+    ContentCopies as ContentCopies,
 )
 from autopsy.domain.model.findings import (
     DecompileResult as DecompileResult,
@@ -97,6 +104,9 @@ from autopsy.domain.model.layers import (
     HostLayer as HostLayer,
 )
 from autopsy.domain.model.layers import (
+    HostRequirement as HostRequirement,
+)
+from autopsy.domain.model.layers import (
     Layers as Layers,
 )
 from autopsy.domain.model.layers import (
@@ -105,12 +115,18 @@ from autopsy.domain.model.layers import (
 from autopsy.domain.model.layers import (
     NetworkLayer as NetworkLayer,
 )
+from autopsy.domain.model.layers import (
+    NetworkUse as NetworkUse,
+)
 
 # --- report / artifacts / job (imports behavior_map late; MUST come after enums above) ---
 # ``BehaviorMap`` is re-exported THROUGH ``report`` (which imports it) rather than directly from
 # ``autopsy.domain.behavior_map`` so isort can't hoist it ABOVE the enums block — a direct import
 # sorts alphabetically first and would trigger ``behavior_map`` (→ ``from autopsy.domain.model
 # import Confidence, Layer``) before the enums are bound on the package, re-introducing the cycle.
+from autopsy.domain.model.report import (
+    SYNTHESIS_QUESTIONS as SYNTHESIS_QUESTIONS,
+)
 from autopsy.domain.model.report import (
     Artifacts as Artifacts,
 )
@@ -127,7 +143,13 @@ from autopsy.domain.model.report import (
     ComponentRecord as ComponentRecord,
 )
 from autopsy.domain.model.report import (
+    Contradiction as Contradiction,
+)
+from autopsy.domain.model.report import (
     EnrichmentProposal as EnrichmentProposal,
+)
+from autopsy.domain.model.report import (
+    IdentityResearchRecord as IdentityResearchRecord,
 )
 from autopsy.domain.model.report import (
     IntakeReport as IntakeReport,
@@ -154,6 +176,9 @@ from autopsy.domain.model.report import (
     OpaqueSubtreeRecord as OpaqueSubtreeRecord,
 )
 from autopsy.domain.model.report import (
+    Rerender as Rerender,
+)
+from autopsy.domain.model.report import (
     Runbook as Runbook,
 )
 from autopsy.domain.model.report import (
@@ -166,10 +191,19 @@ from autopsy.domain.model.report import (
     Suggestions as Suggestions,
 )
 from autopsy.domain.model.report import (
+    SynthesisAnswer as SynthesisAnswer,
+)
+from autopsy.domain.model.report import (
+    SynthesisDoc as SynthesisDoc,
+)
+from autopsy.domain.model.report import (
     ToolSuggestion as ToolSuggestion,
 )
 from autopsy.domain.model.report import (
     UnderstandDoc as UnderstandDoc,
+)
+from autopsy.domain.model.report import (
+    Unknown as Unknown,
 )
 from autopsy.domain.model.report import (
     VerifyCheck as VerifyCheck,
@@ -179,6 +213,9 @@ from autopsy.domain.model.report import (
 )
 from autopsy.domain.model.report import (
     WorkspaceRoot as WorkspaceRoot,
+)
+from autopsy.domain.model.report import (
+    blank_text as blank_text,
 )
 from autopsy.domain.runtime_graph import RunGraph as RunGraph
 
@@ -191,6 +228,7 @@ __all__ = [
     "Budgets",
     "ComponentRecord",
     "Confidence",
+    "ContentCopies",
     "CopyRole",
     "DecompileResult",
     "Dependency",
@@ -203,6 +241,8 @@ __all__ = [
     "Guess",
     "GuestLayer",
     "HostLayer",
+    "HostRequirement",
+    "IdentityResearchRecord",
     "IntakeReport",
     "InvestigationReport",
     "Job",
@@ -215,8 +255,10 @@ __all__ = [
     "Manifest",
     "NetworkEndpoint",
     "NetworkLayer",
+    "NetworkUse",
     "Note",
     "OpaqueSubtreeRecord",
+    "Rerender",
     "RunGraph",
     "Runbook",
     "RunbookFlag",
@@ -226,9 +268,11 @@ __all__ = [
     "Suggestions",
     "ToolSuggestion",
     "UnderstandDoc",
+    "Unknown",
     "VerifyCheck",
     "Workspace",
     "WorkspaceRoot",
     "authority_rank",
+    "blank_text",
     "finding_key",
 ]

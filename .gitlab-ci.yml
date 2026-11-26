@@ -14,12 +14,25 @@ stages:
 check:
   stage: check
   image: $CI_REGISTRY/dockerhub-cache/library/python:3.14-slim
+  # The Postgres job-store tests (test_job_store.py, the end-to-end half of test_runner.py) cover
+  # the claim/requeue/resubmit SQL and skip without a reachable database. With the URL set they
+  # FAIL instead when the service is down, so a broken service never passes as a green pipeline.
+  services:
+    - name: $CI_REGISTRY/dockerhub-cache/library/postgres:18-alpine
+      alias: db
+  variables:
+    POSTGRES_USER: autopsy
+    POSTGRES_PASSWORD: autopsy
+    POSTGRES_DB: autopsy
+    AUTOPSY_JOBSTORE__DATABASE_URL: postgresql://autopsy:autopsy@db:5432/autopsy
   before_script:
     # build-essential: the vendored tree-sitter-lingo grammar (vendor/tree-sitter-lingo) is a C
     # extension poetry compiles at install time — the slim image has no compiler, so poetry install
     # fails on it without gcc/make. (Surfaced only when the branch landed on main: the check job's
     # rules are main-or-MR only, so plain branch pushes never ran it.)
-    - apt-get update -qq && apt-get install -y --no-install-recommends git curl build-essential >/dev/null
+    # graphviz + pango + a font: the report.pdf tests lay out real graphs and a real PDF (the same
+    # system libs the runtime image carries — docker/Dockerfile).
+    - apt-get update -qq && apt-get install -y --no-install-recommends git curl build-essential graphviz libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 fonts-dejavu-core >/dev/null
     - pip install --no-cache-dir --quiet poetry==2.4.1
     # The 'drive' storage backend is an optional vmctl-core path-dep (../vmctl-core). Clone the
     # sibling so the drive-backed tests actually run rather than being skipped (artwork-autopsy is
@@ -83,7 +96,8 @@ build:image:
       /kaniko/executor
       --context $CI_PROJECT_DIR
       --dockerfile $CI_PROJECT_DIR/docker/Dockerfile
-      --destination $IMAGE:$CALVER
+      --build-arg AUTOPSY_VERSION=$CALVER-$CI_COMMIT_SHORT_SHA
+      $( [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ] && echo --destination $IMAGE:$CALVER )
       --destination $IMAGE:$CI_COMMIT_SHORT_SHA
   artifacts:
     reports:
@@ -119,54 +133,18 @@ build:sidecars:
       /kaniko/executor
       --context $CI_PROJECT_DIR
       --dockerfile $CI_PROJECT_DIR/docker/${RUNTIME}-deep-read.Dockerfile
-      --destination ${IMAGE}-${RUNTIME}-deep-read:$CALVER
+      $( [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ] && echo --destination ${IMAGE}-${RUNTIME}-deep-read:$CALVER )
       --destination ${IMAGE}-${RUNTIME}-deep-read:$CI_COMMIT_SHORT_SHA
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-
-deploy:gitops:
-  stage: deploy
-  needs: ["build:image", "build:sidecars"]
-  image: $CI_REGISTRY/dockerhub-cache/library/alpine:3.22
-  before_script:
-    - apk add --no-cache git
-  script:
-    - git config --global user.email "artwork-autopsy-ci@mutech.zkm.de"
-    - git config --global user.name "artwork-autopsy-ci"
-    - git clone --depth 1 "https://oauth2:${GITOPS_TOKEN}@${GITOPS_REPO}" gitops
-    # The REPO owns the fleet compose (docker/fleet-compose.yml — db + api + runner + 5 side-cars).
-    # Copy it in and pin every image tag to this pipeline's CALVER, so a single merge deploys the
-    # whole fleet (app + all side-cars) with matching versions — no hand-editing the gitops repo.
-    # The gitops repo keeps its own .env (LLM key, drives root) which this never touches.
-    - cp "$CI_PROJECT_DIR/docker/fleet-compose.yml" gitops/docker-compose.yml
-    - cd gitops
-    # pin the app image (api + runner) — the ``${IMAGE}:`` anchor (colon right after IMAGE) does NOT
-    # match ``${IMAGE}-<rt>-deep-read:``, so the side-car pins below are independent.
-    - sed -i "s#${IMAGE}:[^[:space:]\"]*#${IMAGE}:${CALVER}#" docker-compose.yml
-    # pin each side-car image to the same CALVER (built by build:sidecars this pipeline)
-    - |
-      for rt in director flash dotnet java unity; do
-        sed -i "s#${IMAGE}-${rt}-deep-read:[^[:space:]\"]*#${IMAGE}-${rt}-deep-read:${CALVER}#" docker-compose.yml
-      done
-    - git add docker-compose.yml
-    - |
-      if git diff --cached --quiet; then
-        echo "pin already at ${CALVER}, nothing to commit"
-      else
-        git commit -m "deploy artwork-autopsy ${CALVER} (artwork-autopsy@${CI_COMMIT_SHORT_SHA})"
-        git push origin HEAD:main
-        echo "pinned gitops -> ${IMAGE}:${CALVER}"
-      fi
-  rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
 # On main (after prior stages pass): tell the vmctl superproject to bump its pointer
 # to this commit, so the superproject auto-tracks this repo's main. Uses the built-in
 # .post stage (runs last, only on prior-stage success). Needs SUPERPROJECT_TRIGGER_TOKEN.
 update-superproject:
   stage: .post
-  image: curlimages/curl:latest
+  image: curlimages/curl:latest@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   script:
@@ -177,3 +155,17 @@ update-superproject:
       --form "variables[SUBMODULE]=artwork-autopsy"
       --form "variables[SHA]=${CI_COMMIT_SHA}"
       "https://git.zkm.de/api/v4/projects/1357/trigger/pipeline"
+
+# After a default-branch build, run Renovate for the deploy repo(s) only. Renovate
+# bumps the datever pin in gitops (automerge), Portainer deploys. The build never
+# writes into a deploy repo itself.
+trigger:renovate:
+  stage: .post
+  trigger:
+    project: MuTech/infra/utilities/renovate-bot
+    branch: main
+  variables:
+    RENOVATE_REPOSITORIES: "MuTech/fleet/gitops/vmctl.docker/vmctl-autopsy"
+    RENOVATE_AUTODISCOVER: "false"
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH

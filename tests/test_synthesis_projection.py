@@ -15,6 +15,7 @@ from autopsy.domain.model import (
     OpaqueSubtreeRecord,
     SourceInfo,
 )
+from autopsy.domain.model.layers import RISK_BASIS_LABEL
 from autopsy.domain.runbook import build_runbook, build_suggestions
 
 
@@ -93,6 +94,11 @@ def _gl_fullscreen_kb() -> IntakeReport:
             source_tool="pefile",
         )
     )
+    from autopsy.runtime.catalog import load_catalog
+    from autopsy.runtime.dispatch import _module_findings
+
+    native_pe = next(m for m in load_catalog(None)[0] if m.id == "native_pe")
+    kb.findings += _module_findings(native_pe, None)
     kb.run_graph = build_run_graph(kb, None)
     return kb
 
@@ -110,12 +116,12 @@ def test_base_vm_refined_to_windows_xp_from_opengl() -> None:
 
 
 def test_deterministic_fidelity_risks_seeded() -> None:
-    """Full-screen OpenGL -> CRT display risk; WINMM timeGetTime + GUI -> timing risk (no LLM)."""
+    """Full-screen OpenGL -> the catalog's CRT note; WINMM timeGetTime -> its timing note (no LLM)."""
     kb = _gl_fullscreen_kb()
     project(kb)
-    risks = {(fr.layer, fr.property) for fr in kb.fidelity_risks}
-    assert (Layer.HOST, "display (CRT vs LCD)") in risks
-    assert (Layer.GUEST, "frame-rate/timing") in risks
+    risks = {(fr.layer, fr.note.split(" ")[0]): fr for fr in kb.fidelity_risks}
+    assert risks[(Layer.HOST, "CRT-vs-LCD")].basis == "inferred"
+    assert risks[(Layer.GUEST, "WinMM")].evidence.startswith("imports timeGetTime")
 
 
 def test_fidelity_risks_deduped_across_reprojection() -> None:
@@ -246,8 +252,8 @@ def test_base_vm_windows_director_without_mac_evidence_stays_windows() -> None:
 
 
 def test_runbook_verify_not_doubled_for_catalog_seeded_risks() -> None:
-    """Catalog ``fidelity_notes`` carry only a risk text → the seeded property is a truncated copy
-    of the note; the verify item must render the note ONCE, not "X: X" (classic-Mac projector live-run bug)."""
+    """A risk whose ``property`` is a truncated copy of its note renders the note ONCE in the verify
+    item, not "X: X" (classic-Mac projector live-run bug)."""
     kb = _kb()
     risk = (
         "frame-rate/tempo timing — playback speed = min(tempo, render cost, CPU); "
@@ -258,25 +264,35 @@ def test_runbook_verify_not_doubled_for_catalog_seeded_risks() -> None:
             kind="fidelity_risk",
             layer=Layer.GUEST,
             summary=risk,
-            detail={"risk": risk},
-            evidence="module director fidelity_notes",
-            source_tool="runtime-dispatch (catalog)",
+            detail={"risk": risk, "basis": "inferred"},
+            evidence="score tempo",
+            source_tool="a-reader",
         )
     )
     kb.run_graph = build_run_graph(kb, None)
     project(kb)
     rb = build_runbook(kb)
     assert len(rb.verify) == 1
-    assert rb.verify[0].text == risk  # rendered once — no "risk[:80]: risk" doubling
+    # rendered once — no "risk[:80]: risk" doubling — and labelled as the inference it is
+    assert rb.verify[0].text == f"{RISK_BASIS_LABEL['inferred']} {risk}"
 
 
 def test_runbook_verify_keeps_distinct_property_prefix() -> None:
     """A genuinely distinct property still renders as 'property: note' (nothing lost)."""
-    kb = _gl_fullscreen_kb()
+    kb = _kb()
+    kb.findings.append(
+        Finding(
+            kind="fidelity_risk",
+            layer=Layer.HOST,
+            summary="full-screen OpenGL output",
+            detail={"risk": "full-screen OpenGL output", "property": "display (CRT vs LCD)"},
+            evidence="t",
+            source_tool="a-reader",
+        )
+    )
     project(kb)
-    rb = build_runbook(kb)
-    display = next(v for v in rb.verify if "CRT" in v.text)
-    assert display.text.startswith("display (CRT vs LCD): full-screen OpenGL")
+    display = next(v for v in build_runbook(kb).verify if "CRT" in v.text)
+    assert display.text == "display (CRT vs LCD): full-screen OpenGL output"
 
 
 def test_runbook_consolidates_dead_endpoints_by_host() -> None:
@@ -293,9 +309,20 @@ def test_runbook_consolidates_dead_endpoints_by_host() -> None:
         NetworkEndpoint(url="http://cdn.other.example/plugin.cab"),
         NetworkEndpoint(url="http://live.example/ok", status="live"),
     ]
+    kb.findings = [
+        Finding(
+            kind="fetch-mechanism",
+            layer=Layer.NETWORK,
+            summary=f"loads from {h}",
+            detail={"host": h},
+            evidence="code",
+            source_tool="codesem",
+        )
+        for h in ("www.art.example", "cdn.other.example", "live.example")
+    ]
     rb = build_runbook(kb)
     net = [s.text for s in rb.steps if s.layer is Layer.NETWORK]
-    assert sum("ONE serve-from-archive proxy" in t for t in net) == 1  # one consolidated proxy move
+    assert sum("at ONE local proxy" in t for t in net) == 1  # one consolidated proxy move
     # one grouped line per DEAD host (2 hosts), not one per URL (4 dead URLs).
     assert any(t.startswith("www.art.example: 3 dead endpoint(s)") for t in net)
     assert any(t.startswith("cdn.other.example: 1 dead endpoint(s)") for t in net)

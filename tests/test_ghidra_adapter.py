@@ -22,6 +22,14 @@ from autopsy.domain.model import IntakeReport, SourceInfo
 from autopsy.readers.ghidra import GhidraDeepReader, _imports_to_findings, _strings_to_findings
 
 
+@pytest.fixture(autouse=True)
+def _fresh_timeouts() -> None:
+    """The timed-out set is per process (one job); every test starts as a fresh job."""
+    import autopsy.readers.ghidra as ghidra_mod
+
+    ghidra_mod._reset_job_state()
+
+
 def _kb() -> IntakeReport:
     return IntakeReport(job_id="j", source=SourceInfo(key="local", filename="a.zip"))
 
@@ -297,6 +305,11 @@ async def test_analysis_timeout_degrades_to_flagged_note(
     assert out[0].kind == "re-deep-read"
     assert "did not complete" in out[0].detail["reason"]
     assert "import_binary" in calls  # it did try to import before timing out
+    # Bench: one .jnilib waited out the budget 12 times in one job. Once is enough.
+    calls.clear()
+    again = await reader.deep_read_binary("/state/jobs/x/app.exe", _kb())
+    assert "did not complete" in again[0].detail["reason"]
+    assert "import_binary" not in calls
 
 
 # ---------------------------------------------------------------------------
@@ -555,3 +568,235 @@ def test_context_header_names_reachable_work_not_syntax() -> None:
     assert "OpenDevice, DoIO" in out
     for noise in ("while", "if", "return", "thunk_FUN_", "FUN_0002324c"):
         assert f"calls:  {noise}" not in out and f", {noise}" not in out, noise
+
+
+# ---------------------------------------------------------------------------
+# Re-runs and side-car errors. pyghidra-mcp keys a program on `<basename>-<sha1 prefix>`, so the
+# same bytes imported from a new job path reopen the program whose `file_path` is still the FIRST
+# job's. Matching on the path alone, every re-run waited out the whole analysis deadline (300 s)
+# for a binary analysed days before; and a side-car that answered with an error looked the same.
+# ---------------------------------------------------------------------------
+
+
+def _serve(monkeypatch: pytest.MonkeyPatch, call_tool: Any) -> None:
+    """Route ``GhidraDeepReader._call`` through a fake MCP session answering with ``call_tool``."""
+
+    class _Session:
+        async def initialize(self) -> None:
+            pass
+
+        async def call_tool(self, name: str, args: dict[str, Any] | None = None) -> Any:
+            return call_tool(name, args or {})
+
+    class _Ctx:
+        def __init__(self, value: Any) -> None:
+            self.value = value
+
+        async def __aenter__(self) -> Any:
+            return self.value
+
+        async def __aexit__(self, *exc: object) -> None:
+            pass
+
+    import mcp
+    import mcp.client.streamable_http as sh
+
+    monkeypatch.setattr(mcp, "ClientSession", lambda *a, **k: _Ctx(_Session()), raising=False)
+    monkeypatch.setattr(
+        sh, "streamablehttp_client", lambda url: _Ctx((object(), object(), object())), raising=False
+    )
+
+
+@pytest.mark.asyncio
+async def test_rerun_reuses_the_program_by_content_not_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same bytes at a new job path -> the analysed program is reused, no import, no poll."""
+    import hashlib
+
+    from autopsy.readers.ghidra import _content_id
+
+    payload = b"MZ" + b"\x00" * 64
+    binary = tmp_path / "job-new" / "saver.scr"
+    binary.parent.mkdir()
+    binary.write_bytes(payload)
+    pid = f"saver.scr-{hashlib.sha1(payload).hexdigest()[:6]}"
+    assert _content_id(str(binary)) == pid
+    calls: list[str] = []
+
+    def _answer(name: str, args: dict[str, Any]) -> Any:
+        calls.append(name)
+        if name == "list_project_binaries":
+            prog = {"name": f"/{pid}", "file_path": "/state/jobs/job-old/saver.scr"}
+            return _result(
+                {"programs": [prog | {"analysis_complete": True, "strings_indexed": True}]}
+            )
+        if name == "list_imports":
+            assert args["binary_name"] == f"/{pid}"
+            return _result({"imports": [{"name": "timeGetTime", "library": "WINMM.DLL"}]})
+        return _result({})
+
+    _serve(monkeypatch, _answer)
+    out = await _reader().deep_read_binary(str(binary), _kb())
+    assert "import_binary" not in calls
+    assert calls.count("list_project_binaries") == 1
+    assert next(f for f in out if f.kind == "dependency").target_path == str(binary)
+
+    # Same basename, DIFFERENT bytes: not the same program, so it must be imported afresh.
+    other = tmp_path / "job-other" / "saver.scr"
+    other.parent.mkdir()
+    other.write_bytes(payload + b"\x01")
+    assert _content_id(str(other)) != pid
+    calls.clear()
+    import autopsy.readers.ghidra as ghidra_mod
+
+    monkeypatch.setattr(ghidra_mod, "_ANALYSIS_TIMEOUT_S", 0.0)
+    await _reader().deep_read_binary(str(other), _kb())
+    assert "import_binary" in calls
+
+
+@pytest.mark.asyncio
+async def test_a_side_car_error_fails_fast_with_its_own_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ``isError`` result (path not visible to the side-car) stops at once, message preserved."""
+    calls: list[str] = []
+
+    def _answer(name: str, args: dict[str, Any]) -> Any:
+        calls.append(name)
+        if name == "import_binary":
+            msg = "Error executing tool import_binary: The file /state/x/a.exe cannot be found"
+            return SimpleNamespace(content=[SimpleNamespace(text=msg)], isError=True)
+        return _result({"programs": []})
+
+    _serve(monkeypatch, _answer)
+    out = await _reader().deep_read_binary("/state/x/a.exe", _kb())
+    assert calls == ["list_project_binaries", "import_binary"]  # no poll after the error
+    assert out[0].kind == "re-deep-read"
+    assert out[0].detail["reason"].startswith("side-car error: import_binary:")
+    assert "cannot be found" in out[0].detail["reason"]
+
+
+@pytest.mark.asyncio
+async def test_an_import_that_queues_nothing_says_why(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``queued_count == 0`` carries the side-car's skip reason instead of 'did not complete'."""
+
+    def _answer(name: str, args: dict[str, Any]) -> Any:
+        if name == "import_binary":
+            skipped = [{"path": "/state/x/blob.bin", "reason": "no Ghidra loader supports it"}]
+            return _result({"queued_count": 0, "skipped": skipped})
+        return _result({"programs": []})
+
+    _serve(monkeypatch, _answer)
+    out = await _reader().deep_read_binary("/state/x/blob.bin", _kb())
+    assert (
+        out[0].detail["reason"] == "side-car error: import not queued: no Ghidra loader supports it"
+    )
+
+
+@pytest.mark.asyncio
+async def test_functions_are_decompiled_by_address_not_by_ambiguous_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C++ overloads share a name; asked by name the side-car answers 'Ambiguous match' for each."""
+    reader = _reader()
+    asked: list[str] = []
+
+    async def _side_car(self: GhidraDeepReader, tool: str, args: dict[str, Any]) -> object:
+        if tool == "search_symbols_by_name":
+            syms = [{"name": "Bot", "address": "0001"}, {"name": "Bot", "address": "0002"}]
+            return _result({"symbols": syms})
+        refs = list(args["name_or_address"])  # type: ignore[call-overload]
+        asked.extend(refs)
+        rows = [
+            {"name": f"Bot-{r}", "code": f"void Bot(void) {{ Bot(); Step{r}(); }}"} for r in refs
+        ]
+        return SimpleNamespace(content=[SimpleNamespace(text=json.dumps(rows))])
+
+    monkeypatch.setattr(GhidraDeepReader, "_call", _side_car)
+    binary = tmp_path / "art"
+    binary.write_bytes(b"\xfe\xed\xfa\xce")
+    out = await reader._recover_pseudo_c(str(binary), "art-abcd")
+    assert asked == ["0001", "0002"]
+    dec = next(f for f in out if f.kind == "decompile")
+    assert dec.detail["functions_decompiled"] == 2
+    text = Path(dec.detail["path"]).read_text()
+    assert (
+        "/* Bot — recovered context" in text and "calls:  Step0001" in text
+    )  # bare name, no self-call
+
+
+@pytest.mark.asyncio
+async def test_job_budget_lowered_timeouts_backlog_dedup_and_commodity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A side-car that never finishes costs one full wait per file class, then lowered waits, then
+    nothing once it is backlogged; byte-identical copies and a bundled runtime's DLLs are never
+    queued; the job budget stops everything (regression: 33 x 300 s on one work)."""
+    import autopsy.readers.ghidra as ghidra_mod
+    from autopsy.domain.model import Authority, EntryPoint, Finding, Layer
+
+    monkeypatch.setattr(ghidra_mod, "_ANALYSIS_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(ghidra_mod, "_LOWERED_TIMEOUT_S", 0.02)
+    monkeypatch.setattr(ghidra_mod, "_POLL_INTERVAL_S", 0.01)
+    imported: list[str] = []
+
+    def _answer(name: str, args: dict[str, Any]) -> Any:
+        if name == "import_binary":
+            imported.append(Path(args["binary_path"]).name)
+            return _result({"queued_count": 1})
+        return _result({"programs": []})  # never analysed
+
+    _serve(monkeypatch, _answer)
+
+    def _bin(name: str, payload: bytes) -> str:
+        p = tmp_path / "work" / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(payload)
+        return str(p)
+
+    kb = _kb()
+    kb.entry_point = EntryPoint(
+        path="work/main.exe", kind="pe", authority=Authority.DETERMINISTIC, evidence="pe"
+    )
+    for i, name in enumerate(("rt0.dll", "rt1.dll", "rt2.dll", "main.exe")):
+        vendor = "Own Studio" if name == "main.exe" else "Runtime Vendor Inc."  # 3 + the entry's
+        kb.findings.append(
+            Finding(
+                kind="toolchain",
+                layer=Layer.GUEST,
+                summary=f"pe {i}",
+                detail={"version": {"CompanyName": vendor}},
+                evidence="PE VERSIONINFO",
+                source_tool="lief",
+                target_path=name,
+            )
+        )
+    reader = _reader()
+    vendor = await reader.deep_read_binary(_bin("rt1.dll", b"MZ" + b"r" * 64), kb)
+    assert "commodity" in vendor[0].detail["reason"] and imported == []
+
+    # record the wait the reader CHOSE (not wall time: under a loaded parallel test run the
+    # overhead around a 0.02 s wait exceeds half of 0.2 s and a wall-clock check flaked)
+    waits: list[float] = []
+    chosen = ghidra_mod._analysis_timeout
+
+    def _spy(target: str) -> float:
+        waits.append(chosen(target))
+        return waits[-1]
+
+    monkeypatch.setattr(ghidra_mod, "_analysis_timeout", _spy)
+    await reader.deep_read_binary(_bin("main.exe", b"MZ" + b"e" * 64), kb)  # entry: full wait
+    copy = await reader.deep_read_binary(_bin("copy of main.exe", b"MZ" + b"e" * 64), kb)
+    assert "byte-identical" in copy[0].detail["reason"]
+    await reader.deep_read_binary(_bin("other.exe", b"MZ" + b"o" * 64), kb)  # same class: lowered
+    assert waits[:2] == [0.2, 0.02]
+    await reader.deep_read_binary(_bin("third.exe", b"MZ" + b"t" * 64), kb)
+    backlog = await reader.deep_read_binary(_bin("fourth.exe", b"MZ" + b"f" * 64), kb)
+    assert "backlogged" in backlog[0].detail["reason"]
+    assert imported == ["main.exe", "other.exe", "third.exe"]
+
+    ghidra_mod._BUDGET.timeouts_in_a_row = 0
+    ghidra_mod._BUDGET.spent = ghidra_mod._JOB_BUDGET_S
+    spent = await reader.deep_read_binary(_bin("fifth.exe", b"MZ" + b"5" * 64), kb)
+    assert "budget" in spent[0].detail["reason"] and len(imported) == 3

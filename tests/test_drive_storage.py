@@ -83,6 +83,10 @@ def test_stage_bundle_picks_largest_and_is_idempotent(tmp_path):
     # original untouched, second call a no-op
     assert st.stage_bundle("sample-work") == "bundle.zip"
     assert (drive / "artwork" / "bundle.zip").read_bytes() == b"y" * 64
+    # a corrected upload under the same name is re-staged (not the old inode's bytes)
+    (drive / "artwork" / "bundle.zip").write_bytes(b"z" * 64)
+    assert st.stage_bundle("sample-work") == "bundle.zip"
+    assert staged.read_bytes() == b"z" * 64
 
 
 def test_stage_bundle_clears_stale_unpacked_trees(tmp_path):

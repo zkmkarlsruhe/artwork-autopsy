@@ -20,17 +20,23 @@ Atoms we read (https://developer.apple.com/documentation/quicktime-file-format):
                                     same offset with a zero component-type.
   ``... -> minf -> stbl -> stsd``   each sample description's codec 4cc (named when cheap).
   ``trak -> tref``                  child atom types are track-reference kinds (``chap`` == chapter track).
-  ``dref``/``udta``/``text``        embedded ``http(s)://`` / ``rtsp://`` references (bounded raw scan).
+  ``dref``/``rmra -> rdrf``         data references: an ``alis`` / relative ``url `` names an external
+                                    file, an absolute ``url `` a net source (parsed, not scanned).
+  ``moov`` (udta, dref, ...)        embedded ``http(s)://`` / ``rtsp://`` references (bounded raw scan).
+  text/sprite/Flash track samples   HREF/wired-action URLs, located via ``stco``/``stsc``/``stsz`` —
+                                    the only ``mdat`` bytes read; video/sound payload never is.
 """
 
 from __future__ import annotations
 
+import io
 import re
 import struct
 from pathlib import Path
 
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
 from autopsy.static.registry import register_tool
+from autopsy.static.tools.quicktime import QT_ATOM_MAGIC, _is_sidecar, fork_moov
 
 _SRC = "qt_behavior (python atom-walker)"
 
@@ -44,7 +50,14 @@ _MAX_URLS = 32  # distinct URLs reported
 _HEADER = 8  # u32 size + 4cc type
 
 #: Atoms that contain more atoms — the only ones we recurse into.
-_CONTAINERS = frozenset({"moov", "trak", "mdia", "minf", "stbl", "udta", "edts", "meta", "dinf"})
+_CONTAINERS = frozenset(
+    {"moov", "trak", "mdia", "minf", "stbl", "udta", "edts", "meta", "dinf", "rmra", "rmda"}
+)
+#: Tracks whose SAMPLES are structure, not payload: HREF/text samples carry clickable URLs, wired
+#: sprite and Flash-track samples carry their actions' URLs. Read sample by sample (stco/stsc/stsz).
+_REF_SAMPLE_TRACKS = frozenset({"text", "sbtl", "sprt", "flsh"})
+_SAMPLE_SCAN_CAP = 1 << 20  # bytes of such samples read per movie
+_MAX_DREFS = 64
 
 #: QuickTime media-handler subtype 4cc -> (human name, is-this-the-interactive/identity part).
 _MEDIA_TYPES: dict[str, tuple[str, bool]] = {
@@ -67,6 +80,8 @@ _MEDIA_TYPES: dict[str, tuple[str, bool]] = {
 
 #: External-reference URL schemes worth surfacing as a net dependency (dref url / HREF / udta / qtl).
 _URL_RE = re.compile(rb"(?:https?|rtsp|rtmp|mms)://[^\s\x00<>\"'\\)]{1,300}")
+#: A QuickTime HREF in a text sample: ``<target>`` (``A<...>`` = auto-load), target a URL or a file.
+_HREF_RE = re.compile(rb"<([^<>\s\x00]{1,255})>")
 
 
 def _iter_atoms(fh, start: int, end: int, budget: list[int]):
@@ -166,6 +181,19 @@ def _walk(fh, start: int, end: int, depth: int, budget: list[int], state: dict, 
             if track is not None:
                 track["codecs"].extend(_read_stsd_codecs(fh, ps, pe))
             # stsd payload is sample entries, not nested atoms — never recurse into it.
+        elif atype in ("stco", "co64", "stsz", "stsc"):
+            # hdlr (in mdia) precedes stbl (in minf), so the track type is already known here.
+            if track is not None and track["media"] in _REF_SAMPLE_TRACKS:
+                track[atype] = _read_table(fh, atype, ps, pe)
+        elif atype == "dref":
+            _read_dref(fh, ps, pe, state)
+        elif atype == "rdrf":
+            # reference-movie data ref: [flags 4][data-ref type 4][size 4][data]
+            fh.seek(ps)
+            hdr = fh.read(12)
+            if len(hdr) == 12:
+                (size,) = struct.unpack(">I", hdr[8:12])
+                state["drefs"].append((hdr[4:8], fh.read(min(size, pe - ps - 12, 4096))))
         elif atype == "tref":
             # Each child atom's TYPE is a track-reference kind ('chap' == chapter navigation track).
             if track is not None:
@@ -173,6 +201,107 @@ def _walk(fh, start: int, end: int, depth: int, budget: list[int], state: dict, 
                     track["refs"].add(rtype)
         elif atype in _CONTAINERS and pe > ps:
             _walk(fh, ps, pe, depth + 1, budget, state, track)
+
+
+def _read_table(fh, atype: str, ps: int, pe: int) -> list:
+    """A sample table: ``stco``/``co64`` chunk offsets, ``stsz`` sample sizes (``[uniform, count]``
+    when uniform), ``stsc`` ``(first_chunk, samples_per_chunk)`` runs — bounded to the atom."""
+    fh.seek(ps)
+    data = fh.read(min(pe - ps, _SAMPLE_SCAN_CAP))
+    if len(data) < 8:
+        return []
+    if atype == "stsz":
+        if len(data) < 12:
+            return []
+        uniform, count = struct.unpack(">II", data[4:12])
+        if uniform:
+            return [uniform] * min(count, 4096)
+        n = min(count, (len(data) - 12) // 4)
+        return list(struct.unpack(f">{n}I", data[12 : 12 + 4 * n]))
+    (count,) = struct.unpack(">I", data[4:8])
+    width = {"stco": 4, "co64": 8, "stsc": 12}[atype]
+    n = min(count, (len(data) - 8) // width)
+    if atype == "stsc":
+        return [struct.unpack_from(">II", data, 8 + i * 12) for i in range(n)]
+    return list(struct.unpack(f">{n}{'I' if width == 4 else 'Q'}", data[8 : 8 + width * n]))
+
+
+def _read_dref(fh, ps: int, pe: int, state: dict) -> None:
+    """Data-reference entries ``[size][type][ver+flags][data]`` — flag 1 = the movie itself (no
+    data); an ``alis`` entry is a Mac alias record, a ``url `` entry a C-string URL."""
+    fh.seek(ps)
+    head = fh.read(8)
+    if len(head) < 8:
+        return
+    offset = ps + 8
+    for _ in range(min(struct.unpack(">I", head[4:8])[0], _MAX_DREFS)):
+        fh.seek(offset)
+        entry = fh.read(12)
+        if len(entry) < 12:
+            return
+        size, dtype, flags = struct.unpack(">I4sI", entry)
+        if size < 12 or offset + size > pe:
+            return
+        if not flags & 1:
+            state["drefs"].append((dtype, fh.read(min(size - 12, 4096))))
+        offset += size
+
+
+def _dref_targets(drefs: list[tuple[bytes, bytes]]) -> tuple[list[str], list[str]]:
+    """``(urls, file names)`` the external data references point at: an absolute ``url `` is a net
+    reference, a relative one a file; an ``alis`` names its target file (Str63 at offset 50)."""
+    urls: list[str] = []
+    files: list[str] = []
+    for dtype, data in drefs:
+        if dtype == b"url ":
+            ref = data.split(b"\x00", 1)[0].decode("latin-1").strip()
+            if ref:
+                (urls if _URL_RE.match(ref.encode("latin-1")) else files).append(ref)
+        elif dtype == b"alis" and len(data) > 51 and 0 < data[50] <= 63:
+            files.append(data[51 : 51 + data[50]].decode("mac_roman"))
+    return urls, files
+
+
+def _scan_samples(fh, tracks: list[dict]) -> tuple[list[str], list[str]]:
+    """``(urls, files)`` inside the SAMPLES of text/HREF, sprite and Flash tracks
+    (``_REF_SAMPLE_TRACKS``), located through each track's chunk offsets + sample-to-chunk runs +
+    sample sizes — the movie's video and sound payload is never read. A text sample's HREF
+    (``<target>``) that is not an absolute URL names a file (a link to another movie)."""
+    urls: list[str] = []
+    files: list[str] = []
+    budget = _SAMPLE_SCAN_CAP
+    for t in tracks:
+        if t["media"] not in _REF_SAMPLE_TRACKS:
+            continue
+        chunks, sizes, runs = (
+            t.get("stco") or t.get("co64") or [],
+            t.get("stsz", []),
+            t.get("stsc", []),
+        )
+        sample = run = per = 0
+        for ci, off in enumerate(chunks, start=1):
+            if budget <= 0 or sample >= len(sizes):
+                break
+            while run < len(runs) and runs[run][0] <= ci:  # stsc runs ascend by first chunk
+                per = runs[run][1]
+                run += 1
+            length = sum(sizes[sample : sample + per])
+            sample += per
+            if length <= 0:
+                continue
+            fh.seek(off)
+            blob = fh.read(min(length, budget))
+            budget -= len(blob)
+            for m in _URL_RE.finditer(blob):
+                u = m.group().decode("latin-1", "replace").rstrip(".,);")
+                if u not in urls:
+                    urls.append(u)
+            if t["media"] in ("text", "sbtl"):
+                for m in _HREF_RE.finditer(blob):
+                    ref = m.group(1).decode("mac_roman")
+                    if not _URL_RE.match(m.group(1)) and ref not in files:
+                        files.append(ref)
+    return urls[:_MAX_URLS], files[:_MAX_URLS]
 
 
 def _scan_urls(fh, moov_range: tuple[int, int] | None) -> list[str]:
@@ -199,18 +328,20 @@ def _host_of(url: str) -> str:
 @register_tool(
     name="qt_behavior",
     phases=(1,),
-    handles_ext=(".mov", ".qt", ".qtl"),
+    handles_ext=(".mov", ".qt", ".qtl", ".mp4", ".m4v", ".m4a", ".3gp"),
+    handles_magic=(*QT_ATOM_MAGIC, (4, b"ftyp")),  # + ISO media (same atom tree)
+    handles_finder_type=("MooV",),
     description="Parse a QuickTime movie's tracks/refs/URLs into identity-defining behaviour findings.",
 )
 def qt_behavior(target: str, context: IntakeReport) -> list[Finding]:
     """Lift a QuickTime movie's track inventory, interactive tracks, and net references to behaviours."""
     p = Path(target)
-    if not p.is_file():
+    if not p.is_file() or _is_sidecar(p):
         return []
     try:
         if p.suffix.lower() == ".qtl":
-            return _analyze_qtl(target, p.name)
-        return _analyze_mov(target, p.name)
+            return _analyze_qtl(target, target)
+        return _analyze_mov(target, target)
     except Exception:  # a corrupt/adversarial movie must never fatal the static pass
         return []
 
@@ -229,12 +360,22 @@ def _behavior(member: str, kind_label: str, summary: str, ev: str, **detail: obj
 
 
 def _analyze_mov(target: str, member: str) -> list[Finding]:
-    state: dict = {"top": [], "tracks": [], "moov_range": None}
+    state: dict = {"top": [], "tracks": [], "moov_range": None, "drefs": []}
     with Path(target).open("rb") as fh:
         _walk(fh, 0, Path(target).stat().st_size, 0, [0], state, None)
         urls = _scan_urls(fh, state["moov_range"])
+        # A classic-Mac movie may keep its moov as a resource-fork resource: read the tracks from
+        # there (its sample offsets still point into this data fork).
+        moov = b"" if state["moov_range"] else fork_moov(target)
+        if moov:
+            _walk(io.BytesIO(moov), 0, len(moov), 0, [0], state, None)
+            urls = _scan_urls(io.BytesIO(moov), state["moov_range"])
+        href, href_files = _scan_samples(fh, state["tracks"])
     if not state["top"]:
         return []  # not even one atom header — the codec tool emits the degraded note
+    dref_urls, dref_files = _dref_targets(state["drefs"])
+    dref_files = list(dict.fromkeys([*dref_files, *href_files]))
+    urls = list(dict.fromkeys([*urls, *dref_urls, *href]))[:_MAX_URLS]
 
     findings: list[Finding] = []
 
@@ -254,7 +395,9 @@ def _analyze_mov(target: str, member: str) -> list[Finding]:
             has_text = True
         if "chap" in t["refs"]:
             has_chapter = True
-    ev = f"moov atom walk: {len(state['tracks'])} trak(s), top-level {state['top']}"
+    ev = f"moov atom walk: {len(state['tracks'])} trak(s), top-level {state['top']}" + (
+        " (moov from the resource fork)" if moov else ""
+    )
     findings.append(
         _behavior(
             member,
@@ -286,6 +429,26 @@ def _analyze_mov(target: str, member: str) -> list[Finding]:
 
     # 3) EMBEDDED URLs -> a network-call behaviour + a per-host fetch-mechanism endpoint.
     findings.extend(_network_findings(member, ev, urls, streamed=True))
+    # 4) EXTERNAL FILES the movie's data references play from (a reference movie, an alias to the
+    # media on another volume) — the graph links them as reads edges.
+    if dref_files:
+        findings.append(
+            Finding(
+                kind="file-reference",
+                layer=Layer.GUEST,
+                target_path=member,
+                confidence=Confidence.HIGH,
+                source_tool=_SRC,
+                evidence=f"{ev}; dref/rdrf data reference(s)",
+                summary=f"{Path(member).name} plays media from {len(dref_files)} external file(s): "
+                + ", ".join(dref_files[:6]),
+                detail={
+                    "from": member,
+                    "references": dref_files,
+                    "via": "quicktime data reference",
+                },
+            )
+        )
     return findings
 
 
@@ -341,7 +504,7 @@ def _analyze_qtl(target: str, member: str) -> list[Finding]:
             and src not in urls
         ):
             urls.append(src)
-    ev = f"{member}: QuickTime media-link (.qtl) src attribute(s)"
+    ev = f"{Path(member).name}: QuickTime media-link (.qtl) src attribute(s)"
     if not urls:
         return [
             Finding(
@@ -351,7 +514,7 @@ def _analyze_qtl(target: str, member: str) -> list[Finding]:
                 confidence=Confidence.MEDIUM,
                 source_tool=_SRC,
                 evidence=ev,
-                summary=f"{member}: QuickTime media-link (.qtl) — points at media, no absolute net URL found.",
+                summary=f"{Path(member).name}: QuickTime media-link (.qtl) — points at media, no absolute net URL found.",
                 detail={"format": "qtl-media-link"},
             )
         ]

@@ -47,5 +47,4 @@ class LocalStorage(Storage):
 
     def reports_path(self, job_id: str) -> str:
         rp = self._root / "jobs" / job_id / "analysis"
-        rp.mkdir(parents=True, exist_ok=True)
         return str(rp)

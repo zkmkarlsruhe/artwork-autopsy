@@ -28,9 +28,11 @@ from autopsy.domain.graph_dot import (
     run_graph_legend_html,
 )
 from autopsy.domain.model import (
+    Finding,
     IntakeReport,
     InvestigationReport,
     KBBundle,
+    Layer,
     NetworkEndpoint,
     SourceInfo,
 )
@@ -234,6 +236,17 @@ def _kb_with_investigation() -> IntakeReport:
         NetworkEndpoint(url="http://a.example/x", status="likely-dead"),  # dupe collapses
         NetworkEndpoint(url="http://b.example/y", status="likely-dead"),
     ]
+    # the patch's code fetches a.example (a network API resolved to its host): "uses the internet"
+    kb.findings.append(
+        Finding(
+            kind="fetch-mechanism",
+            layer=Layer.NETWORK,
+            summary="jit.uldl → http://a.example/x",
+            detail={"host": "a.example"},
+            evidence="patch object",
+            source_tool="codesem",
+        )
+    )
     kb.investigation = InvestigationReport(
         what_it_is="A networked Max patch that drives a servo array.",
         runtime="Max/MSP on macOS 10.6",

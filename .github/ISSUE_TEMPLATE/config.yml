@@ -1,8 +1,14 @@
 blank_issues_enabled: true
 contact_links:
   - name: Add a runtime module — author guide
-    url: https://git.vmctl.org/zkm/artwork-autopsy/src/branch/main/docs/CONTRIBUTING-MODULES.md
+    url: https://github.com/zkmkarlsruhe/artwork-autopsy/blob/main/docs/CONTRIBUTING-MODULES.md
     about: Step-by-step flow, a worked example, and a copy-paste catalog template for a new runtime.
   - name: Contributing + the charter rules
-    url: https://git.vmctl.org/zkm/artwork-autopsy/src/branch/main/CONTRIBUTING.md
+    url: https://github.com/zkmkarlsruhe/artwork-autopsy/blob/main/CONTRIBUTING.md
     about: Dev setup (poetry), how to run the side-cars, and the ports-and-adapters / import-ban gates.
+  - name: Questions and bug reports
+    url: https://github.com/zkmkarlsruhe/artwork-autopsy/issues
+    about: Search existing issues or open a new one.
+  - name: Contact the maintainers
+    url: mailto:hello@vmctl.org
+    about: Feedback that does not fit an issue.

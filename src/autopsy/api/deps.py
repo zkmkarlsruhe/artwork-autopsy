@@ -11,12 +11,15 @@ still import them from ``autopsy.api``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
-from collections.abc import Awaitable, Callable
+import os
+import zipfile
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import Depends, HTTPException, Request
+from fastapi import Depends, HTTPException, Request, UploadFile
 
 from autopsy.config import Settings
 from autopsy.domain.model import Job, JobContext, JobStatus
@@ -46,6 +49,15 @@ def _build_jobstore(settings: Settings) -> Any:
     return store
 
 
+#: The rendered report files served by ``GET /jobs/{id}/<name>`` -> their media type.
+REPORT_FILES: dict[str, str] = {
+    "researcher-report.html": "text/html",
+    "researcher-report.pdf": "application/pdf",
+    "report.html": "text/html",
+    "report.pdf": "application/pdf",
+}
+
+
 def _artifacts_from_disk(storage: Storage, job_id: str) -> dict[str, Any] | None:
     """Reconstruct a job's artifacts from the durable disk record, or ``None`` if absent.
 
@@ -61,8 +73,17 @@ def _artifacts_from_disk(storage: Storage, job_id: str) -> dict[str, Any] | None
     except Exception:
         return None
     manifest_p = base / "manifest.json"
+    checkpoint = False
     if not manifest_p.is_file():
-        return None
+        # Killed-run fallback: no final record, but the partial-on-kill checkpoint may be there
+        # (written between phases under its OWN name so it can never shadow a final record or a
+        # previous run's completed analysis). Served flagged, so clients can tell it apart.
+        from autopsy.report.artifacts import CHECKPOINT_MANIFEST
+
+        manifest_p = base / CHECKPOINT_MANIFEST
+        checkpoint = True
+        if not manifest_p.is_file():
+            return None
     try:
         manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
         runbook_p = base / "runbook.json"
@@ -82,6 +103,14 @@ def _artifacts_from_disk(storage: Storage, job_id: str) -> dict[str, Any] | None
         "runbook": runbook,
         "suggestions": suggestions,
         "status": manifest.get("status"),
+        "checkpoint": checkpoint,
+        # The rendered reports, as download links (``GET /jobs/{id}/<name>``, researcher report and
+        # technical annex, each HTML + PDF); ``None``
+        # while absent (a checkpoint has none; the PDF lands moments after the record).
+        "reports": {
+            name: (f"/jobs/{job_id}/{name}" if (base / name).is_file() else None)
+            for name in REPORT_FILES
+        },
     }
 
 
@@ -112,6 +141,81 @@ def build_context(
         network_notes=network_notes or None,
         intended_behaviour=intended_behaviour or None,
     )
+
+
+#: Local-file-header / empty-archive signatures: a curated upload starts with one of these.
+_ZIP_MAGIC = (b"PK\x03\x04", b"PK\x05\x06")
+
+NOT_A_ZIP = (
+    "Only a .zip file can be uploaded. Put everything that belongs to the work (folders, disc "
+    "images such as .iso, .cdr, .toast or .dmg, documentation) into one .zip and upload that."
+)
+
+
+def _readable_zip(path: Path) -> bool:
+    """The zip's central directory reads (signatures alone survive a damaged or truncated file)."""
+    try:
+        with zipfile.ZipFile(path) as zf:
+            zf.infolist()
+        return True
+    except (zipfile.BadZipFile, OSError, ValueError, EOFError):
+        return False
+
+
+def _size_words(n: int) -> str:
+    return f"{n / 1024**3:.0f} GB" if n >= 1024**3 else f"{n / 1024**2:.0f} MB"
+
+
+async def stage_upload(
+    request: Request, settings: Settings, storage: Storage, file: UploadFile, job_id: str
+) -> str:
+    """Stream an uploaded bundle into the job workspace; returns the sanitized file name.
+
+    Shared by ``POST /jobs`` and the web upload. Intake is ONE curated ``.zip``: the first bytes
+    must carry a zip signature and the whole file must read as a zip (a raw disc image belongs
+    INSIDE the zip, where the unpack step reaches it) — 415 otherwise. The client file name is
+    reduced to a BASENAME (a ``../../`` name would escape the job dir), the body is STREAMED in
+    bounded chunks (never read whole), and the byte ceiling is enforced on the declared length
+    (fast 413) and while streaming (the header can lie). A refused upload leaves no file behind."""
+    from autopsy.atomicio import UploadTooLarge, stream_bytes_atomic
+
+    max_upload = settings.storage.max_upload_bytes
+    too_large = (
+        f"The file is larger than the upload limit of {_size_words(max_upload)}."
+        if max_upload > 0
+        else ""
+    )
+    filename = Path(file.filename or "upload.zip").name or "upload.zip"
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and max_upload > 0 and int(declared) > max_upload:
+        raise HTTPException(status_code=413, detail=too_large)
+    head = await file.read(4)
+    if head not in _ZIP_MAGIC:
+        raise HTTPException(status_code=415, detail=NOT_A_ZIP)
+
+    async def _chunks() -> AsyncIterator[bytes]:
+        yield head
+        while chunk := await file.read(1024 * 1024):
+            yield chunk
+
+    workspace = Path(storage.workspace_path(job_id))
+    dest = workspace / filename
+    try:
+        await stream_bytes_atomic(dest, _chunks(), max_bytes=max_upload)
+        if not await asyncio.to_thread(_readable_zip, dest):
+            dest.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=415,
+                detail="The .zip file is damaged or incomplete and cannot be opened. "
+                "Pack it again and upload the new file.",
+            )
+    except UploadTooLarge as exc:
+        raise HTTPException(status_code=413, detail=too_large) from exc
+    finally:
+        if not dest.exists():  # refused: drop the (empty) job dir the workspace call made
+            with contextlib.suppress(OSError):
+                os.rmdir(workspace)
+    return filename
 
 
 # ---------------------------------------------------------------------------

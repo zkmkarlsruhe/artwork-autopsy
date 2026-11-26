@@ -220,3 +220,45 @@ def test_dynamic_cgi_seam_is_endpoint_not_file() -> None:
     # the relative CGI call is a server endpoint, NOT a bundled file node
     assert kinds.get("endpoint:storeobj.cgi") == "endpoint", kinds
     assert not any(i.startswith("file:") and "cgi" in i.lower() for i in kinds), kinds
+
+
+def test_same_directory_copy_gets_its_representatives_causal_edges() -> None:
+    """``a.dir`` and its byte-identical ``b.dir`` sit in one folder; the causal pass keeps findings
+    only for the read (``a.dir``). The graph must still lead from ``b.dir`` to them: one
+    ``identical-to`` edge per copy onto the read member, no re-stated causal edges."""
+    from autopsy.domain.model import ContentCopies
+
+    def node(i: str) -> NS:
+        return NS(
+            id=i,
+            role=NodeRole.ASSET,
+            label=i,
+            provenance=[],
+            detail={},
+            rank=0.0,
+            important=False,
+            digest="",
+            confidence_tier=3,
+            incomplete="",
+        )
+
+    members = ["m/a.dir", "m/b.dir", "other/c.dir", "m/next.dir"]
+    seam = NS(
+        target_path="m/a.dir",
+        detail={"via": "seam-causal", "seam": "m/next.dir", "trigger": "exitFrame"},
+    )
+    report = NS(
+        run_graph=NS(nodes=[node(m) for m in members], edges=[]),
+        behavior_map=None,
+        findings=[seam],
+        content_copies=[
+            ContentCopies(
+                read_as="m/a.dir", copies=["m/a.dir", "m/b.dir", "other/c.dir"], sha256="x"
+            )
+        ],
+    )
+    g = unified_graph(report)
+    causal = {(e["src"], e["dst"]) for e in g["edges"] if e["kind"] == "causal"}
+    assert causal == {("file:m/a.dir", "file:m/next.dir")}
+    alias = {(e["src"], e["dst"]) for e in g["edges"] if e["label"] == "identical-to"}
+    assert alias == {("file:m/b.dir", "file:m/a.dir"), ("file:other/c.dir", "file:m/a.dir")}

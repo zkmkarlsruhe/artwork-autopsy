@@ -100,6 +100,12 @@ def is_library_artifact_name(name: str) -> bool:
 #: only the pre-catalog default" split ``detect_opaque_subtrees`` already uses for ``auto``.
 COMMODITY_HASHES: frozenset[str] = frozenset()
 
+#: Cross-corpus PREVALENCE threshold: a member whose exact bytes (or normalised name + version) occur
+#: in at least this many OTHER works of the museum's corpus is commodity. One other work can be the
+#: same artist's second piece; two independent ones make it redistributed. A file unique to its work
+#: is never commodity by this signal (the artist's own code stays authored).
+PREVALENCE_MIN_WORKS = 2
+
 
 @dataclass(frozen=True)
 class CommoditySignal:
@@ -150,7 +156,7 @@ _COORD_SPLIT = re.compile(r"-\d")
 
 def _coordinate_name(name: str) -> str:
     """The library COORDINATE of a filename/dir — its name with the version + extension stripped
-    (``SurfaceBrowser-1.250129.0.jar`` -> ``surfacebrowser``). Lower-cased for comparison."""
+    (``Strata-1.250129.0.jar`` -> ``strata``). Lower-cased for comparison."""
     stem = name.rsplit("/", 1)[-1]
     if "." in stem:
         stem = stem.rsplit(".", 1)[0]
@@ -159,8 +165,8 @@ def _coordinate_name(name: str) -> str:
 
 def is_authored_anchor(member: str, bundle_root: str) -> bool:
     """Whether a version-named artifact is a plausible AUTHORED anchor — its coordinate name matches
-    the work's own bundle name (a gradle app jar ``SurfaceBrowser-1.2.jar`` shipped inside a
-    ``SurfaceBrowser-1.2/`` bundle). Such a jar is STRUCTURALLY a library yet is very likely the
+    the work's own bundle name (a gradle app jar ``Strata-1.2.jar`` shipped inside a
+    ``Strata-1.2/`` bundle). Such a jar is STRUCTURALLY a library yet is very likely the
     artist's own launchable jar, so the commodity-scope gate must surface it to the researcher rather
     than silently subtract it. Generic (a name/coordinate match, not a hardcoded work name)."""
     if not bundle_root:
@@ -190,13 +196,14 @@ def commodity_signal(
     maven_coordinate: str | None = None,
     vendor_manifest: bool = False,
     authored_anchor: bool = False,
+    prevalence: int = 0,
 ) -> CommoditySignal | None:
     """Whether ``member`` (a workspace-relative path OR a bare artifact label) is COMMODITY by a
     GENERIC signal — never a hardcoded name and never a per-kind rule.
 
     The library-vs-artwork call is CONTENT-primary, NAME-fallback (marc's decision): the jar's own
     self-declaration (a Maven coordinate / vendor manifest, extracted by ``java_fingerprint``) beats
-    the filename, because content > filename (the artwork ``SurfaceBrowser-1.25.jar`` and the lib
+    the filename, because content > filename (the artwork ``Strata-1.25.jar`` and the lib
     ``antlr-2.7.7.jar`` are filename-indistinguishable, but guava/byte-buddy SELF-DECLARE a coordinate
     and the artwork does not). Ordered strongest-first:
 
@@ -221,6 +228,13 @@ def commodity_signal(
     if sha256 and sha256.strip().lower() in known_hashes:
         return CommoditySignal(
             "prevalence-hash", "exact whole-file hash in the commodity known-set", "confident"
+        )
+    if prevalence >= PREVALENCE_MIN_WORKS:
+        return CommoditySignal(
+            "prevalence-hash",
+            f"the same file (bytes, or name + version) occurs in {prevalence} other works of the "
+            "corpus",
+            "confident",
         )
     if under_opaque:
         return CommoditySignal(

@@ -14,6 +14,9 @@ from autopsy.domain.enums import (
     _AUTHORITY_RANK as _AUTHORITY_RANK,
 )
 from autopsy.domain.enums import (
+    AnswerStatus as AnswerStatus,
+)
+from autopsy.domain.enums import (
     Authority as Authority,
 )
 from autopsy.domain.enums import (

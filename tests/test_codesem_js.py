@@ -27,7 +27,7 @@ from autopsy.readers.codesem.lang.js import html_web, javascript_web
 
 # ── fixture: fetch + XHR + addEventListener + <title> (the required shape), across HTML and JS ─────
 FIX_HTML = b"""<!doctype html>
-<html><head><title>Breaking the News</title></head>
+<html><head><title>Headline Wire</title></head>
 <body>
 <h1>Live Wire</h1>
 <a href="page.html" onclick="fetch('http://tracker.example.net/hit')">next</a>
@@ -80,7 +80,7 @@ GOLDEN_HTML_NET = {
     ("XMLHttpRequest", "POST", "api.example.com", "http://api.example.com/ingest"),
 }
 GOLDEN_HTML_EVENTS = ["click", "submit"]
-GOLDEN_HTML_TITLE = "Breaking the News"
+GOLDEN_HTML_TITLE = "Headline Wire"
 GOLDEN_HTML_HEADINGS = ["Live Wire"]
 
 

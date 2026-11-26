@@ -1,5 +1,5 @@
 """Seam test: the cross-module linker welds a multi-RUNTIME chain (Flash -> PHP -> bash -> net),
-the Breaking-the-News shape, from each module's outbound ref — no side-car / pipeline needed."""
+the shape of a PHP+Flash news work, from each module's outbound ref — no side-car / pipeline needed."""
 
 from __future__ import annotations
 

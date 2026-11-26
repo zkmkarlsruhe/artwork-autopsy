@@ -16,7 +16,7 @@ which tools to throw at it. It writes a report, a revival runbook, and a set of 
 Developed at **ZKM | Center for Art and Media Karlsruhe** for the conservation of born-digital art —
 works that depend on obsolete operating systems, browser plugins, or multimedia engines (Flash,
 Director/Shockwave, early Java–QuickTime, native Win32/Mac binaries). It is the intake/triage brain
-in front of a legacy-VM workbench (`research-vm-controller` — *on the roadmap, not yet published*),
+in front of a legacy-VM workbench ([`research-vm-controller`](https://github.com/zkmkarlsruhe/research-vm-controller)),
 but it **stands alone**: you can run it, test it, and use it with zero of that infrastructure.
 
 > **Researcher hub.** New here? Start with the [**Architecture**](docs/ARCHITECTURE.md) (system
@@ -36,7 +36,7 @@ so point it at a model that is genuinely good at tool use (a LiteLLM proxy, Open
 #    The compose stack builds a side-car (wayback-mcp) from a SIBLING submodule
 #    (../wayback-mcp), so autopsy needs its siblings present. The superproject
 #    places them for you:
-git clone --recurse-submodules <superproject-url> vmctl && cd vmctl/artwork-autopsy
+git clone --recurse-submodules https://github.com/zkmkarlsruhe/vmctl vmctl && cd vmctl/artwork-autopsy
 
 # 2. configure the seams
 cp .env.example .env
@@ -59,12 +59,16 @@ docker compose up -d --build
 
 # 5. submit a born-digital work. A ready-made sample ships in this repo:
 curl -F file=@examples/sample-netart.zip -F mode=intake http://localhost:8099/jobs
-#    -> {"job_id":"job-…","status":"queued"}     (or use your own zip / disc image / bundle)
+#    -> {"job_id":"job-…","status":"queued"}     (or your own .zip — disc images go INSIDE it)
+#    or in the browser: http://localhost:8099/ — drop the .zip, optionally say what you know,
+#    confirm the preflight and answer the analysis' questions there.
 
 # 6. watch it and read the report
-#    web UI:  http://localhost:8099/ui/jobs/<job_id>   (the rendered report page + live progress)
+#    web UI:  http://localhost:8099/?job=<job_id>   (live progress + chat, then the report page)
 #    or API:  GET http://localhost:8099/jobs/<job_id>            (status + verdict)
 #             GET http://localhost:8099/jobs/<job_id>/artifacts  (JSON: kb, runbook, suggestions)
+#             GET http://localhost:8099/jobs/<job_id>/files[/<path>] (every record file)
+#             GET http://localhost:8099/jobs/<job_id>/results.zip   (the whole record)
 #    (the JSON artifacts carry the same findings as the rendered report page.)
 ```
 
@@ -195,7 +199,7 @@ is understood.** Facts accumulate on the graph; the LLM judges, it never extract
 ## Status
 
 The standalone chassis, the Postgres job orchestrator, the deterministic static core, the
-run-graph, the runtime-module framework (21 modules), the per-runtime deep readers, and the
+run-graph, the runtime-module framework (26 modules plus a `_fallback`), the per-runtime deep readers, and the
 agentic analyst (with human-in-the-loop chat) are built. The web / net.art composition module and
 the corpus A/B validation of the analyst are in progress. See the
 [**Roadmap**](ROADMAP.md) for shipped / in-progress / backfill, and the git-derived
@@ -239,6 +243,16 @@ open an issue to see them.
 | [`docs/CONTRIBUTING-MODULES.md`](docs/CONTRIBUTING-MODULES.md) | Add a runtime module — step-by-step, worked example, templates |
 | [`docs/design/`](docs/design/) | Runtime modules, detection ladder, arsenal, classifier + fingerprint, agentic-investigation design |
 | [`ROADMAP.md`](ROADMAP.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`docs/TIMELINE.md`](docs/TIMELINE.md) | Direction · how to help · build history |
+
+## Part of the vmctl family
+
+An artwork flows **analysis → workbench → exhibition**:
+
+1. **Analysis** — [`artwork-autopsy`](https://github.com/zkmkarlsruhe/artwork-autopsy) (this repo) works out what the artwork is and what it needs to run.
+2. **Workbench** — [`research-vm-controller`](https://github.com/zkmkarlsruhe/research-vm-controller) revives it in a period VM.
+3. **Exhibition** — [`exhibition-vm-controller`](https://github.com/zkmkarlsruhe/exhibition-vm-controller) runs a self-healing exhibition copy.
+
+Superproject with the family repositories as submodules: [`zkmkarlsruhe/vmctl`](https://github.com/zkmkarlsruhe/vmctl) · project site: [vmctl.org](https://vmctl.org)
 
 ## License
 

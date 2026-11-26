@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -24,8 +23,8 @@ from autopsy.api.deps import (
     StoreDep,
     SubmitDep,
     build_context,
+    stage_upload,
 )
-from autopsy.atomicio import UploadTooLarge, stream_bytes_atomic
 from autopsy.domain.model import Job, JobStatus, SourceInfo
 
 router = APIRouter()
@@ -49,37 +48,17 @@ async def create_job(
     peripherals: Annotated[str | None, Form()] = None,
     network_notes: Annotated[str | None, Form()] = None,
     intended_behaviour: Annotated[str | None, Form()] = None,
+    offline_identity: Annotated[bool, Form()] = False,
 ) -> JSONResponse:
-    """Accept a multipart upload + optional intake context, store it, enqueue an analysis job.
+    """Accept ONE curated ``.zip`` + optional intake context, store it, enqueue an analysis job.
 
     The ``context`` free text + structured fields (host_os/runtime/year/... — DESIGN §9.1) are
     carried as HUMAN-authority priors the pipeline seeds before static-1.
     """
     job_id = f"job-{uuid.uuid4().hex[:12]}"
-    max_upload = settings.storage.max_upload_bytes
-    # Sanitize the client-supplied filename to a BASENAME — never trust it as a path (a
-    # ``../../`` filename would otherwise escape the job dir; the storage guard is the backstop).
-    filename = Path(file.filename or "upload.bin").name or "upload.bin"
-    # Fast reject on a declared oversize body (the header can lie — the streamed cap below is the
-    # real backstop), so a hostile client learns 413 before sending a single byte.
-    declared = request.headers.get("content-length")
-    if declared and max_upload > 0 and int(declared) > max_upload:
-        raise HTTPException(status_code=413, detail=f"upload exceeds {max_upload}-byte ceiling")
-    # STREAM the multipart body to disk in bounded chunks — never ``await file.read()`` the whole
-    # upload into RAM (a large/hostile bundle would OOM the API). The write is atomic (temp file
-    # + fsync + os.replace) and aborts the moment the byte cap is crossed. Staged where the
-    # pipeline's unpack step reads it: ``<workspace>/<filename>`` (``workspace_path()`` is the
-    # local working dir for EVERY backend — local scratch, s3 scratch, artwork-drive unpacked).
-    workspace = Path(storage.workspace_path(job_id))
-
-    async def _chunks() -> AsyncIterator[bytes]:
-        while chunk := await file.read(1024 * 1024):
-            yield chunk
-
-    try:
-        await stream_bytes_atomic(workspace / filename, _chunks(), max_bytes=max_upload)
-    except UploadTooLarge as exc:
-        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    # Streamed, byte-capped, zip-only, basename-only — into ``<workspace>/<filename>``, where the
+    # pipeline's unpack step reads it (``workspace_path()`` is the working dir for every backend).
+    filename = await stage_upload(request, settings, storage, file, job_id)
     job = Job(
         job_id=job_id,
         source=SourceInfo(key="local", filename=filename, members=0),
@@ -97,6 +76,7 @@ async def create_job(
             network_notes,
             intended_behaviour,
         ),
+        offline_identity=offline_identity,
     )
     await submit(job)
     return JSONResponse({"job_id": job_id, "status": JobStatus.QUEUED.value}, status_code=202)
@@ -140,6 +120,12 @@ async def get_job(job_id: str, storage: StorageDep, store: StoreDep) -> dict[str
             "confidence": result.get("confidence", ""),
             "entry_point": result.get("entry_point"),
         }
+    if result:
+        # The status turns terminal on the deterministic record; the LLM narration and the PDFs
+        # follow (minutes). ``pdf_ready`` says when the report PDFs are on disk.
+        if result.get("artifacts"):
+            out["artifacts"] = result["artifacts"]
+        out["pdf_ready"] = await asyncio.to_thread(_pdfs_written, storage.reports_path(job_id))
     # STEP 1.5 PAUSE — surface the preflight report inline so the UI/drive can render the
     # confirm card straight off the poll (result summary first, disk as the durable fallback).
     if row["status"] == JobStatus.AWAITING_CONFIRMATION.value:
@@ -151,6 +137,12 @@ async def get_job(job_id: str, storage: StorageDep, store: StoreDep) -> dict[str
         if pf:
             out["preflight"] = pf
     return out
+
+
+def _pdfs_written(reports_path: str) -> bool:
+    from autopsy.report.artifacts import PDF_NAMES
+
+    return all((Path(reports_path) / n).is_file() for n in PDF_NAMES)
 
 
 # -- GET /jobs/{id}/events : incremental progress tail (polling UIs) -------
@@ -178,14 +170,20 @@ async def get_events(job_id: str, store: StoreDep, after: int = 0) -> dict[str, 
     }
 
 
+#: The terminal note of a job cancelled before any runner started it.
+CANCELLED_QUEUED = "cancelled by the researcher before the analysis started"
+
+
 @router.post("/jobs/{job_id}/cancel")
 async def cancel_job(job_id: str, store: StoreDep) -> dict[str, Any]:
-    """Cooperative cancel. A RUNNING (capless) analyst polls the flag and composes a partial; an
+    """Cancel. A job no runner has claimed yet ends at once (terminal ``failed``). A RUNNING (capless) analyst polls the flag and composes a partial; an
     awaiting-confirmation job is the researcher DECLINING the preflight — ended terminally with
     the decline note (the upload should be re-done with the artwork's own files)."""
     row = await asyncio.to_thread(store.get_job, job_id)
     if row is None:
         raise HTTPException(status_code=404, detail=f"unknown job {job_id}")
+    if await asyncio.to_thread(store.cancel_queued, job_id, CANCELLED_QUEUED):
+        return {"job_id": job_id, "status": JobStatus.FAILED.value, "cancelled": True}
     await asyncio.to_thread(store.request_cancel, job_id)
     if row["status"] == JobStatus.AWAITING_CONFIRMATION.value:
         await asyncio.to_thread(

@@ -28,17 +28,9 @@ SRC = ROOT / "src" / "autopsy"
 SEAMS: dict[str, tuple[str, ...]] = {
     # the LLM agent loop — the exemplar seam (charter rule #1)
     "pydantic_ai": ("ai/",),
-    # the queue engine — the client lib, the redis driver it owns, and the retired engine's guard
-    "taskiq": ("queue.py",),
-    "taskiq_redis": ("queue.py",),
-    "arq": ("queue.py",),  # retired engine — kept as a guard so it can't creep back in
-    "redis": ("queue.py",),  # the redis driver belongs to the queue engine, nowhere else
     # the job store — the postgres driver belongs to the jobs adapter, nowhere else
     "psycopg": ("jobs/",),
     "psycopg_pool": ("jobs/",),
-    # object storage (local / S3 / drive behind the Storage port)
-    "boto3": ("storage/",),
-    "botocore": ("storage/",),
     # side-car HTTP: the JHOVE/Tika JSON client, the MCP transport's Host-rewrite client (the
     # DNS-rebinding workaround for a localhost-frozen MCP side-car — see autopsy.mcp.local_host_client),
     # and the deep-read transport client (async, tar-returning — replaces the docker-exec seam)
@@ -51,6 +43,10 @@ SEAMS: dict[str, tuple[str, ...]] = {
     "fastapi": ("api/", "web/"),
     # the Amiga container parser (hunk executables) — the amiga adapter owns it, nothing else
     "amitools": ("static/tools/amiga.py",),
+    # the PDF layout engine (report.pdf) — the PDF adapter owns it, nothing else
+    "weasyprint": ("report/pdf.py",),
+    # the 68k disassembler (classic-Mac code resources) — the mac_code tool owns it, nothing else
+    "capstone": ("static/tools/mac_code.py",),
 }
 
 

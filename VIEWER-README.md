@@ -86,7 +86,7 @@ mechanisms/triggers → plain-language wire labels straight off the data — no 
 ## Demo (local, offline)
 
 ```bash
-cd /x/coding/01-zkm/vmctl/artwork-autopsy   # (or this worktree)
+cd artwork-autopsy   # repo root
 PYTHONPATH=src python3 -m uvicorn --factory autopsy.api:create_app --host 127.0.0.1 --port 8791
 # then open:
 #   http://127.0.0.1:8791/ui/jobs/sample/graph          -> ~900 nodes / ~3300 edges

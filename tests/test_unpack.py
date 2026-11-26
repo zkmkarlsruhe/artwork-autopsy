@@ -504,3 +504,204 @@ def test_verify_tree_rejects_oversize_extraction(
     # under the cap it passes
     monkeypatch.setattr(U, "_MAX_UNPACK_TOTAL_BYTES", 1_000_000)
     U._verify_tree(root)
+
+
+# ---------------------------------------------------------------------------
+# The JOB-wide unpack allowance: the bomb caps above are PER ARCHIVE and re-arm on
+# every call, so a bundle holding many nested archives could expand to breadth x
+# rounds times them with nothing bounding the job. ``kb.budgets`` carries ONE
+# cumulative allowance every extraction draws down; spent = stop + flag.
+# ---------------------------------------------------------------------------
+
+
+def _budget_note(out: list) -> object | None:
+    return next((f for f in out if f.detail.get("unpack_budget_exhausted")), None)
+
+
+def test_job_unpack_budget_is_shared_across_archives(
+    tmp_path: Path, empty_kb: IntakeReport
+) -> None:
+    """A second archive that fits the per-archive caps but not the REMAINING job allowance is left
+    unexpanded and flagged — the allowance is one per job, not one per unpack() call."""
+    import zipfile as _zip
+
+    first, second = tmp_path / "one.zip", tmp_path / "two.zip"
+    for z in (first, second):
+        with _zip.ZipFile(z, "w") as zf:
+            zf.writestr("payload.bin", b"x" * 600)
+    empty_kb.budgets.unpack_bytes = 1000  # room for ONE 600-byte payload, not two
+
+    out = unpack(str(first), empty_kb)
+    assert any(f.kind == "tree" for f in out), out
+    assert empty_kb.budgets.unpack_bytes_used == 600
+    assert empty_kb.budgets.unpack_exhausted is False
+
+    out = unpack(str(second), empty_kb)
+    note = _budget_note(out)
+    assert note is not None and note.detail["status"] == "flagged"
+    assert not any(f.kind == "tree" for f in out), "an unexpanded archive must not report a tree"
+    assert empty_kb.budgets.unpack_exhausted is True
+    assert not (second.parent / f"{second.name}.unpacked").exists(), "partial tree discarded"
+
+
+def test_normal_job_stays_under_the_shared_budget(tmp_path: Path, empty_kb: IntakeReport) -> None:
+    """Normal work is unaffected: two small archives extract under the default allowance, and the
+    pipeline's RE-ENTRANT second pass over the same archive is not charged twice."""
+    import zipfile as _zip
+
+    first, second = tmp_path / "one.zip", tmp_path / "two.zip"
+    for z in (first, second):
+        with _zip.ZipFile(z, "w") as zf:
+            zf.writestr("payload.bin", b"x" * 600)
+
+    for z in (first, second):
+        out = unpack(str(z), empty_kb)
+        assert _budget_note(out) is None and _bomb_note(out) is None, out
+        assert (z.parent / f"{z.name}.unpacked").is_dir()
+    assert empty_kb.budgets.unpack_exhausted is False
+    assert empty_kb.budgets.unpack_bytes_used == 1200
+    assert empty_kb.budgets.unpack_entries_used == 2
+
+    unpack(str(first), empty_kb)  # re-entrant pass: same tree, no new bytes
+    assert empty_kb.budgets.unpack_bytes_used == 1200
+
+
+def test_recursively_unpack_stops_when_job_budget_is_spent(
+    tmp_path: Path, empty_kb: IntakeReport
+) -> None:
+    """The recursion STOPS on an exhausted allowance and says so in the phase trace — it does not
+    keep unpacking, and it does not return as if the tree had reached fixpoint."""
+    import zipfile as _zip
+
+    from autopsy.domain.pipeline import _recursively_unpack
+
+    top = tmp_path / "bundle.zip.unpacked"
+    top.mkdir()
+    for name in ("a.zip", "b.zip"):
+        with _zip.ZipFile(top / name, "w") as zf:
+            zf.writestr("payload.bin", b"x" * 600)
+    empty_kb.budgets.unpack_bytes = 1000  # room for ONE of the two
+
+    n = _recursively_unpack(empty_kb, tmp_path)
+    assert n == 1, f"only the first nested archive fits the allowance, got {n}"
+    assert empty_kb.budgets.unpack_exhausted is True
+    assert any(
+        "job unpack budget EXHAUSTED" in t and "INCOMPLETE" in t for t in empty_kb.phase_trace
+    ), empty_kb.phase_trace
+
+
+def test_mac_route_verifies_before_promoting(
+    tmp_path: Path, empty_kb: IntakeReport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``unar`` is an external CLI that cannot be bounded mid-run: like every other container
+    extractor it must stage + _verify_tree + only THEN promote. It used to write straight into the
+    .unpacked dir with no verification, so a Mac-archive bomb reached the pipeline unchecked."""
+    import autopsy.static.tools.unpack as U
+
+    sit = tmp_path / "work.sit"
+    sit.write_bytes(b"SIT!" + b"\x00" * 128)
+
+    def _fake_unar(archive: Path, dest: Path) -> None:
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "huge.bin").write_bytes(b"x" * 4096)
+
+    monkeypatch.setattr(U, "_unar_extract", _fake_unar)
+    monkeypatch.setattr(U, "_MAX_UNPACK_TOTAL_BYTES", 100)
+
+    out = unpack(str(sit), empty_kb)
+    assert _bomb_note(out) is not None, out
+    assert not any(f.kind == "tree" for f in out), "a refused extraction must not report a tree"
+    assert not (sit.parent / f"{sit.name}.unpacked").exists(), "the bomb tree is never promoted"
+
+
+# ---------------------------------------------------------------------------
+# .cdr (macOS "CD/DVD master") and raw-sector CD dumps (.bin of a .bin+.cue pair)
+# ---------------------------------------------------------------------------
+
+
+def _raw_cd(cooked: bytes, mode: int = 1) -> bytes:
+    """``cooked`` (2048-byte sectors) as a raw 2352-byte-sector dump: sync, header, data, EDC/ECC."""
+    sync = b"\x00" + b"\xff" * 10 + b"\x00"
+    out = bytearray()
+    for i in range(0, len(cooked), 2048):
+        data = cooked[i : i + 2048].ljust(2048, b"\x00")
+        head = sync + b"\x00\x02\x00" + bytes([mode])
+        sub = b"\x00" * 8 if mode == 2 else b""
+        out += (head + sub + data).ljust(2352, b"\x00")
+    return bytes(out)
+
+
+def test_cdr_and_raw_cd_bin_are_recognised_by_magic(tmp_path: Path) -> None:
+    from autopsy.domain.phases.static import _NESTED_ARCHIVE_EXTS
+    from autopsy.static.tools.unpack import _cook_raw_cd, _disk_image_kind
+
+    assert ".cdr" in _NESTED_ARCHIVE_EXTS and ".bin" in _NESTED_ARCHIVE_EXTS
+    spec = REGISTRY.get("unpack")
+    assert spec is not None and {".cdr", ".bin"} <= set(spec.handles_ext)
+    cdr = tmp_path / "master.cdr"
+    cdr.write_bytes(_iso_bytes(b"\x00" * 4096))
+    assert _disk_image_kind(cdr) == "iso"
+    unknown_cdr = tmp_path / "unknown.cdr"
+    unknown_cdr.write_bytes(b"\x00" * 5000)
+    assert _disk_image_kind(unknown_cdr) == "iso"  # image ext: 7z/unar get to sniff it
+
+    iso = _iso_bytes(b"\x00" * (2048 * 20 - len(_iso_bytes()) % 2048))
+    for mode in (1, 2):
+        raw = tmp_path / f"track{mode}.bin"
+        raw.write_bytes(_raw_cd(iso, mode))
+        assert _disk_image_kind(raw) == "rawcd"
+        cooked = tmp_path / f"track{mode}.iso"
+        _cook_raw_cd(raw, cooked)
+        assert cooked.read_bytes()[: len(iso)] == iso
+        assert _disk_image_kind(cooked) == "iso"
+    # payload bytes that also pass the weak MacBinary test still route as the CD they are
+    from autopsy.static.tools.unpack import _classify
+
+    sector0 = bytearray(2048)
+    sector0[58], sector0[106] = 0, 0x90  # raw offsets 74 / 122
+    mac_like = tmp_path / "maclike.bin"
+    mac_like.write_bytes(_raw_cd(bytes(sector0) + iso[2048:]))
+    assert _classify(mac_like) == "disk-image:rawcd"
+    data = tmp_path / "firmware.bin"  # a .bin that is no disc passes through untouched
+    data.write_bytes(b"\x7fELF" + b"\x00" * 5000)
+    assert _disk_image_kind(data) is None
+
+
+@pytest.mark.skipif(
+    _shutil.which("genisoimage") is None or _shutil.which("7z") is None,
+    reason="needs genisoimage + 7z",
+)
+def test_recursively_unpack_reaches_cdr_and_raw_bin_inside_zip(
+    tmp_path: Path, empty_kb: IntakeReport
+) -> None:
+    """A .cdr at the top of the upload, and a raw-sector .bin nested one level deeper, are both
+    expanded by the recursion so their payload becomes reachable."""
+    import zipfile as _zip
+
+    from autopsy.domain.pipeline import _recursively_unpack, _unpacked_members
+
+    def _iso(name: str, member: str) -> Path:
+        payload = tmp_path / f"payload-{name}"
+        payload.mkdir()
+        (payload / member).write_bytes(b"MZ fake projector")
+        out = tmp_path / f"{name}.iso"
+        _subprocess.run(
+            ["genisoimage", "-quiet", "-r", "-o", str(out), str(payload)],
+            check=True,
+            capture_output=True,
+        )
+        return out
+
+    cdr_iso, bin_iso = _iso("cdr", "CDRWORK.EXE"), _iso("bin", "BINWORK.EXE")
+    ws = tmp_path / "ws"
+    top = ws / "bundle.zip.unpacked"
+    top.mkdir(parents=True)
+    (top / "master.cdr").write_bytes(cdr_iso.read_bytes())
+    with _zip.ZipFile(top / "inner.zip", "w") as z:
+        z.writestr("disc/track01.bin", _raw_cd(bin_iso.read_bytes()))
+        z.writestr("disc/track01.cue", 'FILE "track01.bin" BINARY\n  TRACK 01 MODE1/2352\n')
+
+    _recursively_unpack(empty_kb, ws)
+    members = [m.lower() for m in _unpacked_members(ws)]
+    assert any(m.endswith("cdrwork.exe") for m in members), members
+    assert any(m.endswith("binwork.exe") for m in members), members

@@ -66,10 +66,10 @@ Ran a detection-parity harness over all 49 corpus bundles on the bench: for each
 canonical runtimes `detect_runtime` found minus the set the catalog dispatch found. **No coverage
 regression.** Four bundles flagged a delta, all false alarms:
 
-- `babel`, `na-maicgregator` — "Firefox/Mozilla extension" delta is a cosmetic LABEL-string mismatch;
+- two bundles (a Director/native work, a legacy Firefox extension) — "Firefox/Mozilla extension" delta is a cosmetic LABEL-string mismatch;
   the catalog dispatch already reports "Firefox / Mozilla browser extension (.xpi)" for the same file.
   Moot post-refactor (the short label no longer exists).
-- `na-browser-surprise` (`.m4a`, brand `ftypM4A `), `roaming` (Unity `.resource`, brand `ftypmp42`) —
+- a browser-extension work (`.m4a`, brand `ftypM4A `), a Unity work (`.resource`, brand `ftypmp42`) —
   `detect_runtime` FALSE-fired QuickTime on any `ftyp`/`moov` box, demanding a QuickTime runtime for
   plain MP4/M4A media. The catalog correctly distinguishes `ftyp qt  ` (QuickTime runtime) from
   `isom/mp41/mp42/M4A ` (ISO-BMFF, any player). Deleting `detect_runtime` REMOVES these spurious

@@ -64,6 +64,7 @@ def compose_pipeline(settings: Settings, *, no_llm: bool = False) -> PipelineCom
             budgets=settings.budgets,
             max_sessions=settings.investigate.max_sessions,
             ask_interval_s=settings.budgets.ask_interval_s,
+            identity_research=settings.identity_research.enabled,
         ),
         use_llm=use_llm,
     )

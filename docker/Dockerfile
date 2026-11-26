@@ -9,7 +9,7 @@
 # ---------------------------------------------------------------------------
 # Stage 1 — fetch the Siegfried static binary + bake PRONOM signatures
 # ---------------------------------------------------------------------------
-FROM debian:13.6-slim AS siegfried
+FROM debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS siegfried
 ARG SF_VERSION=1.11.1
 ARG TARGETARCH=amd64
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tar \
@@ -22,7 +22,7 @@ RUN curl -fsSL "https://github.com/richardlehane/siegfried/releases/download/v${
 # ---------------------------------------------------------------------------
 # Stage 2 — build the Python wheel/venv with Poetry (Python 3.13)
 # ---------------------------------------------------------------------------
-FROM python:3.14-slim AS builder
+FROM python:3.14-slim@sha256:22eafb370920ad8b429e0aec3fff433e0669968519f5d60469d83729c138b28b AS builder
 ENV POETRY_VERSION=2.4.1 \
     POETRY_VIRTUALENVS_IN_PROJECT=true \
     POETRY_NO_INTERACTION=1 \
@@ -60,7 +60,7 @@ RUN poetry install --only main --no-root \
 # ---------------------------------------------------------------------------
 # Stage 3 — the slim runtime
 # ---------------------------------------------------------------------------
-FROM python:3.14-slim AS runtime
+FROM python:3.14-slim@sha256:22eafb370920ad8b429e0aec3fff433e0669968519f5d60469d83729c138b28b AS runtime
 # Lightweight CLIs the charter keeps IN the worker (parse-only, no JVM):
 #   libmagic1            — python-magic backend (Siegfried magic fallback)
 #   libarchive-tools     — bsdtar (broad archive support for unpack)
@@ -75,6 +75,10 @@ FROM python:3.14-slim AS runtime
 #   graphviz             — the `dot` binary: lays out the report's run-graph + behavior-map into
 #                          scalable SVG at report-build time (autopsy/svg_render.py) — no client
 #                          mermaid. Absence degrades the report to DOT source, never fails a write.
+#   libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 fonts-dejavu-core
+#                        — WeasyPrint's text layout + font subsetting + a real font: report.pdf
+#                          (autopsy/report/pdf.py). Without them the PDF export fails and the job
+#                          records a note; the rest of the record is unaffected.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libmagic1 \
         libarchive-tools \
@@ -86,20 +90,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         binutils \
         unar \
         graphviz \
-    && rm -rf /var/lib/apt/lists/*
-
-# docker CLI (client only) — the Java/Director deep-read side-cars are driven via `docker exec`
-# over the /var/run/docker.sock the worker mounts (see docker-compose). reason/java.py +
-# reason/director.py gate ``available`` on ``shutil.which("docker")`` and shell out; without the
-# binary those side-cars can never run in the shipped image. Only the CLI is needed (the daemon is
-# the host's), so pull docker-ce-cli from Docker's apt repo — keeps the slim image lean (no engine).
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg \
-    && install -m 0755 -d /etc/apt/keyrings \
-    && curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc \
-    && chmod a+r /etc/apt/keyrings/docker.asc \
-    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $(. /etc/os-release && echo \"$VERSION_CODENAME\") stable" \
-        > /etc/apt/sources.list.d/docker.list \
-    && apt-get update && apt-get install -y --no-install-recommends docker-ce-cli \
+        libpango-1.0-0 \
+        libpangoft2-1.0-0 \
+        libharfbuzz-subset0 \
+        fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
 # Siegfried binary + its baked PRONOM signature home. The deb + `sf -update` install the active
@@ -113,9 +107,15 @@ ENV SIEGFRIED_HOME=/usr/share/siegfried
 COPY --from=builder /app/.venv /app/.venv
 ENV PATH="/app/.venv/bin:${PATH}" \
     PYTHONUNBUFFERED=1
+# The build a re-rendered record names (calver + commit; set by CI).
+ARG AUTOPSY_VERSION=dev
+ENV AUTOPSY_VERSION=${AUTOPSY_VERSION}
 WORKDIR /app
 COPY src ./src
 COPY pyproject.toml README.md ./
+# The researcher-hub /about page renders docs/ARCHITECTURE.md + docs/timeline.json from the repo
+# root (autopsy/web/deps.py) — without them the deployed page has no diagram and no timeline.
+COPY docs ./docs
 # The vendored Lingo grammar (Adobe/Macromedia Director) — tree-sitter-language-pack ships NO Lingo,
 # so codesem.parse loads it from this wheel via the _LEGACY_WHEEL path. Built from src/parser.c here.
 COPY vendor/tree-sitter-lingo ./vendor/tree-sitter-lingo
@@ -138,10 +138,10 @@ RUN /app/.venv/bin/pip install --no-cache-dir \
 
 # Quick build-time sanity: every SLIM binary the static tools shell out to is present.
 RUN sf -version && exiftool -ver && mediainfo --Version >/dev/null 2>&1 \
-    && command -v binwalk >/dev/null && command -v docker >/dev/null \
+    && command -v binwalk >/dev/null \
     && command -v unar >/dev/null && dot -V \
     && python -c "import magika; magika.Magika()" \
     && echo "slim toolchain OK"
 
-# Default: run the arq worker. The api service overrides CMD (see docker-compose).
-CMD ["arq", "autopsy.queue.WorkerSettings"]
+# Default: run the job-store runner. The api service overrides CMD (see docker-compose).
+CMD ["autopsy", "runner"]

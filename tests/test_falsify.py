@@ -148,3 +148,48 @@ async def test_accepts_keyed_and_archivable_bool_shapes() -> None:
     kb = _kb(_contract("http://art.example/api", archived=True))
     out = await falsify_recorded_contracts(kb, prognose=prognose)
     assert out[0].detail["verdict"] == "refuted"
+
+
+@pytest.mark.asyncio
+async def test_one_prognosis_per_host_top_claims_first_and_time_boxed(monkeypatch) -> None:
+    """Hundreds of observed-unjudged links on one host cost one oracle sweep, the work's own claims
+    are tested first, at most _MAX_CLAIMS are tested, a time box stops the pass, and the pipeline
+    keeps the synthesis reserve before the job deadline (regression: 347 claims, 76 min, the run hit
+    its cap before synthesis)."""
+    import time
+
+    from autopsy.ai import falsify as falsify_mod
+    from autopsy.domain.orchestration.context import time_boxed
+    from autopsy.domain.pipeline import _SYNTHESIS_RESERVE_S, _phase_box
+
+    noise = [
+        _contract(f"http://news.example/item?{i}", archived=False, origin="observed-unjudged")
+        for i in range(300)
+    ]
+    own = _contract("http://art.example/feed.xml", archived=True)
+    kb = _kb(*noise, own)
+    calls: list[list[str]] = []
+    inner = _prognose({"http://art.example/feed.xml": "none"})
+
+    async def prognose(urls: list[str], era: str = "") -> dict:
+        calls.append(list(urls))
+        return await inner(urls, era)
+
+    out = await falsify_recorded_contracts(kb, prognose=prognose)
+    assert calls[0] == ["http://art.example/feed.xml"]  # the work's own claim first
+    assert len(calls) == 2 and len(calls[1]) == falsify_mod._MAX_CLAIMS - 1
+    assert (
+        next(f for f in out if f.detail["endpoint"].startswith("http://art")).detail["verdict"]
+        == "refuted"
+    )
+
+    calls.clear()
+    with time_boxed(0):
+        assert await falsify_recorded_contracts(kb, prognose=prognose) == []
+    assert calls == []
+
+    monkeypatch.setenv("AUTOPSY_JOB_DEADLINE", str(time.time() + _SYNTHESIS_RESERVE_S - 5))
+    assert (box := _phase_box(kb, "falsify", 600)) is not None and box <= 0
+    assert "reserved for synthesis" in kb.phase_trace[-1]
+    monkeypatch.setenv("AUTOPSY_JOB_DEADLINE", str(time.time() + _SYNTHESIS_RESERVE_S + 3600))
+    assert _phase_box(kb, "falsify", 600) == 600

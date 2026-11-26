@@ -97,6 +97,11 @@ def lang_for_path(path: str) -> str | None:
     return LANG_BY_EXT.get(PurePosixPath(path).suffix.lower())
 
 
+#: The pack's download name where it differs from ours: the pack resolves ``c_sharp`` only once the
+#: ``csharp`` grammar is cached, so on a fresh container ``c_sharp`` alone fails to download.
+_PACK_NAME = {"c_sharp": "csharp"}
+
+
 @cache
 def _load_language(lang: str) -> Any | None:
     """The ``tree_sitter.Language`` for ``lang``, or ``None`` if unavailable (→ pass degrades to nothing).
@@ -108,7 +113,7 @@ def _load_language(lang: str) -> Any | None:
     try:
         from tree_sitter_language_pack import get_language
 
-        return get_language(lang)  # type: ignore[arg-type]
+        return get_language(_PACK_NAME.get(lang, lang))  # type: ignore[arg-type]
     except Exception as exc:  # pack absent / unknown grammar → try the legacy wheel below
         _log.debug("codesem: language-pack has no %r (%s); trying legacy wheel", lang, exc)
     legacy = _LEGACY_WHEEL.get(lang)

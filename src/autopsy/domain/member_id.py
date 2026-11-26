@@ -25,7 +25,7 @@ Pure domain code — stdlib only, no I/O, no framework import (the ``domain/`` c
 from __future__ import annotations
 
 import posixpath
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import NewType
 
 #: The canonical member identity: a POSIX path relative to the unpacked-bundle root. A ``NewType`` over
@@ -72,13 +72,18 @@ class MemberIndex:
     exact → path → basename, deterministic on a basename collision (shallowest path, then alphabetical),
     and returns ``None`` when the string names no real member (the work's external boundary)."""
 
-    __slots__ = ("_by_basename", "member_set")
+    __slots__ = ("_aliases", "_by_basename", "member_set")
 
-    def __init__(self, members: Iterable[str]) -> None:
+    def __init__(self, members: Iterable[str], aliases: Mapping[str, str] | None = None) -> None:
         self.member_set: set[str] = {m.replace("\\", "/") for m in members}
         self._by_basename: dict[str, list[str]] = {}
         for m in self.member_set:
             self._by_basename.setdefault(posixpath.basename(m).lower(), []).append(m)
+        # A member FOLDED into another's node (an AppleDouble sidecar — see
+        # ``RunGraph.member_aliases``) resolves to the member that stands for it, by path or name.
+        self._aliases: dict[str, str] = dict(aliases or {})
+        for alias, canonical in self._aliases.items():
+            self._by_basename.setdefault(posixpath.basename(alias).lower(), []).append(canonical)
 
     def resolve(self, raw: str, *, unpacked_root: str = "") -> MemberId | None:
         """Resolve any member representation to its canonical :data:`MemberId`, or ``None`` if it names no
@@ -89,6 +94,8 @@ class MemberIndex:
             return None
         if norm in self.member_set:  # exact / path (membership after normalisation)
             return MemberId(norm)
+        if norm in self._aliases:
+            return MemberId(self._aliases[norm])
         cands = self._by_basename.get(posixpath.basename(norm).lower())
         if cands:  # basename — deterministic tie-break: shallowest path, then alphabetical
             return MemberId(min(cands, key=lambda c: (len(c.split("/")), c)))

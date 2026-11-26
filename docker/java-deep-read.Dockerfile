@@ -21,8 +21,19 @@
 # --- krak2 (Krakatau v2) built FROM SOURCE. The upstream GitHub release binaries were removed
 #     (repo gutted to one legacy tag), so we compile the Rust crate `krakatau2` (bin `krak2`) in a
 #     builder stage and copy the binary into the java image. Ref pinned to the v2 default branch. ---
-FROM rust:1-slim-bookworm AS krak-builder
+FROM rust:1-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS krak-builder
 ARG KRAKATAU_REF=v2
+# Outbound port 80 is blocked on this network, and every Debian/Ubuntu base ships apt sources
+# pointing at http://. The build then dies on "Could not connect to archive.ubuntu.com:80 …
+# connection timed out", and because apt ends up with no package lists it reports the
+# package as having "no installation candidate" — which reads like the package was removed
+# upstream and sends you looking in entirely the wrong place. Port 443 works fine: verified
+# on the same host, same image, https sources, python3 installs in seconds.
+# Only Ubuntu's sources: Debian's CDN answers on 80 today, and debian:*-slim ships without
+# ca-certificates, so forcing https there would break a build that currently works.
+RUN [ -f /etc/apt/sources.list.d/ubuntu.sources ] \
+    && sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources || true \
+    ; printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/99-retries
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
     && cargo install --git https://github.com/Storyyeller/Krakatau.git --branch "${KRAKATAU_REF}" \
          --bin krak2 --root /opt/krak --locked 2>/dev/null \
@@ -31,7 +42,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
     && /opt/krak/bin/krak2 --help >/dev/null \
     && rm -rf /var/lib/apt/lists/* /usr/local/cargo/registry
 
-FROM eclipse-temurin:26-jdk AS java-deep-read
+FROM eclipse-temurin:26-jdk@sha256:a45ef8c9f6304700665c5a5ac7250122e951831593bfa95859c295aea67f7d16 AS java-deep-read
 
 # Pinned tool versions (headless jars). Bump deliberately; verify on the box.
 ARG JADX_VERSION=1.5.0
@@ -41,6 +52,17 @@ ARG PROCYON_VERSION=0.6.0
 
 ENV JADX_HOME=/opt/jadx
 
+# Outbound port 80 is blocked on this network, and every Debian/Ubuntu base ships apt sources
+# pointing at http://. The build then dies on "Could not connect to archive.ubuntu.com:80 …
+# connection timed out", and because apt ends up with no package lists it reports the
+# package as having "no installation candidate" — which reads like the package was removed
+# upstream and sends you looking in entirely the wrong place. Port 443 works fine: verified
+# on the same host, same image, https sources, python3 installs in seconds.
+# Only Ubuntu's sources: Debian's CDN answers on 80 today, and debian:*-slim ships without
+# ca-certificates, so forcing https there would break a build that currently works.
+RUN [ -f /etc/apt/sources.list.d/ubuntu.sources ] \
+    && sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources || true \
+    ; printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/99-retries
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip \
     # --- JADX (zip distribution) ---
     && curl -fsSL "https://github.com/skylot/jadx/releases/download/v${JADX_VERSION}/jadx-${JADX_VERSION}.zip" -o /tmp/jadx.zip \

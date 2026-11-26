@@ -14,7 +14,14 @@ import posixpath
 from pathlib import Path
 
 from autopsy.domain.member_id import MemberIndex
-from autopsy.domain.model import DecompileResult, Finding, IntakeReport
+from autopsy.domain.model import (
+    Confidence,
+    ContentCopies,
+    DecompileResult,
+    Finding,
+    IntakeReport,
+    Layer,
+)
 from autopsy.domain.phases._shared import _member_target
 from autopsy.domain.phases.codesem import _SOURCE_EXTS
 from autopsy.domain.phases.findings import _add_findings_priority
@@ -124,6 +131,79 @@ def _resolve_seam_against_invoker(invoker: str, seam: str, midx: MemberIndex) ->
     return str(hit) if hit is not None else None
 
 
+def _record_causal_gap(
+    kb: IntakeReport, decompiled: int, original: int, sample_paths: list[str], limits: Limits
+) -> None:
+    """Sources the causal pass did NOT scan, as a finding (not a line of trace text)."""
+    caps = f"per-tree cap {limits.causal_tree_cap}, original cap {limits.causal_cap}"
+    kb.phase_trace.append(
+        f"causal: NOT scanned ({caps}): {decompiled} decompiled + {original} original "
+        "source(s) — see the coverage-gap finding"
+    )
+    _add_findings_priority(
+        kb,
+        [
+            Finding(
+                kind="coverage-gap",
+                layer=Layer.GUEST,
+                summary=f"causal: {decompiled} decompiled + {original} original source file(s) "
+                f"NOT scanned ({caps})",
+                detail={
+                    "phase": "causal",
+                    "skipped_decompiled": decompiled,
+                    "skipped_original": original,
+                    "causal_tree_cap": limits.causal_tree_cap,
+                    "causal_cap": limits.causal_cap,
+                    "sample": sample_paths[:10],
+                    # not wired to the path-truncated resume flow: a rerun with a higher
+                    # Limits.causal_tree_cap / causal_cap scans the omitted files
+                    "handling": "rerun with a higher causal_tree_cap / causal_cap",
+                },
+                evidence="causal source cap reached",
+                source_tool="causal (source cap)",
+                confidence=Confidence.HIGH,
+            )
+        ],
+    )
+
+
+def _reanchor_to_copies(
+    found: list[Finding], copies_by_label: dict[str, ContentCopies | None], midx: MemberIndex
+) -> list[Finding]:
+    """The decompiled-source results of a member read ONCE, re-stated for each byte-identical copy
+    that lives in ANOTHER directory (``kb.content_copies``) — there a relative reference names a
+    different file, so the copy's causal facts are its own. A relative seam is bound only to a member
+    that exists next to the COPY; otherwise it stays as the reader saw it. Copies in the read's own
+    directory resolve identically: no duplicate findings — the unified graph links such a copy to the
+    read member with an ``identical-to`` edge from ``kb.content_copies``."""
+    out: list[Finding] = []
+    for f in found:
+        d = f.detail if isinstance(f.detail, dict) else {}
+        cc = copies_by_label.get(str(d.get("source_file") or ""))
+        if cc is None or d.get("source_kind") != "decompiled":
+            continue
+        home = posixpath.dirname(cc.read_as)
+        for copy in cc.copies[1:]:
+            here = posixpath.dirname(copy)
+            if here == home:
+                continue
+            detail = {**d, "decompiled_from": copy, "read_as": cc.read_as}
+            seam = str(d.get("seam") or "")
+            core = seam.split("?", 1)[0].split("#", 1)[0].strip().replace("\\", "/")
+            if (
+                seam
+                and not d.get("host")
+                and core
+                and "://" not in core
+                and not core.startswith("/")
+            ):
+                cand = posixpath.normpath(posixpath.join(here, core))
+                if cand in midx.member_set:
+                    detail["seam"] = cand
+            out.append(f.model_copy(update={"target_path": copy, "detail": detail}))
+    return out
+
+
 async def _causal_phase(
     kb: IntakeReport,
     workspace: Path,
@@ -176,7 +256,11 @@ async def _causal_phase(
     #    coverage-gap log). Dedup by outdir so a tree carried by both channels (or by two findings that
     #    share an outdir) is scanned once.
     results = list(kb.decompile_results) or decompile_results(kb)
+    copies_by_outdir = {o: cc for cc in kb.content_copies for o in cc.outdirs}
+    copies_by_label: dict[str, ContentCopies | None] = {}  # None = ambiguous label, not re-anchored
     seen_outdirs: set[str] = set()
+    skipped: list[str] = []  # sources over the cap, NOT scanned (recorded, never silent)
+    skipped_dec = 0
     for dr in results:
         if dr.outdir in seen_outdirs:
             continue
@@ -193,19 +277,35 @@ async def _causal_phase(
             if ap in seen_abs:
                 continue
             seen_abs.add(ap)
+            if len(decompiled_sources) - before >= limits.causal_tree_cap:
+                # Decompiled sources are capped PER TREE, as a runaway guard only (one vendored
+                # jar's thousands of classes). The old flat cap shared with original members let
+                # the first trees starve the rest — 737 of 1,937 Lingo scripts across 96 distinct
+                # movies went unread. The number of trees is already bounded by the deep-read
+                # decompile cap; parsing is cheap and deterministic.
+                skipped_dec += 1
+                skipped.append(ap)
+                continue
             try:
                 rel = str(p.relative_to(dr.outdir))
             except ValueError:
                 rel = p.name
+            label = f"{dr.from_member}::{rel}"
             decompiled_sources.append(
-                (ap, f"{dr.from_member}::{rel}", "decompiled", dr.from_member, dr.runtime, dr.tool)
+                (ap, label, "decompiled", dr.from_member, dr.runtime, dr.tool)
             )
+            cc = copies_by_outdir.get(dr.outdir)
+            if cc is not None:
+                copies_by_label[label] = None if label in copies_by_label else cc
         if len(decompiled_sources) == before and files:  # files but none parseable (grammar gap)
             gap_runtimes.add(dr.runtime or "unknown")
 
-    # DECOMPILED first: it is the recovered art code this phase exists for. If the cap bites, a large
-    # pile of ORIGINAL members must never silently starve the decompiled tail (was: originals-first).
-    sources = decompiled_sources + original_sources
+    # Every decompiled tree is scanned (each within its own cap). ORIGINAL members keep the flat cap.
+    skipped_orig = max(0, len(original_sources) - limits.causal_cap)
+    skipped += [s[0] for s in original_sources[limits.causal_cap :]]
+    sources = decompiled_sources + original_sources[: limits.causal_cap]
+    if skipped:
+        _record_causal_gap(kb, skipped_dec, skipped_orig, skipped, limits)
     if not sources:
         if gap_runtimes:  # record WHY causal produced nothing (no silent coverage gap)
             kb.phase_trace.append(
@@ -213,14 +313,8 @@ async def _causal_phase(
                 + ", ".join(sorted(gap_runtimes))
             )
         return 0
-    if len(sources) > limits.causal_cap:  # never truncate silently — say what was dropped
-        dropped = len(sources) - limits.causal_cap
-        kb.phase_trace.append(
-            f"causal: source inventory {len(sources)} exceeds cap {limits.causal_cap} — "
-            f"{dropped} lowest-priority (original) source(s) NOT scanned"
-        )
     try:
-        collected = await scan(sources[: limits.causal_cap])
+        collected = await scan(sources)
     except Exception as exc:  # the whole pass must never crash the pipeline
         kb.phase_trace.append(f"causal: scan failed: {exc}")
         return 0
@@ -252,11 +346,16 @@ async def _causal_phase(
         seen_sites.add(key)
         deduped.append(f)
 
+    # Copies first, from the reader's ORIGINAL relative seam: the recovery below rewrites the
+    # representative's seam IN PLACE to its own folder (``d1/assets/x``), which re-joined under a
+    # copy's folder would name nothing (``d2/d1/assets/x``) and leave the copy on d1's file.
+    midx = MemberIndex(members)
+    moved = _reanchor_to_copies(deduped, copies_by_label, midx)
+
     # Recover the folder on relative seams: bind ``js/theme.js`` to the invoker's OWN
     # ``platform/mv3/extension/js/theme.js``, not whatever same-named file the join's basename
     # tie-break would pick. Only rewrites when it resolves to a real member; a relative CGI that
     # ships no file stays as-is (the endpoint classifier handles it).
-    midx = MemberIndex(members)
     recovered = 0
     for f in deduped:
         d = f.detail
@@ -273,11 +372,22 @@ async def _causal_phase(
             f"causal: recovered the folder on {recovered} relative seam(s) via invoker-dir resolution"
         )
 
-    added = _add_findings_priority(kb, deduped)
+    if moved:
+        kb.phase_trace.append(
+            f"causal: {len(moved)} finding(s) re-anchored onto byte-identical copies in other "
+            "directories (decompiled once)"
+        )
+    added = _add_findings_priority(kb, deduped + moved)
     orig = sum(1 for s in sources if s[2] == "original")
     dec = len(sources) - orig
     gap = f"; grammar-less trees skipped: {', '.join(sorted(gap_runtimes))}" if gap_runtimes else ""
+    cut = (
+        f"; NOT scanned (over cap): {skipped_dec} decompiled + {skipped_orig} original"
+        if skipped
+        else ""
+    )
     kb.phase_trace.append(
-        f"causal: {orig} original + {dec} decompiled source(s) → {added} new causal finding(s){gap}"
+        f"causal: scanned {orig} original + {dec} decompiled source(s) → {added} new causal "
+        f"finding(s){cut}{gap}"
     )
     return added

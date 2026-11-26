@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # artwork-autopsy bench auto-updater -- keep the dev bench a MIRROR of origin/main.
 #
-# POLICY (always-main): the bench NEVER diverges from main. Every update HARD-RESETS both
+# POLICY (always-main, ON DEMAND): the bench mirrors main, but ONLY when triggered -- there is no
+#   recurring timer (a 5-min mirror used to recreate the fleet mid-run and cancel in-flight analysis
+#   jobs). Trigger an update with `sudo systemctl start bench-autoupdate.service`. Every update
+#   HARD-RESETS both
 #   ~/vmctl/artwork-autopsy AND ~/vmctl/vmctl-core to origin/main -- any local commits, edits or
 #   untracked dirt on those two trees are DISCARDED without warning. That is intentional: the bench
 #   is a throwaway mirror. Do real dev work in a git worktree/branch, NEVER in the bench checkout.
@@ -20,14 +23,17 @@
 #   7. record the built SHAs in the state file.
 #
 # Modes / flags:
-#   (no args)    install the script to /usr/local/bin + enable the systemd timer, then run once.
-#   --now        run one update now (this is what the systemd timer calls). No install.
-#   --no-timer   run one update now; install nothing (script-only).
-#   --install    install script + timer only; do not run an update.
+#   (no args)    install the script to /usr/local/bin + the systemd service, then run once.
+#   --now        run one update now (this is what `systemctl start bench-autoupdate` calls).
+#   --no-timer   alias of --now (kept for back-compat): run one update now, install nothing.
+#   --install    install script + service only; do not run an update.
 #   --force      build + recreate even if the SHAs are unchanged.
 #   -h|--help    this help.
 #
-# Trigger: bench-autoupdate.timer runs `--now` every 5 min (see deploy/bench/*.timer|*.service).
+# Trigger (MANUAL, on demand -- no recurring timer): update the bench to current origin/main with
+#   sudo systemctl start bench-autoupdate.service      # or: bench-autoupdate.sh --now
+# There is deliberately NO timer: the bench updates ONLY when someone asks. An in-flight analysis
+# job survives, because nothing recreates the fleet underneath it unasked.
 set -euo pipefail
 
 REPO_DIR="${AUTOPSY_REPO_DIR:-$HOME/vmctl/artwork-autopsy}"
@@ -110,7 +116,7 @@ update() {
 }
 
 run_update() {
-  # serialize: a slow build must not overlap the next timer tick or a manual --now.
+  # serialize: a slow build must not overlap a second manual --now.
   exec 9>"$LOCK_FILE"
   if ! flock -n 9; then log "another updater run holds the lock; skipping"; return 0; fi
   update "$1"
@@ -120,10 +126,12 @@ install_self() {
   local dir; dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   sudo install -m 0755 "${BASH_SOURCE[0]}" "$INSTALL_PATH"
   sudo install -m 0644 "$dir/bench-autoupdate.service" /etc/systemd/system/bench-autoupdate.service
-  sudo install -m 0644 "$dir/bench-autoupdate.timer"   /etc/systemd/system/bench-autoupdate.timer
+  # No timer: the service is a MANUAL one-shot. Remove any timer a prior install left enabled so a
+  # re-install can't resurrect the 5-min mirror that cancelled in-flight jobs.
+  sudo systemctl disable --now bench-autoupdate.timer 2>/dev/null || true
+  sudo rm -f /etc/systemd/system/bench-autoupdate.timer
   sudo systemctl daemon-reload
-  sudo systemctl enable --now bench-autoupdate.timer
-  log "installed $INSTALL_PATH + systemd timer (enabled); next runs are automatic"
+  log "installed $INSTALL_PATH + systemd service (manual one-shot); trigger: systemctl start bench-autoupdate.service"
 }
 
 usage() { sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }

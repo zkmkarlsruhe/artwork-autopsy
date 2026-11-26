@@ -133,6 +133,17 @@ def _str_dict(raw: object) -> dict[str, object]:
     return {}
 
 
+def _finder_info(raw: object) -> tuple[tuple[str, str], ...]:
+    """``finder_info: [{type, creator}]`` → (type, creator) OSType ``fnmatch`` patterns (case preserved)."""
+    if not isinstance(raw, list):
+        return ()
+    return tuple(
+        (str(item["type"]), str(item["creator"]))
+        for item in raw
+        if isinstance(item, dict) and item.get("type") and item.get("creator")
+    )
+
+
 def _build_module(entry: dict[str, object]) -> CatalogModule:
     era_hint = _str_dict(entry.get("era_os_hint"))
     return CatalogModule(
@@ -154,8 +165,11 @@ def _build_module(entry: dict[str, object]) -> CatalogModule:
         investigation_hints=str(entry.get("investigation_hints", "") or "").strip(),
         embedded_markers=_embedded_markers(entry.get("embedded_strings")),
         content_markers=tuple(m.lower() for m in _str_list(entry.get("content_markers"))),
+        content_markers_in=tuple(m.lower() for m in _str_list(entry.get("content_markers_in"))),
+        content_markers_min=int(entry.get("content_markers_min", 1) or 1),
         plugin_embeds=_plugin_embeds(entry.get("container")),
         require_magic=bool(entry.get("require_magic", False)),
+        finder_info=_finder_info(entry.get("finder_info")),
     )
 
 

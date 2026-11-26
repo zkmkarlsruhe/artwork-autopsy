@@ -21,7 +21,7 @@ whose ``run`` contains the loop internally — the engine stays dumb, no loop-or
 
 from __future__ import annotations
 
-from autopsy.domain.orchestration.context import PhaseCtx, PipelineCancelled
+from autopsy.domain.orchestration.context import PhaseCtx, PipelineCancelled, cancel_requested
 from autopsy.domain.orchestration.engine import PlanError, run_plan, validate_plan
 from autopsy.domain.orchestration.phase import Phase
 
@@ -30,6 +30,7 @@ __all__ = [
     "PhaseCtx",
     "PipelineCancelled",
     "PlanError",
+    "cancel_requested",
     "run_plan",
     "validate_plan",
 ]

@@ -11,17 +11,29 @@ from pydantic import BaseModel, Field
 
 from autopsy.ai.investigate.deps import _MAX_ENDPOINTS, InvestigationDeps, _resolve_jailed
 from autopsy.ai.investigate.leads import _codesem_member_basenames
-from autopsy.ai.investigate.tools.navigation import _citation_valid
+from autopsy.ai.investigate.tools.accumulator import _twin_unknown
+from autopsy.ai.investigate.tools.navigation import (
+    _answers_unknown,
+    _citation_valid,
+    _cite_range,
+    finding_word_sets,
+)
 from autopsy.domain.model import (
     Authority,
     ComponentRecord,
     Confidence,
     EntryPoint,
     Finding,
+    IntakeReport,
     InvestigationReport,
     Layer,
+    Unknown,
 )
+from autopsy.domain.network_profile import classify_network_use, strip_mentioned_hosts
+from autopsy.domain.own_records import from_own_record
+from autopsy.domain.phases.synthesis import copy_members
 from autopsy.domain.scoping import is_library_artifact_name, is_vendored_artifact
+from autopsy.domain.url_hygiene import is_endpoint_address, member_file_ref, own_site_url
 
 # ---------------------------------------------------------------------------
 # Structured output schema (parsed HERE — charter rule #4; plain pydantic, framework-free)
@@ -94,7 +106,7 @@ class _InvestigationOutput(BaseModel):
     bundled_runtime_excluded: str = ""
     components: list[_ComponentOut] = Field(default_factory=list)
     endpoints: list[_EndpointOut] = Field(default_factory=list)
-    unknowns: list[str] = Field(default_factory=list)
+    unknowns: list[Unknown] = Field(default_factory=list)
     unexplored: list[str] = Field(default_factory=list)
     fidelity_risks: list[str] = Field(default_factory=list)
     confidence: str = "low"
@@ -105,6 +117,77 @@ class _InvestigationOutput(BaseModel):
 # ---------------------------------------------------------------------------
 # Output → domain report (grounding validated post-hoc; parsing lives here)
 # ---------------------------------------------------------------------------
+
+
+def _carried_unknowns(kb: IntakeReport) -> list[Unknown]:
+    """The prior session's unknowns (status and citations included) a new session starts from.
+    Session notes are not among them: they live in ``grounding`` (legacy ones moved there on load)."""
+    inv = kb.investigation
+    return list(inv.unknowns) if inv is not None else []
+
+
+def _grounded_unknowns(
+    deps: InvestigationDeps,
+    groups: list[list[Unknown]],
+    node_ids: set[str],
+    codesem_names: set[str],
+    finding_words: list[frozenset[str]],
+    hallucinated: list[str],
+) -> list[Unknown]:
+    """Merge unknowns by question (a near-identical restatement folds into the first, see
+    ``_twin_unknown``) and ground every NEW ``answered_by`` citation. A ``label:path:line`` locator
+    that anchors to nothing is dropped and counted in ``hallucinated``; a citation without a line
+    locator (a quote, a bare path) moves to ``notes`` as unverified. An ``answered`` claim left
+    without a locator that passes :func:`_answers_unknown` drops to ``partial``. Citations carried
+    from the prior session were grounded there (this session's read windows cannot re-check them).
+    A later restatement never resets a status to ``open`` or drops a citation (a weak model re-lists
+    a settled question as a bare string); reopening is ``resolve_unknown``'s job."""
+    prior = {c for u in _carried_unknowns(deps.kb) for c in u.answered_by}
+    merged: dict[str, Unknown] = {}
+    for group in groups:
+        for u in group:
+            if not (q := u.question.strip()[:400]):
+                continue
+            if q.lower() not in merged and (twin := _twin_unknown(q, list(merged.values()))):
+                q = twin.question
+            if (old := merged.get(q.lower())) is not None:
+                u = old.model_copy(
+                    update={
+                        "status": old.status if u.status == "open" else u.status,
+                        "answered_by": [*old.answered_by, *u.answered_by],
+                        "notes": [*old.notes, *u.notes],
+                        "why_it_matters": u.why_it_matters or old.why_it_matters,
+                        "next_lead": u.next_lead or old.next_lead,
+                    }
+                )
+            merged[q.lower()] = u.model_copy(update={"question": q})
+    out: list[Unknown] = []
+    for u in merged.values():
+        cites: list[str] = []
+        notes = [str(n)[:300] for n in u.notes]
+        answers = False
+        for c in dict.fromkeys(str(c) for c in u.answered_by[:12]):
+            if c in prior:
+                cites.append(c)
+                answers = True
+            elif _cite_range(c) is None:
+                notes.append(c)
+            elif _answers_unknown(deps, c, node_ids, codesem_names, finding_words):
+                cites.append(c)
+                answers = True
+            else:
+                hallucinated.append(c)
+        status = "partial" if u.status == "answered" and not answers else u.status
+        out.append(
+            u.model_copy(
+                update={
+                    "answered_by": cites,
+                    "notes": list(dict.fromkeys(notes))[:12],
+                    "status": status,
+                }
+            )
+        )
+    return out
 
 
 def _coerce_conf(value: str, *, default: Confidence = Confidence.LOW) -> Confidence:
@@ -164,9 +247,15 @@ def _merged_endpoints(out: _InvestigationOutput, deps: InvestigationDeps) -> lis
     (back-compat), deduped by value — the recorded one wins (it carries the revival contract). This is
     the whole point: a rich work's endpoint list no longer has to fit in one output tool call."""
     seen: dict[str, _EndpointOut] = {}
+    members = copy_members(deps.kb)
     for e in list(deps.recorded_endpoints) + list(out.endpoints):
         v = e.value.strip()
-        if v and v not in seen:
+        if ref := member_file_ref(v, members):  # a file of the copy, not a host (record_endpoint)
+            if not (v := own_site_url(ref)):
+                continue
+            e = e.model_copy(update={"value": v})
+        # "none" / "n/a" is the analyst saying there is NO endpoint, not an address to record.
+        if is_endpoint_address(v) and v not in seen:
             seen[v] = e
     return list(seen.values())
 
@@ -183,6 +272,7 @@ def _to_report(
     endpoints = _merged_endpoints(out, deps)
     node_ids = {n.id for n in kb.run_graph.nodes} if kb.run_graph is not None else set()
     codesem_names = _codesem_member_basenames(kb)
+    finding_words = finding_word_sets(kb.findings)
 
     # Ground every component citation; hallucinations are dropped + counted.
     hallucinated: list[str] = []
@@ -190,19 +280,33 @@ def _to_report(
     for c in out.components[:40]:
         valid_cites = []
         for cite in c.evidence[:12]:
-            if _citation_valid(deps, cite, node_ids, codesem_names):
+            if _citation_valid(deps, cite, node_ids, codesem_names, finding_words):
                 valid_cites.append(str(cite))
             else:
                 hallucinated.append(str(cite))
+        # QUARANTINE, don't ship silently: a component whose every citation failed grounding is
+        # an evidence-free claim — it stays visible (the analyst may be right) but marked, so no
+        # downstream narration can present it as grounded fact.
+        role = c.role[:120]
+        if c.evidence and not valid_cites:
+            role = f"UNVERIFIED (no grounded evidence) — {role}"[:120]
         components.append(
             ComponentRecord(
                 name=c.name[:200],
-                role=c.role[:120],
+                role=role,
                 summary=c.summary[:400],
                 evidence=valid_cites,
                 connections=[str(x)[:200] for x in c.connections[:16]],
             )
         )
+    unknowns = _grounded_unknowns(
+        deps,
+        [deps.unknowns, out.unknowns[:40]],
+        node_ids,
+        codesem_names,
+        finding_words,
+        hallucinated,
+    )
 
     self_conf = _coerce_conf(out.confidence)
     conf = (
@@ -284,8 +388,11 @@ def _to_report(
                 target_path=(ep.path if ep else None),
             )
         )
+    # with this session's endpoint verdicts: a host it just judged fetched is a dependency now
+    use = classify_network_use(kb.model_copy(update={"findings": [*kb.findings, *findings]}))
     for risk in out.fidelity_risks[:12]:
-        r = str(risk).strip()
+        # a host only NAMED in a document or a bundled module's text is no dependency of the work
+        r = strip_mentioned_hosts(str(risk), use).strip()
         if r:
             findings.append(
                 Finding(
@@ -309,17 +416,20 @@ def _to_report(
     note = (
         f"investigate: entry={out.entry_point.path if out.entry_point else '—'} "
         f"components={len(components)} endpoints={len(endpoints)} "
-        f"unknowns={len(out.unknowns)} unexplored={len(out.unexplored)} conf={conf.value} "
+        f"unknowns={len(unknowns)} unexplored={len(out.unexplored)} conf={conf.value} "
         f"cites_ok={grounding['citations_valid']} hallucinated={len(hallucinated)} "
         f"steps={steps} complete={out.complete}"
     )
+    # The hallucination outcome reaches the reader through ``grounding["citations_hallucinated"]``
+    # (report badge + summary). It is no longer written as an unknown: it is about the session, not
+    # the work, and a later session must not try to resolve it (P3 bench finding, 2026-10-15).
     return InvestigationReport(
         what_it_is=what,
         runtime=out.runtime,
         entry_point=ep,
         components=components,
-        findings=findings,
-        unknowns=[str(u)[:400] for u in out.unknowns[:40]],
+        findings=[f for f in findings if not from_own_record(f)],
+        unknowns=unknowns,
         unexplored=[str(u)[:400] for u in out.unexplored[:40]],
         notes=list(deps.notes),
         confidence=conf,
@@ -336,8 +446,9 @@ def _partial_report(deps: InvestigationDeps, reason: str) -> InvestigationReport
     kb = deps.kb
     node_ids = {n.id for n in kb.run_graph.nodes} if kb.run_graph is not None else set()
     codesem_names = _codesem_member_basenames(kb)
+    finding_words = finding_word_sets(kb.findings)
     components: list[ComponentRecord] = []
-    unknowns: list[str] = []
+    noted_unknowns: list[Unknown] = []
     findings: list[Finding] = []
     hallucinated: list[str] = []
     # Endpoints recorded one-by-one via record_endpoint survive a death WITH their revival contracts
@@ -352,15 +463,19 @@ def _partial_report(deps: InvestigationDeps, reason: str) -> InvestigationReport
         citation = str(n.get("citation", "")).strip()
         cites: list[str] = []
         if citation:
-            if _citation_valid(deps, citation, node_ids, codesem_names):
+            if _citation_valid(deps, citation, node_ids, codesem_names, finding_words):
                 cites = [citation]
             else:
                 hallucinated.append(citation)
         if kind == "component" and summary:
             components.append(ComponentRecord(name=summary[:200], evidence=cites))
         elif kind == "unknown" and summary:
-            unknowns.append(summary)
-        elif kind == "endpoint" and summary and summary.strip() not in recorded_vals:
+            noted_unknowns.append(Unknown(question=summary))
+        elif (
+            kind == "endpoint"
+            and is_endpoint_address(summary, copy_members(kb))
+            and summary.strip() not in recorded_vals
+        ):
             findings.append(
                 _endpoint_finding(
                     _EndpointOut(value=summary, origin="unknown", member=citation),
@@ -368,7 +483,15 @@ def _partial_report(deps: InvestigationDeps, reason: str) -> InvestigationReport
                     "partial",
                 )
             )
-    unknowns.append(f"session incomplete: {reason}"[:400])
+    # the accumulator copy wins over a bare note of the same question (it may carry a status)
+    unknowns = _grounded_unknowns(
+        deps,
+        [noted_unknowns, deps.unknowns],
+        node_ids,
+        codesem_names,
+        finding_words,
+        hallucinated,
+    )
     note = (
         f"investigate: PARTIAL ({reason}) — composed from {len(deps.notes)} note(s): "
         f"{len(components)} component(s), {len(findings)} endpoint(s), "
@@ -376,7 +499,7 @@ def _partial_report(deps: InvestigationDeps, reason: str) -> InvestigationReport
     )
     return InvestigationReport(
         components=components,
-        findings=findings,
+        findings=[f for f in findings if not from_own_record(f)],
         unknowns=unknowns,
         notes=list(deps.notes),
         confidence=Confidence.LOW,

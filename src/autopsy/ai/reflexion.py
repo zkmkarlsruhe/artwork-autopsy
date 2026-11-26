@@ -19,15 +19,20 @@ characterisation (marked ``eval="ungraded"``), exactly like every other ``reason
 
 from __future__ import annotations
 
+import contextvars
 import re
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
 from autopsy.ai.judge import judge
+from autopsy.ai.throttle import SYNC_LIMITER
 from autopsy.ai.tiers import Capability
 from autopsy.config import Settings
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer, Workspace
+from autopsy.domain.orchestration.context import cancel_requested
+from autopsy.domain.own_records import is_own_record
 
 #: verdict → the finding's confidence (a sound grade is a confirmed fact; a wrong one is a weak one).
 _CONF: dict[str, Confidence] = {
@@ -42,14 +47,15 @@ _SRC_MAX = (
 )
 _RGLOB_BUDGET = 20000  # cap the basename search so a giant tree can't stall the eval
 
-#: The grade shape the judge must return.
+#: The grade shape the judge must return. The reconciliation lists come BEFORE the verdict: the model
+#: writes in key order, and a verdict-first shape has it commit to a verdict and then justify it.
 _GRADE_SCHEMA: dict[str, Any] = {
-    "verdict": "sound | uncertain | wrong",
     "convergences": ["a claim the source/evidence backs"],
     "divergences": ["a claim the source does NOT support or contradicts"],
     "absences": ["something the source shows that the characterisation missed"],
-    "escalate": "none | re-read | re-reason | needs-runtime | needs-human",
     "reason": "one sentence on the verdict",
+    "verdict": "sound | uncertain | wrong",
+    "escalate": "none | re-read | re-reason | needs-runtime | needs-human",
 }
 
 _SYSTEM = (
@@ -57,9 +63,11 @@ _SYSTEM = (
     "characterisation you are grading. Judge it ONLY against the supplied EVIDENCE (its own source, "
     "when present, and the call-site). Reward claims the evidence backs (convergences); flag claims "
     "the evidence does not support or contradicts (divergences); note what the evidence shows that "
-    "the characterisation missed (absences). Do NOT invent facts. Verdict 'wrong' if a load-bearing "
-    "claim diverges; 'uncertain' if the evidence is too thin to confirm; 'sound' only when the "
-    "load-bearing claims converge."
+    "the characterisation missed (absences). Do NOT invent facts. The LOAD-BEARING claims are what "
+    "is requested, how the response is used, and what a revival must serve. Verdict 'wrong' if a "
+    "load-bearing claim diverges; 'uncertain' if the evidence is too thin to confirm one; 'sound' when "
+    "they converge. Loose wording of the trigger or purpose, or a detail the evidence does not show, "
+    "goes in the lists and does not make the characterisation wrong."
 )
 
 _ESCALATE = ("none", "re-read", "re-reason", "needs-runtime", "needs-human")
@@ -113,7 +121,12 @@ def grade_characterization(
         "escalation that could resolve it: re-read (more of the source), re-reason (re-judge with the "
         "context), needs-runtime (only visible when run), needs-human (a conservator's call)."
     )
-    evidence = {"characterization": contract, "source": (source or "(no bundled source)")[:9000]}
+    # only the revival contract is graded. The recorded finding also carries the pipeline's own
+    # bookkeeping (origin class, liveness status, archive hits, target date, handling …) that no
+    # source can confirm; shown to the grader it was graded as claims ("origin 'unknown' contradicts
+    # the credited artists", "status 'likely-dead' cannot be verified") and sank sound contracts.
+    claims = {k: contract[k] for k in ("url", *_RECHAR_SCHEMA) if str(contract.get(k, "")).strip()}
+    evidence = {"characterization": claims, "source": (source or "(no bundled source)")[:9000]}
     out = judge(
         task,
         evidence,
@@ -121,9 +134,9 @@ def grade_characterization(
         schema=_GRADE_SCHEMA,
         system=_SYSTEM,
         capability=Capability.FINALIZE,
-        # three reconciliation lists + a thinking-tier model burning tokens on reasoning first: the
-        # 1200 default truncates the JSON mid-list (finish_reason=length → unparseable → ungraded).
-        max_tokens=3000,
+        # a thinking-tier model reasons first: measured 4.5-8k tokens per grade on one net-art work, so
+        # 3000 always ended finish_reason=length and paid a wasted call before the judge's re-ask.
+        max_tokens=16000,
         client=client,
     )
     if not isinstance(out, dict):
@@ -199,9 +212,10 @@ def _read_bundle_source(workspace: Workspace, target: str) -> str:
 def _read_texty(cand: Path, root: Path) -> str | None:
     """Read ``cand`` as bounded UTF-8 text when it is a real, jailed, non-binary file; else ``None``."""
     try:
-        if not (cand.is_file() and cand.is_relative_to(root)):
+        if not (cand.is_file() and cand.is_relative_to(root)) or is_own_record(cand):
             return None
-        data = cand.read_bytes()[: _SRC_MAX * 2]
+        with cand.open("rb") as fh:
+            data = fh.read(_SRC_MAX * 2)
     except (OSError, ValueError):
         return None
     if b"\x00" in data[:2048]:  # a NUL in the head → binary, not source to grade against
@@ -243,23 +257,33 @@ def _find_call_site(workspace: Workspace, target: str) -> str:
     tokens = _callsite_tokens(target)
     if not tokens:
         return ""
+    # the whole host/path wins over a lone host: a host token alone also hits every page that merely
+    # credits that site (an author comment), which handed the grader a member without the endpoint.
+    full = target.split("://", 1)[-1].split("?", 1)[0].rstrip("/").encode("utf-8", "replace")
+    hit: tuple[str, bytes] | None = None
     for wr in workspace.roots:
         root = Path(wr.path).resolve()
         for seen, cand in enumerate(root.rglob("*")):
             if seen >= _CALLSITE_SCAN_CAP:
                 break
             try:
-                if not cand.is_file():
+                if not cand.is_file() or is_own_record(cand):
                     continue
-                data = cand.read_bytes()[: _SRC_MAX * 2]
+                # bounded read: the scan walks every media file in the bundle
+                with cand.open("rb") as fh:
+                    data = fh.read(_SRC_MAX * 2)
             except (OSError, ValueError):
                 continue
-            if any(tok in data for tok in tokens):
-                label = cand.resolve().relative_to(root).as_posix()
-                return (
-                    f"CALL-SITE (member {label}, where the request is built):\n{_member_text(data)}"
-                )
-    return ""
+            if full in data or (hit is None and any(tok in data for tok in tokens)):
+                hit = (cand.resolve().relative_to(root).as_posix(), data)
+                if full in data:
+                    break
+        if hit is not None and full in hit[1]:
+            break
+    if hit is None:
+        return ""
+    label, data = hit
+    return f"CALL-SITE (member {label}, where the request is built):\n{_member_text(data)}"
 
 
 def recharacterize(
@@ -331,6 +355,8 @@ def escalate(
         and grade.get("verdict") == "wrong"
         and str(grade.get("escalate", "")).strip().lower() in _CHEAP_ESCALATE
     ):
+        if cancel_requested():
+            break
         fix = recharacterize(cur, grade, source, settings, client=client)
         if not fix:
             break  # nothing to re-read → the cheap path is exhausted; the grade stands
@@ -407,49 +433,75 @@ def eval_recorded_contracts(
     if on_activity is not None:
         on_activity(f"eval: grading {len(contracts)} characterisation(s) against source")
 
-    findings: list[Finding] = []
-    for contract in contracts:
-        target = str(contract.get("url") or "")
-        try:
-            source = _read_bundle_source(workspace, target)
-        except Exception:  # a bad reader must not sink the eval
-            source = ""
-        rec = escalate(contract, source, settings, client=client)
-        grade = rec["grade"]
-        verdict = str(grade.get("verdict", "ungraded"))
-        escalate_kind = str(grade.get("escalate", "")).strip().lower()
-        original = str((rec["history"] or ["ungraded"])[0])
-        if rec["corrected"] and on_activity is not None:
-            on_activity(f"eval: '{target}' {original} → re-read x{rec['rounds']} → {verdict}")
-        tail = f" → escalate:{escalate_kind}" if escalate_kind and escalate_kind != "none" else ""
-        if rec["corrected"]:
-            tail = f" (was {original}, corrected x{rec['rounds']}){tail}"
-        detail: dict[str, object] = {
-            "verdict": verdict,
-            "original_verdict": original,
-            "rounds": rec["rounds"],
-            "corrected": rec["corrected"],
-            "verdict_trail": rec["history"],
-        }
-        for k in ("convergences", "divergences", "absences", "escalate", "reason"):
-            if k in grade:
-                detail[k] = grade[k]
-        if rec["corrected"]:
-            # the corrected revival contract — the loop's payoff, so the report carries the fixed one.
-            detail["corrected_contract"] = {k: rec["contract"].get(k, "") for k in _RECHAR_SCHEMA}
-        findings.append(
-            Finding(
-                kind="characterization_eval",
-                layer=Layer.NETWORK,
-                summary=f"eval: '{target or 'target'}' characterisation graded {verdict}{tail}",
-                detail=detail,
-                evidence="independent reflexion grade over the revival contract + its bundled source",
-                source_tool="reflexion-eval",
-                confidence=_CONF.get(verdict, Confidence.LOW),
-                target_path=(target or None),
-            )
-        )
-    return findings
+    def one(contract: dict[str, Any]) -> Finding | None:
+        # each grade is several model calls — a stop must not wait out the rest: a worker that
+        # picks up a contract after the stop skips it; grades already finished are kept.
+        if cancel_requested():
+            return None
+        return _grade_one(contract, workspace, settings, on_activity=on_activity, client=client)
+
+    # Contracts are independent: each grade + its own re-read loop runs sequentially inside one
+    # worker, the workers overlap. The in-flight model calls are bounded process-wide by the judge's
+    # SYNC_LIMITER; the pool never exceeds its allowance either, so no worker sits admitted (past the
+    # cancel check) behind the brake and fires a call after a stop. The shared breaker lets every
+    # worker skip a dead alias. Collection by index keeps the output in contract order.
+    workers = max(1, min(settings.llm.eval_workers, SYNC_LIMITER.allowance, len(contracts)))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="eval") as pool:
+        # a worker thread does not inherit context vars — the cancel probe rides in a copy per task
+        futs = [pool.submit(contextvars.copy_context().run, one, c) for c in contracts]
+        for i, _ in enumerate(as_completed(futs), 1):
+            if on_activity is not None and workers > 1:
+                on_activity(f"eval: graded {i}/{len(futs)}")
+    return [f for f in (fut.result() for fut in futs) if f is not None]
+
+
+def _grade_one(
+    contract: dict[str, Any],
+    workspace: Workspace,
+    settings: Settings,
+    *,
+    on_activity: Callable[[str], None] | None,
+    client: Any,
+) -> Finding:
+    """Grade one contract (grade → cheap escalation loop) into its ``characterization_eval``."""
+    target = str(contract.get("url") or "")
+    try:
+        source = _read_bundle_source(workspace, target)
+    except Exception:  # a bad reader must not sink the eval
+        source = ""
+    rec = escalate(contract, source, settings, client=client)
+    grade = rec["grade"]
+    verdict = str(grade.get("verdict", "ungraded"))
+    escalate_kind = str(grade.get("escalate", "")).strip().lower()
+    original = str((rec["history"] or ["ungraded"])[0])
+    if rec["corrected"] and on_activity is not None:
+        on_activity(f"eval: '{target}' {original} → re-read x{rec['rounds']} → {verdict}")
+    tail = f" → escalate:{escalate_kind}" if escalate_kind and escalate_kind != "none" else ""
+    if rec["corrected"]:
+        tail = f" (was {original}, corrected x{rec['rounds']}){tail}"
+    detail: dict[str, object] = {
+        "verdict": verdict,
+        "original_verdict": original,
+        "rounds": rec["rounds"],
+        "corrected": rec["corrected"],
+        "verdict_trail": rec["history"],
+    }
+    for k in ("convergences", "divergences", "absences", "escalate", "reason"):
+        if k in grade:
+            detail[k] = grade[k]
+    if rec["corrected"]:
+        # the corrected revival contract — the loop's payoff, so the report carries the fixed one.
+        detail["corrected_contract"] = {k: rec["contract"].get(k, "") for k in _RECHAR_SCHEMA}
+    return Finding(
+        kind="characterization_eval",
+        layer=Layer.NETWORK,
+        summary=f"eval: '{target or 'target'}' characterisation graded {verdict}{tail}",
+        detail=detail,
+        evidence="independent reflexion grade over the revival contract + its bundled source",
+        source_tool="reflexion-eval",
+        confidence=_CONF.get(verdict, Confidence.LOW),
+        target_path=(target or None),
+    )
 
 
 __all__ = [

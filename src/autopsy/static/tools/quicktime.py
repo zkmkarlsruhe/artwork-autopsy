@@ -22,11 +22,17 @@ count, and the file is never loaded whole (seek-by-size streaming, like ``unpack
 
 from __future__ import annotations
 
+import io
+import shutil
 import struct
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
 from autopsy.static.registry import register_tool
+from autopsy.static.tools.mac_resource import resource_fork, resources
 
 _SRC = "quicktime (python atom-walker)"
 
@@ -51,7 +57,43 @@ _QTVR_ATOMS = frozenset({"pano", "qtvr"})
 #: Legacy codec 4ccs with no good FOSS decode path — pin a period QuickTime 7 runtime.
 _QT_ONLY_CODECS = frozenset({"SVQ1", "SVQ3", "QDM2", "QDMC", "rpza", "smc "})
 #: Codec 4ccs that ffmpeg/VLC transcode cleanly — access-copy conversion suffices, no VM needed.
-_FFMPEG_CODECS = frozenset({"cvid", "rle ", "jpeg", "mjpa", "mjpb"})
+#: The modern half matters as much as the legacy half: a work that ships H.264/AAC was reported as
+#: "unrecognized codec — human triage needed" at LOW confidence, because the table only listed the
+#: 1990s codecs the tool was written to worry about. A false alarm on the most common codecs there
+#: are costs a conservator's attention on every modern member of a bundle.
+_FFMPEG_CODECS = frozenset(
+    {
+        # 1990s QuickTime codecs a modern ffmpeg still decodes
+        "cvid",
+        "rle ",
+        "jpeg",
+        "mjpa",
+        "mjpb",
+        "raw ",
+        "8bps",
+        "cinepak",
+        # MPEG-4 / ISO-BMFF era video
+        "avc1",
+        "avc3",
+        "hvc1",
+        "hev1",
+        "mp4v",
+        "s263",
+        "h263",
+        # audio
+        "mp4a",
+        "samr",
+        ".mp3",
+        "ac-3",
+        "alac",
+        "sowt",
+        "twos",
+        "in24",
+        "lpcm",
+        "ulaw",
+        "alaw",
+    }
+)
 
 #: ISO-BMFF/MP4-family major brands (NOT the QuickTime runtime).
 _MP4_BRANDS = frozenset(
@@ -59,6 +101,13 @@ _MP4_BRANDS = frozenset(
 )
 #: The classic-QuickTime major brand.
 _QT_BRAND = "qt  "
+
+#: Top-level atom types a classic QuickTime data fork starts with — matched at byte 4 so a movie the
+#: Finder knew by its type code (``MooV``) and that carries no ``.mov`` suffix still reaches the tools.
+QT_ATOM_MAGIC = tuple((4, t) for t in (b"moov", b"mdat", b"wide", b"pnot"))
+#: Largest data fork copied to build a probe-able movie from a resource-fork ``moov`` (a u32 atom size
+#: must still describe the patched ``mdat``).
+_MAX_MERGE_BYTES = 1 << 30
 
 
 class _Budget:
@@ -171,6 +220,64 @@ def _walk_file(target: str) -> dict:
     return state
 
 
+def _is_sidecar(p: Path) -> bool:
+    """An AppleDouble ``._name`` sidecar inherits its movie's suffix but holds the resource fork and
+    FinderInfo, not atoms — ``mac_resource``'s member; read through ``fork_moov``, never walked."""
+    if not p.name.startswith("._"):
+        return False
+    try:
+        with p.open("rb") as fh:
+            return fh.read(4) == b"\x00\x05\x16\x07"
+    except OSError:
+        return False  # unreadable: the tool's own guarded read degrades it as before
+
+
+def fork_moov(target: str) -> bytes:
+    """The ``moov`` atom a classic-Mac movie keeps as a ``moov`` RESOURCE (in its AppleDouble ``._name``
+    sidecar) while the data fork holds only ``mdat`` — b"" when the data fork has its own ``moov``,
+    is no QuickTime atom stream, or no such resource exists. QuickTime wrote movies this way ("not
+    self-contained for other platforms"); the chunk offsets in that ``moov`` point into the data fork.
+    """
+    p = Path(target)
+    side = p.with_name("._" + p.name)
+    if not side.is_file():
+        return b""
+    with p.open("rb") as fh:
+        size = p.stat().st_size
+        top = [a for a, *_ in _iter_atoms(fh, 0, size, _Budget())]
+    if "moov" in top or (size and not {"mdat", "wide", "pnot", "free", "skip"} & set(top)):
+        return b""
+    for _id, body in resources(resource_fork(str(side)), "moov"):
+        if body[4:8] == b"moov":
+            return body
+    return b""
+
+
+@contextmanager
+def fork_movie(target: str) -> Iterator[str | None]:
+    """A temporary self-contained copy of a movie whose ``moov`` lives in its resource fork: the data
+    fork with a to-EOF (size 0) atom given its real size, then the ``moov`` appended — the offsets
+    stay valid because they count from the data fork's first byte. Yields ``None`` when there is
+    nothing to merge or the data fork is over the copy cap; the copy is removed on exit."""
+    moov = fork_moov(target)
+    size = Path(target).stat().st_size if moov else 0
+    if not moov or size > _MAX_MERGE_BYTES:
+        yield None
+        return
+    with tempfile.TemporaryDirectory(prefix="autopsy-qt-") as tmp:
+        out = Path(tmp) / "movie.mov"
+        with open(target, "rb") as src, out.open("w+b") as dst:
+            shutil.copyfileobj(src, dst)
+            for _a, hstart, _ps, end in list(_iter_atoms(dst, 0, size, _Budget())):
+                dst.seek(hstart)
+                if dst.read(4) == b"\0\0\0\0":
+                    dst.seek(hstart)
+                    dst.write(struct.pack(">I", end - hstart))
+            dst.seek(size)
+            dst.write(moov)
+        yield str(out)
+
+
 # ---------------------------------------------------------------------------
 # The tool.
 # ---------------------------------------------------------------------------
@@ -181,6 +288,8 @@ def _walk_file(target: str) -> dict:
     phases=(1, 3),
     handles_ext=(".mov", ".qt", ".qtl"),
     handles_mime=("video/quicktime",),
+    handles_magic=QT_ATOM_MAGIC,
+    handles_finder_type=("MooV",),
     description="QuickTime atom walk + stsd codec 4cc -> runtime-vs-transcode verdict.",
 )
 def quicktime(target: str, context: IntakeReport) -> list[Finding]:
@@ -190,7 +299,7 @@ def quicktime(target: str, context: IntakeReport) -> list[Finding]:
     parse failure degrades to a single ``note`` Finding.
     """
     p = Path(target)
-    if not p.is_file():
+    if not p.is_file() or _is_sidecar(p):
         return []
     try:
         if p.suffix.lower() == ".qtl":
@@ -238,6 +347,10 @@ def _analyze_mov(target: str) -> list[Finding]:
     name = Path(target).name
     state = _walk_file(target)
 
+    moov = b"" if "moov" in state["top_types"] else fork_moov(target)
+    if moov:
+        _walk(io.BytesIO(moov), 0, len(moov), _Budget(), state, depth=0)
+
     if not state["top_types"]:
         # Not even one atom header could be read — too short/garbage to be ISO-BMFF at all.
         return [_degraded_finding(target, name, "no valid QuickTime/ISO-BMFF atoms found")]
@@ -246,6 +359,8 @@ def _analyze_mov(target: str) -> list[Finding]:
         _container_finding(target, name, state["top_types"], state["ftyp_brand"]),
         _runtime_finding(target, name, state["codecs"]),
     ]
+    if moov:
+        findings.append(_fork_moov_finding(target, name, len(moov)))
     if state["special"]:
         findings.append(_qtvr_finding(target, name, state["special"]))
     return findings
@@ -331,6 +446,25 @@ def _runtime_finding(target: str, name: str, codecs: list[str]) -> Finding:
         evidence=f"stsd sample-description 4cc(s): {codec_label}",
         source_tool=_SRC,
         confidence=confidence,
+        target_path=target,
+    )
+
+
+def _fork_moov_finding(target: str, name: str, moov_bytes: int) -> Finding:
+    return Finding(
+        kind="packaging",
+        layer=Layer.GUEST,
+        summary=f"{name}: movie header (moov) lives only in the resource fork — a data-fork-only "
+        "copy (zip, web upload, plain cp) is a headerless mdat no player opens",
+        detail={
+            "from": name,
+            "moov_source": "resource fork",
+            "moov_bytes": moov_bytes,
+            "carrier_path": f"._{name}",
+        },
+        evidence="'moov' resource in the AppleDouble sidecar; no top-level moov atom in the data fork",
+        source_tool=_SRC,
+        confidence=Confidence.HIGH,
         target_path=target,
     )
 

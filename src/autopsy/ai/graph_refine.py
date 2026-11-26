@@ -27,7 +27,7 @@ import contextlib
 import logging
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -49,13 +49,15 @@ from autopsy.ai.investigate import (
 from autopsy.ai.pydanticai import _load_prompt
 from autopsy.config import Settings
 from autopsy.domain.model import IntakeReport, Workspace
+from autopsy.domain.own_records import is_own_record
 from autopsy.domain.runtime_graph import (
     EdgeRelation,
     GraphReconciliation,
     NodeRole,
     RunGraph,
 )
-from autopsy.domain.url_hygiene import clean_host, clean_url
+from autopsy.domain.url_hygiene import clean_host, clean_url, endpoint_host, hosts_named_in
+from autopsy.textutil import mask_personal_contacts
 
 if TYPE_CHECKING:  # type-only — the module loads framework-free
     from pydantic_ai import RunContext  # noqa: TID251
@@ -84,6 +86,40 @@ class GraphDeps:
     # the analyst actually mapped — both as (src, dst, relation) triples. Reconciled at pass end.
     seed_edges: set[tuple[str, str, str]] = field(default_factory=set)
     mapped_edges: set[tuple[str, str, str]] = field(default_factory=set)
+    named_hosts: dict[str, bool] = field(default_factory=dict)  # host -> the evidence names it
+
+
+def _host_named(deps: GraphDeps, host: str) -> bool:
+    """Whether a file of the evidence workspace (members + decompiled output, never autopsy's own
+    record) writes ``host`` — an endpoint nothing in the work names is a template or a guess (a
+    runtime's download host from the catalog), not an address the work reaches. Cached per host."""
+    if host not in deps.named_hosts:
+
+        def blobs() -> Iterator[bytes]:
+            for _, root in deps.roots:
+                for p in root.rglob("*"):
+                    if p.is_file() and not is_own_record(p):
+                        with contextlib.suppress(OSError), p.open("rb") as fh:
+                            yield fh.read(_MAX_GREP_FILE_BYTES)
+
+        deps.named_hosts[host] = bool(hosts_named_in(blobs(), [host]))
+    return deps.named_hosts[host]
+
+
+def _file_names_host(deps: GraphDeps, path: str, host: str) -> bool:
+    """Whether the workspace file ``path`` — or a sidecar folded into its node (an AppleDouble
+    ``._name`` resource fork holding the scripts) — writes ``host``."""
+    cid = _canonical_id(deps, path)
+    paths = [path, *(a for a, c in deps.graph.member_aliases().items() if c == cid)]
+
+    def blobs() -> Iterator[bytes]:
+        for p in paths:
+            f = _resolve_jailed(deps, p)
+            if f is not None and f.is_file():
+                with contextlib.suppress(OSError), f.open("rb") as fh:
+                    yield fh.read(_MAX_GREP_FILE_BYTES)
+
+    return bool(hosts_named_in(blobs(), [host]))
 
 
 def _gcheck(deps: GraphDeps, activity: str = "") -> None:
@@ -115,6 +151,8 @@ def _canonical_id(deps: GraphDeps, path: str) -> str | None:
     for i, (lbl, root) in enumerate(deps.roots):
         if resolved.is_relative_to(root):
             rel = resolved.relative_to(root).as_posix()
+            if i == 0:  # a sidecar folded into its data fork maps onto that node, not a new one
+                rel = deps.graph.member_aliases().get(rel, rel)
             return _scrub_text(rel if i == 0 else f"{lbl}:{rel}")
     return None
 
@@ -123,7 +161,7 @@ def _seed_from_deterministic(kb: IntakeReport) -> RunGraph:
     """A working copy of the deterministic graph with the synthetic ``__work__`` node + its edges
     dropped — the cartographer overlays real flow onto the entry/imports/member skeleton."""
     src = kb.run_graph or RunGraph()
-    graph = RunGraph()
+    graph = RunGraph(ungraphed=dict(src.ungraphed))
     for n in src.nodes:
         if n.id == "__work__":
             continue
@@ -133,6 +171,7 @@ def _seed_from_deterministic(kb: IntakeReport) -> RunGraph:
             node.important = n.important
             node.deep_read = n.deep_read
             node.rank = n.rank
+            node.digest = n.digest
     for e in src.edges:
         if e.src == "__work__" or e.dst == "__work__":
             continue
@@ -203,7 +242,7 @@ def _tree(deps: GraphDeps, limit: int = _MAX_TREE_PROMPT_LINES) -> str:
             if len(lines) >= limit:
                 lines.append("… (tree truncated — use list_tree)")
                 return "\n".join(lines)
-            if p.is_file():
+            if p.is_file() and not is_own_record(p):
                 lines.append(f"  {lbl}:{p.relative_to(root).as_posix()} ({p.stat().st_size}B)")
     return "\n".join(lines)
 
@@ -270,7 +309,7 @@ async def run_graph_refinement(
             for p in sorted(scope.rglob("*")):
                 if len(entries) >= cap:
                     return {"entries": entries, "truncated": True}
-                if p.is_file():
+                if p.is_file() and not is_own_record(p):
                     entries.append(f"{_rel_label(ctx.deps, p)} ({p.stat().st_size}B)")
         return {"entries": entries, "truncated": False}
 
@@ -288,7 +327,7 @@ async def run_graph_refinement(
             for p in sorted(root.rglob("*")):
                 if len(hits) >= cap:
                     return {"hits": hits, "truncated": True}
-                if not p.is_file() or p.stat().st_size > _MAX_GREP_FILE_BYTES:
+                if not p.is_file() or p.stat().st_size > _MAX_GREP_FILE_BYTES or is_own_record(p):
                     continue
                 try:
                     head = p.open("rb").read(2048)
@@ -299,7 +338,9 @@ async def run_graph_refinement(
                     continue
                 for i, line in enumerate(text.splitlines(), 1):
                     if rx.search(line):
-                        hits.append(f"{_rel_label(ctx.deps, p)}:{i}: {line.strip()[:200]}")
+                        hits.append(
+                            f"{_rel_label(ctx.deps, p)}:{i}: {mask_personal_contacts(line.strip()[:200])}"
+                        )
                         if len(hits) >= cap:
                             break
         return {"hits": hits, "truncated": False}
@@ -326,12 +367,18 @@ async def run_graph_refinement(
                     if size > cap:
                         break
                     out.append(entry)
-                return {"path": _rel_label(ctx.deps, f), "text": "\n".join(out)}
+                return {
+                    "path": _rel_label(ctx.deps, f),
+                    "text": mask_personal_contacts("\n".join(out)),
+                }
             raw = f.open("rb").read(cap)
         except OSError as exc:
             return {"error": str(exc)}
         strings = [s.decode("latin-1") for s in re.findall(rb"[\x20-\x7e]{5,}", raw)[:80]]
-        return {"path": _rel_label(ctx.deps, f), "strings": strings}
+        return {
+            "path": _rel_label(ctx.deps, f),
+            "strings": [mask_personal_contacts(x) for x in strings],
+        }
 
     # -- graph-authoring tools (grounded accretion into deps.graph) ----------
 
@@ -364,6 +411,13 @@ async def run_graph_refinement(
         if not ep or "." not in ep.split("//")[-1].split("/")[0]:  # must have a real dotted host
             ctx.deps.dropped.append(f"endpoint:{value}")
             return {"status": "dropped", "reason": f"not a valid endpoint: {value!r}"}
+        if not _host_named(ctx.deps, endpoint_host(ep)):
+            ctx.deps.dropped.append(f"endpoint:{value}")
+            return {
+                "status": "dropped",
+                "reason": f"no file of the work names {endpoint_host(ep)!r} — map only addresses "
+                "the work's own files or decompiled code write",
+            }
         detail: dict[str, object] = {"status": "likely-dead"}
         if purpose:
             detail["purpose"] = purpose[:200]
@@ -373,6 +427,16 @@ async def run_graph_refinement(
             net.important = True
         ctx.deps.grounded += 1
         src = _canonical_id(ctx.deps, reached_from) if reached_from else None
+        if src is not None and not _file_names_host(ctx.deps, reached_from, endpoint_host(ep)):
+            # a referrer that never writes the address is the model's guess: an edge from a
+            # source file would make the address "declared in the work's code" (a fetch)
+            ctx.deps.dropped.append(f"edge:{src}->{ep}")
+            return {
+                "status": "ok",
+                "endpoint": ep,
+                "note": f"{src} does not write {endpoint_host(ep)!r} — endpoint unlinked; "
+                "reached_from must be the file whose code or data holds the address",
+            }
         if src is not None:
             ctx.deps.graph.link(src, ep, EdgeRelation.CONNECTS, evidence=f"reached from {src}")
             ctx.deps.mapped_edges.add((src, ep, EdgeRelation.CONNECTS.value))
@@ -396,6 +460,18 @@ async def run_graph_refinement(
         if csrc is None or cdst is None:
             ctx.deps.dropped.append(f"flow:{src}->{dst}")
             return {"status": "dropped", "reason": "src or dst does not ground to a known node"}
+        target = ctx.deps.graph.get(cdst)
+        if (
+            rel is EdgeRelation.CONNECTS
+            and target is not None
+            and target.role is not NodeRole.NETWORK
+        ):
+            ctx.deps.dropped.append(f"flow:{src}->{dst}")
+            return {
+                "status": "dropped",
+                "reason": f"connects needs a network endpoint; {cdst} is a file of the work (a "
+                "cable link to another machine is hardware, recorded by the hardware readers)",
+            }
         ctx.deps.graph.link(csrc, cdst, rel, evidence=f"{rel.value} (analyst-traced)")
         ctx.deps.mapped_edges.add((csrc, cdst, rel.value))
         ctx.deps.grounded += 1

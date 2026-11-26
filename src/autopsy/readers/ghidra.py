@@ -20,6 +20,7 @@ node role; this adapter additionally refuses obvious system DLLs as defence-in-d
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import re
@@ -143,6 +144,80 @@ def refuse_reason(target: str) -> str | None:
     return None
 
 
+#: A bundled runtime's own folder layout: ``jre/bin``, ``jdk-17/lib``, a jlink ``runtime/bin``.
+_RUNTIME_LAYOUT = re.compile(r"(?:^|/)(?:jre|jdk[^/]*|runtime)/(?:bin|lib)(?:/|$)", re.IGNORECASE)
+#: Distinct binaries one VERSIONINFO vendor must sign before it reads as a bundled runtime.
+_VENDOR_MIN_FILES = 3
+
+
+def _vendor_of(f: Finding) -> str:
+    v = f.detail.get("version") if isinstance(f.detail, dict) else None
+    name = str(v.get("CompanyName") or "") if isinstance(v, dict) else ""
+    return " ".join(name.split()).casefold() if "todo" not in name.casefold() else ""
+
+
+def skip_reason(target: str, kb: IntakeReport) -> str | None:
+    """Why ``target`` is commodity and not worth a Ghidra analysis — ``None`` when it may be read.
+
+    The deterministic deep-read hands Ghidra every executable the graph ranks, and a bundled Java
+    or .NET runtime is dozens of them (one work: 33 JRE DLLs and launchers, 3 copies each, 300 s
+    apiece). Generic signals only, the work's own entry is never skipped:
+
+      * the same bytes (or name + version) occur in other works of the corpus (prevalence);
+      * the file sits in a subtree the scoping phase judged a bundled runtime / vendored library;
+      * a runtime's folder layout (``jre/bin``, ``jdk*/lib``, ``runtime/bin``);
+      * its VERSIONINFO vendor signs at least :data:`_VENDOR_MIN_FILES` binaries of the copy and
+        is not the (known) vendor of the work's own entry (a runtime ships as a family of one
+        vendor's DLLs).
+    """
+    from autopsy.domain.scoping import PREVALENCE_MIN_WORKS
+
+    path = target.replace("\\", "/")
+
+    def _is(rel: str) -> bool:
+        rel = rel.replace("\\", "/").strip("/")
+        return bool(rel) and (path == rel or path.endswith("/" + rel))
+
+    entry = kb.entry_point.path if kb.entry_point is not None else ""
+    if entry and _is(entry):
+        return None
+    if any(n >= PREVALENCE_MIN_WORKS and _is(m) for m, n in kb.member_prevalence.items()):
+        return f"commodity: the same file occurs in {PREVALENCE_MIN_WORKS}+ other works"
+    for sub in kb.opaque_subtrees:
+        root = sub.root.replace("\\", "/").strip("/")
+        if sub.opaque and root and ("/" + root + "/") in ("/" + path.lstrip("/")):
+            return f"commodity: inside the bundled {sub.kind or 'runtime'} subtree {root}/"
+    if _RUNTIME_LAYOUT.search(path):
+        return "commodity: inside a bundled runtime's folder layout (jre/bin, jdk/lib, runtime/bin)"
+    files: dict[str, set[str]] = {}
+    mine = ""
+    entry_vendor = ""
+    for f in kb.findings:
+        if f.kind != "toolchain" or not f.target_path or not (vendor := _vendor_of(f)):
+            continue
+        files.setdefault(vendor, set()).add(f.target_path)
+        if _is(f.target_path) or Path(f.target_path).name == Path(path).name:
+            mine = mine or vendor
+        if entry and Path(f.target_path).name == Path(entry).name:
+            entry_vendor = vendor
+    # only against a KNOWN entry vendor: with none, three binaries of the artist's own studio would
+    # read as a runtime family
+    if (
+        mine
+        and entry_vendor
+        and mine != entry_vendor
+        and len(files.get(mine, ())) >= _VENDOR_MIN_FILES
+    ):
+        return f"commodity: one of {len(files[mine])} binaries of the vendor {mine!r}"
+    return None
+
+
+class SidecarError(RuntimeError):
+    """The side-car ANSWERED, and the answer was an error (an MCP ``isError`` result, an import that
+    queued nothing). Distinct from unreachable: the message is the side-car's own, and it is the
+    reason the deep-read stops — immediately, not after the analysis poll runs out."""
+
+
 def _flag_note(target: str, reason: str) -> list[Finding]:
     """A single FLAGGED note when the deep-read can't run — the graceful-degradation path."""
     return [
@@ -217,25 +292,50 @@ class GhidraDeepReader:
                 "ghidra: no pyghidra-mcp side-car configured — %s deferred", Path(target).name
             )
             return _flag_note(target, "no pyghidra-mcp side-car configured")
-        refused = refuse_reason(target)
+        refused = refuse_reason(target) or skip_reason(target, kb)
         if refused:
             _log.info("ghidra deep-read REFUSED %s — %s", Path(target).name, refused)
             return _flag_note(target, f"refused: {refused}")
+        digest = _sha1(target)
+        if digest and (first := _BUDGET.read.get(digest)):
+            return _flag_note(
+                target,
+                f"byte-identical to {Path(first).name}, which Ghidra read (or tried) once in this "
+                "job; that result stands for this copy",
+            )
+        if _BUDGET.timeouts_in_a_row >= _MAX_CONSECUTIVE_TIMEOUTS:
+            return _flag_note(
+                target,
+                f"the side-car finished none of the last {_BUDGET.timeouts_in_a_row} analyses "
+                "(backlogged); the remaining binaries of this job are not queued",
+            )
+        if _BUDGET.left() <= 0:
+            return _flag_note(
+                target, f"the job's Ghidra time budget ({_JOB_BUDGET_S / 60:.0f} min) is used up"
+            )
+        if digest:
+            _BUDGET.read[digest] = target
         _log.info("ghidra deep-read START %s via %s", Path(target).name, self._mcp_url())
+        started = time.monotonic()
         try:
             findings = await self._decompile(target)
             # The typed decompile→causal channel: a `decompile` finding alone is invisible to the
             # causal pass, so the recovered tree would be written and never read.
             record_decompile_results(kb, findings)
-        except (
-            Exception
-        ) as exc:  # unreachable side-car / no client / tool error — DEGRADE, never crash
+        except SidecarError as exc:
+            _log.warning(
+                "ghidra deep-read FAILED for %s — side-car error: %s", Path(target).name, exc
+            )
+            return _flag_note(target, f"side-car error: {exc}")
+        except Exception as exc:  # unreachable side-car / no client — DEGRADE, never crash
             _log.warning(
                 "ghidra deep-read UNREACHABLE for %s (%s) — degrading to flagged note",
                 Path(target).name,
                 exc,
             )
             return _flag_note(target, f"side-car unreachable: {exc}")
+        finally:
+            _BUDGET.spent += time.monotonic() - started
         _log.info("ghidra deep-read END %s — %d finding(s)", Path(target).name, len(findings))
         return findings
 
@@ -264,8 +364,13 @@ class GhidraDeepReader:
             return _flag_note(target, "side-car analysis did not complete in time")
 
         findings: list[Finding] = []
-        imports = await self._call("list_imports", {"binary_name": name, "limit": _IMPORTS_LIMIT})
-        findings += _imports_to_findings(target, imports)
+        try:
+            imports = await self._call(
+                "list_imports", {"binary_name": name, "limit": _IMPORTS_LIMIT}
+            )
+            findings += _imports_to_findings(target, imports)
+        except SidecarError as exc:  # strings + pseudo-C below are still worth having
+            _log.warning("ghidra: list_imports failed for %s (%s)", Path(target).name, exc)
         findings += await self._harvest_strings(target, name)
         findings += await self._recover_pseudo_c(target, name)
         if not findings:
@@ -299,7 +404,8 @@ class GhidraDeepReader:
             return []
         if not functions:
             return []
-        functions = _rank_functions(functions)[:_MAX_FUNCTIONS]
+        order = {n: i for i, n in enumerate(_rank_functions(sorted({n for n, _ in functions})))}
+        functions = sorted(functions, key=lambda f: order[f[0]])[:_MAX_FUNCTIONS]
         try:
             source, decompiled = await self._pseudo_c(binary, functions)
         except Exception as exc:
@@ -320,7 +426,7 @@ class GhidraDeepReader:
         # Count with the SAME rule the ranking uses: a Ghidra address label (`Catch_00414c24`) is
         # not a symbol, and counting it as one made the summary claim 200 named functions for a
         # binary that has two.
-        named = sum(1 for f in functions if _has_real_symbol(f))
+        named = sum(1 for name, _ in functions if _has_real_symbol(name))
         return [
             Finding(
                 kind="decompile",
@@ -349,12 +455,13 @@ class GhidraDeepReader:
 
     async def _import_and_wait(self, target: str) -> str | None:
         """Import ``target`` into the side-car project and block until Ghidra has finished analysis +
-        string indexing -> the project's GENERATED binary id, or ``None`` if it never got there.
+        string indexing -> the project's GENERATED binary id, or ``None`` if the analysis overran
+        :data:`_ANALYSIS_TIMEOUT_S`.
 
         Shared by the native deep-read and the Amiga m68k path (:mod:`autopsy.readers.amiga`), which
-        must not re-implement the poll loop. Three ``None`` cases, all bounded: pyghidra-mcp refused
-        the file (no Ghidra loader advertises support), the analysis overran
-        :data:`_ANALYSIS_TIMEOUT_S`, or the project never listed it.
+        must not re-implement the poll loop. A side-car that ANSWERS with an error — the path is not
+        visible to it, no Ghidra loader claims the file — raises :class:`SidecarError` at once with
+        its own message; only a genuinely slow analysis waits out the deadline.
         """
         # Each MCP call uses its OWN short-lived streamable-HTTP session. Holding ONE session open
         # across Ghidra's (~tens-of-seconds) first-import analysis poll makes the idle streamable-HTTP
@@ -363,47 +470,69 @@ class GhidraDeepReader:
         import asyncio
 
         # IDEMPOTENT import: reuse a binary already imported + analysed (faster + avoids a re-import).
-        name = await self._project_binary_id(target, ready_only=True)
+        content_id = _content_id(target)
+        name = await self._project_binary_id(target, ready_only=True, content_id=content_id)
         if name is not None:
             _log.info("ghidra REUSE %s — already imported + analysed", Path(target).name)
             return name
+        if _BUDGET.timeouts_in_a_row >= _MAX_CONSECUTIVE_TIMEOUTS or _BUDGET.left() <= 0:
+            _log.info("ghidra SKIP %s — side-car backlogged or job budget spent", Path(target).name)
+            return None  # every caller (the Amiga reader too) stops queueing here
+        if (content_id or target) in _TIMED_OUT:  # overran once in this job: never wait again
+            _log.info("ghidra SKIP %s — analysis timed out earlier in this job", Path(target).name)
+            return None
+        timeout = _analysis_timeout(target)
         _log.info(
             "ghidra IMPORT %s — queuing analysis (up to %.0fs)",
             Path(target).name,
-            _ANALYSIS_TIMEOUT_S,
+            timeout,
         )
         queued = await self._call("import_binary", {"binary_path": target})
         # pyghidra-mcp SKIPS a file no Ghidra loader claims (a raw blob only ``BinaryLoader`` would
         # take) and says so in the result. Without this check the poll below burns the full
         # _ANALYSIS_TIMEOUT_S waiting for an import that was never queued. An unparseable result
         # leaves queued_count None, which falls through to the poll — the old, safe behaviour.
-        if _tool_json(queued).get("queued_count") == 0:
-            _log.warning(
-                "ghidra IMPORT REJECTED %s — no Ghidra loader supports this format",
-                Path(target).name,
+        result = _tool_json(queued)
+        if result.get("queued_count") == 0:
+            skipped = result.get("skipped")
+            reasons = (
+                [str(s.get("reason")) for s in skipped if isinstance(s, dict) and s.get("reason")]
+                if isinstance(skipped, list)
+                else []
             )
-            return None
+            raise SidecarError(
+                f"import not queued: {'; '.join(reasons) or result.get('message') or 'no reason given'}"
+            )
         # Bound on WALL-CLOCK elapsed, not cumulative sleep: each _project_binary_id poll is an MCP
         # round-trip that itself takes time, so summing _POLL_INTERVAL_S undercounts real elapsed and
         # a slow analysis overruns the budget. time.monotonic() measures the true deadline.
         start = time.monotonic()
         while True:
-            name = await self._project_binary_id(target, ready_only=True)
+            name = await self._project_binary_id(target, ready_only=True, content_id=content_id)
             waited = time.monotonic() - start
             if name is not None:
                 _log.info("ghidra ANALYSED %s after %.0fs (id %s)", Path(target).name, waited, name)
+                _BUDGET.timeouts_in_a_row = 0
                 return name
-            if waited >= _ANALYSIS_TIMEOUT_S:
+            if waited >= timeout:
                 _log.warning(
                     "ghidra TIMEOUT %s — analysis did not complete in %.0fs",
                     Path(target).name,
-                    _ANALYSIS_TIMEOUT_S,
+                    timeout,
                 )
+                _TIMED_OUT.add(content_id or target)
+                _BUDGET.slow.add(_size_class(target))
+                _BUDGET.timeouts_in_a_row += 1
                 return None
             await asyncio.sleep(_POLL_INTERVAL_S)
 
-    async def _function_names(self, binary: str) -> list[str]:
-        """Every function symbol Ghidra recovered, capped at :data:`_MAX_FUNCTIONS`.
+    async def _function_names(self, binary: str) -> list[tuple[str, str]]:
+        """Every function symbol Ghidra recovered as ``(name, ref)``, capped at :data:`_SYMBOL_LIMIT`.
+
+        ``ref`` is what ``decompile_function`` is asked for: the ADDRESS when the side-car gives one,
+        else the name. A name is not a key — C++ overloads and same-named methods of different
+        classes (``Bot`` six times, ``set_dir_0`` twice) come back "Ambiguous match" or "not found",
+        which on one Mach-O binary left 1 of 200 functions decompiled. An address is unique.
 
         ``search_symbols_by_name`` takes a case-insensitive REGEX; ``.`` matches any symbol, which is
         how the tool is asked for "all of them" (there is no bare list-functions tool). A stripped
@@ -415,13 +544,14 @@ class GhidraDeepReader:
             {"binary_name": binary, "query": ".", "functions_only": True, "limit": _SYMBOL_LIMIT},
         )
         symbols = _tool_json(res).get("symbols")
-        names: list[str] = []
+        names: list[tuple[str, str]] = []
         for sym in symbols if isinstance(symbols, list) else []:
             if isinstance(sym, dict) and isinstance(sym.get("name"), str) and sym["name"]:
-                names.append(sym["name"])
+                addr = sym.get("address")
+                names.append((sym["name"], addr if isinstance(addr, str) and addr else sym["name"]))
         return names[:_SYMBOL_LIMIT]
 
-    async def _pseudo_c(self, binary: str, functions: list[str]) -> tuple[str, int]:
+    async def _pseudo_c(self, binary: str, functions: list[tuple[str, str]]) -> tuple[str, int]:
         """Decompile ``functions`` in batches -> ``(concatenated pseudo-C, functions recovered)``.
 
         Three independent bounds, because this is the step that can run away: a per-function budget
@@ -433,32 +563,37 @@ class GhidraDeepReader:
         total = 0
         recovered = 0
         started = time.monotonic()
+        limit = min(_DECOMPILE_BUDGET_S, _BUDGET.left())  # never past the job's Ghidra budget
         for i in range(0, len(functions), _BATCH):
-            if time.monotonic() - started >= _DECOMPILE_BUDGET_S or total >= _MAX_SOURCE_CHARS:
+            if time.monotonic() - started >= limit or total >= _MAX_SOURCE_CHARS:
                 _log.warning(
-                    "amiga: decompile budget reached after %d/%d function(s)",
+                    "ghidra: decompile budget reached after %d/%d function(s)",
                     recovered,
                     len(functions),
                 )
                 break
             batch = functions[i : i + _BATCH]
+            # An address query comes back named `<name>-<address>`; map it to the bare name.
+            label = {ref: name for name, ref in batch}
             try:
                 res = await self._call(
                     "decompile_function",
                     {
                         "binary_name": binary,
-                        "name_or_address": batch,
+                        "name_or_address": [ref for _, ref in batch],
                         "timeout_sec": _FUNC_TIMEOUT_S,
                     },
                 )
             except Exception as exc:  # one bad batch never sinks the harvest
-                _log.debug("amiga: decompile batch %r failed (%s) — skipping", batch[:1], exc)
+                _log.debug("ghidra: decompile batch %r failed (%s) — skipping", batch[:1], exc)
                 continue
             for row in _tool_rows(res):
                 code = row.get("code")
                 if not isinstance(code, str) or not code.strip():
                     continue  # a per-function error arrives as an empty body + an 'error' field
-                chunks.append(annotate_pseudo_c(code.rstrip(), str(row.get("name") or "")))
+                row_name = str(row.get("name") or "")
+                name = label.get(row_name) or label.get(row_name.rsplit("-", 1)[-1], row_name)
+                chunks.append(annotate_pseudo_c(code.rstrip(), name))
                 total += len(code)
                 recovered += 1
         return "\n\n".join(chunks) + ("\n" if chunks else ""), recovered
@@ -498,15 +633,30 @@ class GhidraDeepReader:
                 ClientSession(read, write) as session,
             ):
                 await session.initialize()
-                return await session.call_tool(tool, args)
+                res = await session.call_tool(tool, args)
+            # A tool that raised server-side (file not visible, binary not found) comes back as a
+            # NORMAL result with ``isError`` set and the exception text as content. Read as JSON it is
+            # just ``{}`` — which is how an invisible path used to look like a slow analysis.
+            if getattr(res, "isError", False):
+                raise SidecarError(f"{tool}: {_tool_text(res).strip()[:500] or 'error, no text'}")
+            return res
 
         # Bound the WHOLE round-trip (connect + initialize + call): a hang anywhere in here must not
         # wedge the deep-read. On timeout wait_for cancels ``_do``, unwinding the ``async with`` so
         # the transport is torn down; the TimeoutError degrades to a flagged note in the caller.
         return await asyncio.wait_for(_do(), timeout=_CALL_TIMEOUT_S)
 
-    async def _project_binary_id(self, target: str, *, ready_only: bool) -> str | None:
-        """The GENERATED id of ``target`` in the project (matched by ``file_path``), if present.
+    async def _project_binary_id(
+        self, target: str, *, ready_only: bool, content_id: str | None = None
+    ) -> str | None:
+        """The GENERATED id of ``target`` in the project, if present.
+
+        Matched by ``file_path`` OR by the side-car's own content id (:func:`_content_id`). The
+        content match is the one that matters on every run after the first: pyghidra-mcp keys a
+        program on ``<basename>-<sha1 prefix>``, so the same bytes imported from a NEW job path reopen
+        the existing program — whose ``file_path`` stays the FIRST job's path. Matching on the path
+        alone, every re-run of a work waited out the full analysis deadline for a program that had
+        been analysed days earlier.
 
         ``import_binary`` is async: the binary first appears with ``analysis_complete``/
         ``strings_indexed`` false (``list_imports``/``search_strings`` error until both are true), so
@@ -517,12 +667,13 @@ class GhidraDeepReader:
         for prog in programs if isinstance(programs, list) else []:
             if not isinstance(prog, dict):
                 continue
-            if not _same_binary(str(prog.get("file_path", "")), target):
+            name = str(prog.get("name") or "")
+            same_content = content_id is not None and name.rsplit("/", 1)[-1] == content_id
+            if not (same_content or _same_binary(str(prog.get("file_path", "")), target)):
                 continue
             if ready_only and not (prog.get("analysis_complete") and prog.get("strings_indexed")):
                 continue
-            name = prog.get("name")
-            return str(name) if name else None
+            return name or None
         return None
 
     async def _harvest_strings(self, target: str, name: str) -> list[Finding]:
@@ -577,6 +728,59 @@ _STRING_QUERIES: tuple[str, ...] = (
 )
 #: How long to wait for Ghidra's analysis + string index before degrading to a flagged note.
 _ANALYSIS_TIMEOUT_S = 300.0
+#: The wait for a file of a type and size class that has already overrun once in this job. The
+#: side-car analyses one import at a time, and a timed-out import keeps running there, so the next
+#: similar file mostly waits behind it: measured on one work, 33 x 300 s in a row, small DLLs included.
+_LOWERED_TIMEOUT_S = 60.0
+#: Wall-clock budget for ALL Ghidra work of one job (every analysis wait + decompile, whichever
+#: phase or tool asks). Past it every further binary gets a flagged note at once.
+_JOB_BUDGET_S = 20 * 60.0
+#: Consecutive timeouts after which the side-car counts as backlogged for the rest of the job.
+_MAX_CONSECUTIVE_TIMEOUTS = 3
+#: Binaries (content id) whose analysis overran :data:`_ANALYSIS_TIMEOUT_S` in this process (one
+#: job). Without it every later deep-read of the same file re-queued it and waited the full budget
+#: again: bench, one .jnilib, 12 x 300 s.
+_TIMED_OUT: set[str] = set()
+
+
+class _JobBudget:
+    """Per-process (= per-job) Ghidra accounting: time spent, slow file classes, the run of
+    consecutive timeouts, and which contents were already read (by sha1 -> the path read)."""
+
+    def __init__(self) -> None:
+        self.spent = 0.0
+        self.slow: set[tuple[str, int]] = set()
+        self.timeouts_in_a_row = 0
+        self.read: dict[str, str] = {}
+
+    def left(self) -> float:
+        return _JOB_BUDGET_S - self.spent
+
+
+_BUDGET = _JobBudget()
+
+
+def _reset_job_state() -> None:
+    """A fresh job (tests; the runner starts one process per job)."""
+    global _BUDGET
+    _TIMED_OUT.clear()
+    _BUDGET = _JobBudget()
+
+
+def _size_class(target: str) -> tuple[str, int]:
+    """(suffix, power-of-two size bucket): what "a similar file" means for the lowered timeout."""
+    try:
+        size = os.path.getsize(target)
+    except OSError:
+        size = 0
+    return Path(target).suffix.lower(), max(size, 1).bit_length()
+
+
+def _analysis_timeout(target: str) -> float:
+    full = _LOWERED_TIMEOUT_S if _size_class(target) in _BUDGET.slow else _ANALYSIS_TIMEOUT_S
+    return max(0.0, min(full, _BUDGET.left()))
+
+
 _POLL_INTERVAL_S = 2.0
 #: Hard bound on ANY single MCP round-trip (connect + initialize + call). The analysis poll loop's
 #: 300s deadline only governs the sleep BETWEEN polls — without this, one wedged ``call_tool`` (dead
@@ -759,6 +963,29 @@ def _tool_rows(result: object) -> list[dict[str, object]]:
     return rows
 
 
+def _content_id(target: str) -> str | None:
+    """pyghidra-mcp's program id for ``target``: ``<basename>-<first 6 hex of sha1(bytes)>``.
+
+    The side-car's ``PyGhidraContext._gen_unique_bin_name`` — mirrored, not imported, because it
+    lives in the side-car. Different bytes under the same basename get different ids, so this never
+    aliases two members; ``None`` when the file is not readable here (path match only, as before).
+    """
+    digest = _sha1(target)
+    return f"{Path(target).name}-{digest[:6]}" if digest else None
+
+
+def _sha1(target: str) -> str | None:
+    """sha1 of ``target``'s bytes, ``None`` when it is not readable here."""
+    sha1 = hashlib.sha1()
+    try:
+        with open(target, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 16), b""):
+                sha1.update(chunk)
+    except OSError:
+        return None
+    return sha1.hexdigest()
+
+
 def _same_binary(file_path: str, target: str) -> bool:
     """Whether a project entry's ``file_path`` is the binary we imported — keyed on the FULL path, never
     the basename: two different members with the same basename (``a/setup.exe`` vs ``b/setup.exe``) must
@@ -868,4 +1095,10 @@ def build_deep_reader(settings: Settings) -> GhidraDeepReader | NullDeepReader:
     return NullDeepReader()
 
 
-__all__ = ["GhidraDeepReader", "NullDeepReader", "build_deep_reader", "refuse_reason"]
+__all__ = [
+    "GhidraDeepReader",
+    "NullDeepReader",
+    "SidecarError",
+    "build_deep_reader",
+    "refuse_reason",
+]

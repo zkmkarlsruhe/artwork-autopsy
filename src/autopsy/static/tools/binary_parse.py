@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 from pathlib import Path
 
+from autopsy.domain.macho import macho_kind
 from autopsy.domain.model import (
     Confidence,
     Finding,
@@ -31,16 +32,34 @@ from autopsy.domain.model import (
     Layer,
 )
 from autopsy.static.registry import register_tool
+from autopsy.static.tools._capped_read import read_capped
+
+#: Bytes ``_classify`` needs to recognise a container — a FAT Mach-O needs its ``nfat_arch`` word
+#: (bytes 4-8) to tell it from a Java class with the same 0xCAFEBABE magic.
+_MAGIC_BYTES = 8
 
 _PE_MAGIC = b"MZ"
 _ELF_MAGIC = b"\x7fELF"
+#: Content-dispatch prefixes: a Mac OS X bundle executable (Contents/MacOS/<name>) has no extension.
+#: The FAT prefixes also match Java classes; ``_classify`` (``macho_kind``) rejects those.
 _MACHO_MAGICS = (
     b"\xfe\xed\xfa\xce",  # 32-bit BE
     b"\xfe\xed\xfa\xcf",  # 64-bit BE
     b"\xce\xfa\xed\xfe",  # 32-bit LE
     b"\xcf\xfa\xed\xfe",  # 64-bit LE
     b"\xca\xfe\xba\xbe",  # fat/universal
+    b"\xca\xfe\xba\xbf",  # fat/universal, 64-bit offsets
 )
+
+#: Mach-O ``cputype`` (LIEF enum name) → the arch label the readers share (mac_resource says ``ppc``).
+_MACHO_CPU = {
+    "POWERPC": "ppc",
+    "POWERPC64": "ppc64",
+    "X86": "i386",
+    "X86_64": "x86_64",
+    "ARM": "arm",
+    "ARM64": "arm64",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -196,21 +215,71 @@ def _parse_pe(path: Path, rel: str) -> list[Finding]:
 # ---------------------------------------------------------------------------
 
 
-def _parse_with_lief(path: Path, rel: str) -> list[Finding]:
+def _elf_is_shared(binary: object) -> bool:
+    """Whether an ELF is a shared object rather than a program. Read off the header by NAME so a
+    LIEF version bump that renames the enum path degrades to False instead of raising."""
+    header = getattr(binary, "header", None)
+    return "DYN" in str(getattr(header, "file_type", "")).upper()
+
+
+def _version(raw: object) -> str | None:
+    """LIEF's ``[major, minor, patch]`` → ``'10.4'`` (``None`` for an absent/zero version)."""
+    parts = [int(x) for x in raw] if isinstance(raw, list) else []
+    if not any(parts):
+        return None
+    while len(parts) > 2 and parts[-1] == 0:
+        parts.pop()
+    return ".".join(str(x) for x in parts)
+
+
+def _macho_slices(fat: object) -> list[dict[str, object]]:
+    """One row per architecture slice: cpu, Mach-O file type, and the minimum OS its load commands
+    declare (LC_VERSION_MIN_MACOSX, else LC_BUILD_VERSION ``minos``). The CPU alone never fixes the OS
+    (a ppc slice is OS X 10.0-10.5, not Mac OS 9), so the minimum is reported per slice."""
+    rows: list[dict[str, object]] = []
+    for b in fat:  # type: ignore[attr-defined]
+        cpu = str(b.header.cpu_type).rsplit(".", 1)[-1]
+        min_os = None
+        if b.has_version_min:
+            min_os = _version(b.version_min.version)
+        elif b.has_build_version:
+            min_os = _version(b.build_version.minos)
+        rows.append(
+            {
+                "cpu": _MACHO_CPU.get(cpu, cpu.lower()),
+                "file_type": str(b.header.file_type).rsplit(".", 1)[-1].lower(),
+                "min_os": min_os,
+            }
+        )
+    return rows
+
+
+def _parse_with_lief(path: Path, rel: str, fmt_hint: str = "") -> list[Finding]:
     """Linked libraries + imported/exported symbols via LIEF (ELF/Mach-O), parse-only."""
     try:
         import lief  # optional dependency
     except ImportError:
         return []
+    slices: list[dict[str, object]] = []
     try:
-        binary = lief.parse(str(path))
+        if fmt_hint == "macho":
+            # MachO.parse keeps EVERY slice of a universal binary; lief.parse would pick one.
+            fat = lief.MachO.parse(str(path))
+            binary = fat.at(0) if fat is not None and fat.size else None
+            slices = _macho_slices(fat) if binary is not None else []
+        else:
+            binary = lief.parse(str(path))
     except Exception:  # LIEF raises a variety of parse errors
         return []
     if binary is None:
         return []
 
     # DT_NEEDED sonames (ELF) / linked dylibs (Mach-O) — the dependency closure.
-    libraries = list(getattr(binary, "libraries", []) or [])
+    # A Mach-O library is a LOAD_DYLIB command whose str() is the whole multi-line command dump;
+    # its ``name`` is the install path (an ELF library is already the soname string).
+    libraries = [
+        getattr(lib, "name", None) or str(lib) for lib in getattr(binary, "libraries", []) or []
+    ]
     fmt = type(binary).__module__.split(".")[-1].lower() or "binary"
 
     findings: list[Finding] = []
@@ -231,6 +300,54 @@ def _parse_with_lief(path: Path, rel: str) -> list[Finding]:
                 target_path=rel,
             )
         )
+
+    # The same identity row the PE branch emits, so the bundle portrait (and anything else keyed on
+    # `toolchain`) can see a Mach-O / ELF executable at all. Without it a Mac work is INVISIBLE to
+    # the orientation judge: the portrait finds no executables, the "single/clear entry" gate fires,
+    # and the judgment that was proven on a Mac+Windows bundle never runs. There is no VERSIONINFO
+    # off Windows — the identity signals here are the format, the size, and whether it is a loadable
+    # library rather than a program.
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = None
+    is_lib = fmt == "elf" and _elf_is_shared(binary)
+    detail: dict[str, object] = {}
+    if fmt == "macho":
+        is_lib = bool(getattr(binary, "has_dylib_id", False)) or path.suffix.lower() in (
+            ".dylib",
+            ".so",
+        )
+        # The host chapter's ``arch`` (every slice) + the per-slice minimum OS the base-VM pick reads.
+        detail = {
+            "path": str(
+                path
+            ),  # member path: the bundle manifest + the entry match on it, not the name
+            "arch": "/".join(dict.fromkeys(str(s["cpu"]) for s in slices)),
+            "slices": slices,
+            "file_type": slices[0]["file_type"] if slices else None,
+        }
+    findings.append(
+        Finding(
+            kind="toolchain",
+            layer=Layer.GUEST,
+            summary=f"{rel}: {fmt.upper()} binary",
+            detail={
+                "from": rel,
+                "format": fmt,
+                "size": size,
+                "is_dll": is_lib,  # same key the PE branch uses — one shape for every format
+                "is_dotnet": False,
+                "subsystem": None,  # a Windows-only notion
+                "version": {},  # VERSIONINFO is Windows-only; identity comes from the tree here
+                **detail,
+            },
+            evidence=f"LIEF {fmt} header (library={is_lib}, {size} bytes)",
+            source_tool="lief",
+            confidence=Confidence.HIGH,
+            target_path=rel,
+        )
+    )
 
     imported = [getattr(sym, "name", "") for sym in getattr(binary, "imported_functions", []) or []]
     imported = [n for n in imported if n]
@@ -263,16 +380,20 @@ def _parse_with_lief(path: Path, rel: str) -> list[Finding]:
 
 
 def _classify(path: Path) -> str | None:
-    """Recognise the binary format from magic bytes (cheap, no parse)."""
+    """Recognise the binary format from magic bytes (cheap, no parse).
+
+    Reads exactly ``_MAGIC_BYTES``, not the file: this runs on every ``.bin``/``.exe``-shaped member
+    of an untrusted bundle, and slurping a multi-GB one to look at four bytes is how the runner OOMs.
+    """
     try:
-        head = path.read_bytes()[:4]
+        head = read_capped(path, _MAGIC_BYTES)
     except OSError:
         return None
     if head[:2] == _PE_MAGIC:
         return "pe"
     if head[:4] == _ELF_MAGIC:
         return "elf"
-    if head in _MACHO_MAGICS:
+    if macho_kind(head):
         return "macho"
     return None
 
@@ -280,7 +401,8 @@ def _classify(path: Path) -> str | None:
 @register_tool(
     name="binary_parse",
     phases=(1, 3),
-    handles_ext=(".exe", ".dll", ".so", ".dylib", ".ocx", ".sys", ".bin"),
+    handles_ext=(".exe", ".dll", ".so", ".dylib", ".ocx", ".sys", ".bin", ".scr"),
+    handles_magic=_MACHO_MAGICS,
     description="Parse-only PE/ELF/Mach-O inspection: imports/exports/libs/toolchain hints.",
 )
 def binary_parse(target: str, context: IntakeReport) -> list[Finding]:
@@ -296,5 +418,5 @@ def binary_parse(target: str, context: IntakeReport) -> list[Finding]:
     if fmt == "pe":
         return _parse_pe(path, path.name)
     if fmt in ("elf", "macho"):
-        return _parse_with_lief(path, path.name)
+        return _parse_with_lief(path, path.name, fmt)
     return []

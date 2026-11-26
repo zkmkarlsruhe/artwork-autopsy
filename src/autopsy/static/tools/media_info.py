@@ -16,11 +16,13 @@ DEGRADES to a ``tool-missing`` finding when neither is present. Media is PARSED,
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
 from autopsy.static.registry import register_tool
+from autopsy.static.tools.quicktime import fork_movie
 
 _MEDIAINFO = "mediainfo"
 _FFPROBE = "ffprobe"
@@ -37,6 +39,9 @@ def _run_mediainfo(target: str) -> list[dict[str, object]]:
             text=True,
             check=False,
             timeout=_TOOL_TIMEOUT_S,
+            # mediainfo decodes the path through the process locale: under C or a locale the host
+            # lacks it cannot open a non-ASCII name (a Mac '•' in a file name) and reports nothing.
+            env={**os.environ, "LC_ALL": "C.UTF-8"},
         )
     except (subprocess.TimeoutExpired, UnicodeDecodeError):
         # A malformed media file can hang mediainfo or emit non-UTF-8 — degrade to
@@ -150,6 +155,18 @@ def media_info(target: str, context: IntakeReport) -> list[Finding]:
         ]
 
     tracks, backend = _probe(target)
+    via_fork = False
+    if not any(t.get("track_type") not in (None, "General") for t in tracks):
+        # A classic-Mac movie whose moov is a resource-fork resource probes as an empty/broken file
+        # from its data fork alone: probe the merged copy instead, findings stay on the member.
+        with fork_movie(target) as movie:
+            if movie is not None:
+                tracks, backend = _probe(movie)
+                via_fork = True
+    # A file the prober does not recognise still comes back as one ``General`` track with no codec
+    # and no container: "codec=None container=None" for every PICT and text on a disc, which is no
+    # fact at all — and was 3,000 findings of one, crowding real track facts out of the budget.
+    tracks = [t for t in tracks if t.get("codec") or t.get("container")]
     if not tracks:
         return []
 
@@ -167,7 +184,8 @@ def media_info(target: str, context: IntakeReport) -> list[Finding]:
                 kind="media",
                 layer=Layer.GUEST,
                 summary=f"{ttype} track: codec={codec} container={track.get('container')}",
-                detail={k: v for k, v in track.items() if v is not None},
+                detail={k: v for k, v in track.items() if v is not None}
+                | ({"moov_source": "resource fork"} if via_fork else {}),
                 evidence=f"{backend} track ({ttype})",
                 source_tool=source_tool,
                 target_path=target,

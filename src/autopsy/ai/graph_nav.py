@@ -27,9 +27,11 @@ import re
 from pathlib import Path
 from typing import Any
 
+from autopsy.ai.throttle import SYNC_LIMITER
 from autopsy.ai.tiers import Capability, alias_for
 from autopsy.config import Settings
 from autopsy.domain.model import IntakeReport
+from autopsy.domain.own_records import is_own_record
 from autopsy.domain.runtime_graph import NodeRole, RunGraph
 
 _log = logging.getLogger(__name__)
@@ -115,7 +117,7 @@ def _member_file(workspace: Path, node_id: str) -> Path | None:
     if direct.is_file():
         return direct
     base = Path(node_id).name
-    return next((p for p in root.rglob(base) if p.is_file()), None)
+    return next((p for p in root.rglob(base) if p.is_file() and not is_own_record(p)), None)
 
 
 def graph_accessors(graph: RunGraph, cands: list[dict]) -> dict[str, Any]:
@@ -127,6 +129,9 @@ def graph_accessors(graph: RunGraph, cands: list[dict]) -> dict[str, Any]:
     tools — one graph-navigation vocabulary, defined once (agentic-investigation-design.md §4).
     """
     by_id = {n.id: n for n in graph.nodes}
+    by_id.update(
+        {a: by_id[i] for a, i in graph.member_aliases().items() if a not in by_id and i in by_id}
+    )
     out_e: dict[str, list] = {}
     in_e: dict[str, list] = {}
     for e in graph.edges:
@@ -153,6 +158,7 @@ def graph_accessors(graph: RunGraph, cands: list[dict]) -> dict[str, Any]:
         return _brief(n) if n else {"error": "no such node"}
 
     def neighbors(id, direction="both", limit=25, **_):
+        id = by_id[id].id if id in by_id else id  # a folded member's edges are its node's
         res = []
         if direction in ("out", "both"):
             res += [
@@ -313,17 +319,17 @@ def identify(
     graph = kb.run_graph
     if graph is None or not graph.nodes:
         return None
-    try:
-        from openai import OpenAI  # reason-layer framework import
-    except ImportError:
-        return None
+    from autopsy.ai.judge import shared_sync_client
+
     ws = Path(workspace)
     cands = score_entry_candidates(graph)
     reg, schema = _tools(graph, ws, cands)
     node_ids = {n.id for n in graph.nodes}
     mdl = model or alias_for(Capability.NAVIGATE, settings.llm)
     try:
-        client = OpenAI(base_url=settings.llm.base_url, api_key=settings.llm.api_key)
+        client = shared_sync_client(settings)
+        if client is None:
+            return None
         msgs: list[dict[str, Any]] = [
             {"role": "system", "content": _SYSTEM},
             {
@@ -336,14 +342,15 @@ def identify(
         verdict, steps = None, 0
         for _ in range(_STEP_BUDGET):
             steps += 1
-            r = client.chat.completions.create(  # type: ignore[call-overload]  # messages/tools are dicts (openai accepts at runtime)
-                model=mdl,
-                messages=msgs,
-                tools=tools,
-                tool_choice="auto",
-                temperature=0,
-                max_tokens=1200,
-            )
+            with SYNC_LIMITER.slot():
+                r = client.chat.completions.create(  # type: ignore[call-overload]  # messages/tools are dicts (openai accepts at runtime)
+                    model=mdl,
+                    messages=msgs,
+                    tools=tools,
+                    tool_choice="auto",
+                    temperature=0,
+                    max_tokens=1200,
+                )
             m = r.choices[0].message
             msgs.append(m.model_dump(exclude_none=True))
             if not m.tool_calls:
@@ -366,6 +373,7 @@ def identify(
             if stop:
                 break
     except Exception as exc:  # gateway/transport/loop failure → degrade, keep deterministic verdict
+        SYNC_LIMITER.note(exc)  # a 429 here squeezes the shared sync brake too
         _log.warning("graph_nav.identify failed (%s) — keeping deterministic verdict", exc)
         return None
     if verdict is None:

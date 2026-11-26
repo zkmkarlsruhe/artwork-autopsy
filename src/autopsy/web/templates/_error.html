@@ -1,9 +1,10 @@
-{# Unknown / lost / rejected job fragment. #}
+{# Unknown / lost / rejected job, or a refused upload. #}
 <div class="live error">
   {% if message %}
-  <p class="phase">Job <code>{{ job_id }}</code>: {{ message }}</p>
+  <p class="phase">{% if job_id %}Job <code>{{ job_id }}</code>: {% endif %}{{ message }}</p>
   {% else %}
   <p class="phase">Job <code>{{ job_id }}</code> is unknown — it may have expired.</p>
-  <p class="muted">Drop the archive again to re-run the analysis.</p>
+  <p class="muted">Upload the .zip again to re-run the analysis.</p>
   {% endif %}
+  <p><a href="/">all analyses / new upload</a></p>
 </div>

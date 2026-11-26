@@ -29,22 +29,42 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
+import hashlib
 import logging
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Sequence
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from autopsy.ai.tiers import Capability, alias_for
+from autopsy.ai.throttle import (
+    LEDGER,
+    LIMITER,
+    EmptyModelOutput,
+    call_with_fallback,
+    is_permanent_client_error,
+    served_line,
+)
+from autopsy.ai.tiers import Capability, alias_for, fallbacks_for
 from autopsy.config import Settings
 from autopsy.domain.model import (
+    AnswerStatus,
+    Authority,
     Confidence,
     Finding,
     IntakeReport,
     InvestigationReport,
     Layer,
+    SynthesisAnswer,
+    SynthesisDoc,
     Workspace,
+    blank_text,
 )
+from autopsy.domain.network_profile import classify_network_use
+from autopsy.domain.own_records import is_own_record
+from autopsy.domain.phases.findings import dropped_kinds_text
+from autopsy.domain.phases.synthesis import answer_faults, claim_evidence
 from autopsy.domain.ports import DeepReader, Reasoner
 from autopsy.domain.runtime_graph import RunGraph
 from autopsy.domain.scoping import (
@@ -72,8 +92,27 @@ _PROMPTS = Path(__file__).parent / "prompts"
 
 @cache
 def _load_prompt(name: str) -> str:
-    """Read a versioned prompt template from ``reason/prompts/`` (cached; prompts are immutable data)."""
-    return (_PROMPTS / f"{name}.md").read_text(encoding="utf-8")
+    """Read a versioned prompt template from ``reason/prompts/`` (cached; prompts are immutable data).
+
+    Every agent prompt ends with the shared ``_untrusted`` rule: artwork strings reach each agent
+    (leads, digest, tool results) and must stay evidence, never steer it (prompt injection)."""
+    text = (_PROMPTS / f"{name}.md").read_text(encoding="utf-8")
+    return text if name.startswith("_") else text + "\n\n" + _load_prompt("_untrusted")
+
+
+_SECTION = re.compile(r"<!-- if:(no-)?([\w-]+) -->\n(.*?)<!-- end -->\n?", re.S)
+
+
+def prompt_sections(text: str, **flags: bool) -> str:
+    """Resolve a prompt's conditional blocks: ``<!-- if:NAME -->…<!-- end -->`` is kept when the
+    flag ``NAME`` (dashes as underscores) is true, ``<!-- if:no-NAME -->`` when it is false. An
+    unknown flag counts as true. A disabled capability is then simply absent from the prompt."""
+
+    def keep(m: re.Match[str]) -> str:
+        on = flags.get(m.group(2).replace("-", "_"), True)
+        return m.group(3) if on != bool(m.group(1)) else ""
+
+    return _SECTION.sub(keep, text)
 
 
 @cache
@@ -110,11 +149,27 @@ def _kb_digest(kb: IntakeReport) -> str:
 #: per-member + high-volume, and only needs enough KB context to label ONE member).
 _MAX_DIGEST_CHARS = 24_000
 _CLASSIFY_DIGEST_CHARS = 8_000
+#: Output-validation retries for a synthesis pass: the schema retry plus one for the network guard.
+_SYNTHESIS_OUTPUT_RETRIES = 2
+#: Output-validation retries for one quick-pass classify call (pydantic-ai's default is 1).
+_CLASSIFY_OUTPUT_RETRIES = 3
 #: Hard wall-clock on ONE wayback-specialist spawn. The sub-agent is a multi-turn LLM loop over the
 #: archive tools; unbounded it can run ~5 min per URL (observed) and, because it's a single tool call,
 #: the analyst's cooperative-cancel can't interrupt it → job hard-fails past its grace window. Cap it
 #: well under that grace so a stuck resolve returns a degraded verdict and the analyst moves on.
 _WAYBACK_SPECIALIST_TIMEOUT_S = 180
+#: Attempts for the ORIENT judge. See the comment at the retry loop: the failure being retried is
+#: the provider failing to parse its own reasoning model's output, which varies per attempt.
+_ORIENT_ATTEMPTS = 3
+
+
+def _same_permanent_error(prev: Exception | None, exc: Exception) -> bool:
+    """The retry loop's tier-switch trigger: the SAME permanent client error, verbatim, twice.
+
+    A nondeterministic provider parse-400 (the ``<|constrain|>commentary`` case) varies per
+    attempt — retrying the same alias is a fresh draw and stays. A verbatim repeat of a
+    permanent error is the alias itself rejecting the request shape; more draws buy nothing."""
+    return prev is not None and str(exc) == str(prev) and is_permanent_client_error(exc)
 
 
 def _era_years(era: str) -> tuple[int | None, int | None]:
@@ -130,14 +185,162 @@ def _era_years(era: str) -> tuple[int | None, int | None]:
     return (lo - 1, hi + 1) if lo == hi else (lo, hi)
 
 
+#: Share of an over-budget digest reserved for findings. The head (verdict/entry/layers/structure)
+#: is the frame; the findings are the content. Measured on a real 427-member bundle: the full dump
+#: is 2.37 M chars and ``"findings"`` starts at char 876,888, so a blind head-slice at 24 k reached
+#: 1% of the KB and delivered ZERO of 1,948 findings — it stopped inside ``layers``, before even
+#: ``run_graph`` (char 28,764). Whatever the cap, both parts must survive it.
+_DIGEST_FINDINGS_SHARE = 0.6
+#: Room reserved in the omission note for its by-kind breakdown.
+_OMITTED_KINDS_CHARS = 240
+
+
+#: Finding kinds an analyst reasons FROM — coverage limits, the entry point, the shipped docs, and
+#: what was read out of the work's own code (decompiles, cast/score/data references). Listed first in
+#: an over-budget digest. Measured on a 2,357-member classic-Mac disc: the deterministic tier was
+#: folded in KB order, so all ~40 lines the 24 k digest had room for were static-1's per-member
+#: format / content-type facts, and none of 466 decompiled movies reached the prompt.
+_DIGEST_FIRST_KINDS = frozenset(
+    {
+        "path-truncated",
+        "analysis-gap",
+        "coverage-gap",
+        "entry-point",
+        "entry-verdict",
+        "entry-candidates",
+        "authored-documentation",
+        "identity-clues",
+        "identity-research",
+        "report-contradiction",
+        "identification",
+        "director-cast",
+        "decompile",
+        "file-reference",
+    }
+)
+#: Per-member identification bulk — one or more per file on a volume, re-derivable by a tool, and
+#: the part of the KB whose sheer count crowds everything else out. Listed last.
+_DIGEST_LAST_KINDS = frozenset(
+    {"format", "content-type", "fork-carrier", "media", "creating-application", "tool-missing"}
+)
+
+
+def _digest_finding_order(kb: IntakeReport) -> list[Finding]:
+    """Findings ordered by what a truncated prompt can least afford to lose.
+
+    HUMAN first, then PUBLISHER (shipped documentation): the conservator owns what bytes cannot reveal (intent, peripherals, "no IP
+    network"), it is the scarcest input, and it is what a byte-derived claim must be checked
+    against. Then by kind: coverage / entry / documentation / code-read facts
+    (``_DIGEST_FIRST_KINDS``) before the rest, per-member identification bulk
+    (``_DIGEST_LAST_KINDS``) after it. Inside that, LLM_FALLBACK before DETERMINISTIC (a hypothesis
+    that survived into the KB is worth re-examining), then round-robin over (kind, tool) groups —
+    the first decompile, the first score reference, the first behaviour, then the second of each —
+    so one tool's 3,000 near-identical lines cannot push out every fact another tool found.
+    """
+    rank = {
+        Authority.HUMAN: 0,
+        Authority.PUBLISHER: 1,  # the shipped Read Me states what the analyst would otherwise ask
+        Authority.LLM_FALLBACK: 2,
+        Authority.DETERMINISTIC: 3,
+    }
+    seen: dict[tuple[str, str], int] = {}
+    keyed: list[tuple[tuple[int, int, int, int], Finding]] = []
+    for f in kb.findings:
+        a = rank.get(f.authority, 4)
+        tier = 0 if f.kind in _DIGEST_FIRST_KINDS else 2 if f.kind in _DIGEST_LAST_KINDS else 1
+        nth = seen[(f.kind, f.source_tool)] = seen.get((f.kind, f.source_tool), -1) + 1
+        # HUMAN, then PUBLISHER, each as a whole block (a stack of shipped docs must not push the
+        # conservator's network-note out); only the tool-derived rest is ordered by kind first.
+        keyed.append(((min(a, 2), tier, a, nth), f))
+    return [f for _, f in sorted(keyed, key=lambda kf: kf[0])]
+
+
 def _bounded_digest(kb: IntakeReport, max_chars: int = _MAX_DIGEST_CHARS) -> str:
-    """``_kb_digest`` truncated to ``max_chars`` with a marker. The digest leads with the highest-
-    signal facts (verdict/entry/layers) and tails into the long finding list, so a tail cut keeps the
-    signal while capping the size."""
+    """``_kb_digest`` held to ``max_chars`` WITHOUT losing a whole section.
+
+    The old behaviour was ``digest[:max_chars]``, justified by a docstring claiming the digest
+    "tails into the long finding list, so a tail cut keeps the signal". That held for a small KB.
+    On a real bundle it cut at 1% and the model saw no findings at all (see
+    ``_DIGEST_FINDINGS_SHARE``). So: keep the head as the frame, then spend the rest on findings in
+    authority order, and say in the prompt how many were dropped — a model told "1,900 findings
+    omitted" can ask for them through its tools; one handed a silent stump cannot.
+    """
     digest = _kb_digest(kb)
     if len(digest) <= max_chars:
         return digest
-    return digest[:max_chars] + "\n… (digest truncated — see the manifest for the full KB)"
+
+    import json
+
+    head_budget = int(max_chars * (1 - _DIGEST_FINDINGS_SHARE))
+    head = _kb_digest_head(kb)
+    if len(head) > head_budget:
+        head = head[:head_budget] + "\n… (head truncated)"
+
+    ordered = _digest_finding_order(kb)
+    # Reserve the framing BEFORE spending the budget on findings — the omission note is part of
+    # the payload, not a free footer, and appending it afterwards overran the cap by its own length.
+    header = f"\n\nFINDINGS (0000 of {len(ordered)}, highest authority first):\n"
+    note_t = (
+        "\n… (0000 further finding(s) omitted for size: "
+        + "x" * _OMITTED_KINDS_CHARS
+        + " — the full set is in the manifest; use your tools if you need them)"
+    )
+    budget = max_chars - len(head) - len(header) - len(note_t)
+
+    kept: list[str] = []
+    spent = 0
+    for f in ordered:
+        line = json.dumps(
+            f.model_dump(mode="json", exclude={"detail": True}), ensure_ascii=False, default=str
+        )
+        if spent + len(line) + 1 > budget:
+            break
+        kept.append(line)
+        spent += len(line) + 1
+
+    dropped = len(ordered) - len(kept)
+    omitted: dict[str, int] = {}
+    for f in ordered[len(kept) :]:
+        omitted[f.kind] = omitted.get(f.kind, 0) + 1
+    # Name what is missing by kind, so the model asks for THAT rather than for "a re-run".
+    kinds = dropped_kinds_text(omitted)[:_OMITTED_KINDS_CHARS]
+    note = (
+        f"\n… ({dropped} further finding(s) omitted for size: {kinds} — the full set is in the "
+        f"manifest; use your tools if you need them)"
+        if dropped
+        else ""
+    )
+    out = (
+        f"{head}\n\nFINDINGS ({len(kept)} of {len(ordered)}, highest authority first):\n"
+        + "\n".join(kept)
+        + note
+    )
+    return out if len(out) <= max_chars else out[:max_chars]
+
+
+def _kb_digest_head(kb: IntakeReport) -> str:
+    """The digest without the three bulk sections — the frame a prompt always needs."""
+    import json
+
+    from autopsy.report.artifacts import utf8_safe
+
+    return utf8_safe(
+        json.dumps(
+            kb.model_dump(
+                mode="json",
+                exclude={
+                    "phase_trace": True,
+                    "budgets": True,
+                    "findings": True,
+                    "behavior_map": True,
+                    "run_graph": True,
+                },
+            ),
+            indent=2,
+            ensure_ascii=False,
+            default=str,
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -190,6 +393,34 @@ class StubReasoner(Reasoner):
         # No LLM → nothing to grade (the analyst recorded no characterisations either).
         return []
 
+    async def synthesize(
+        self,
+        kb: IntakeReport,
+        fact_table: str,
+        questions: tuple[str, ...],
+        *,
+        prior: SynthesisDoc | None = None,
+        alias: str | None = None,
+        on_activity: Callable[[str], None] | None = None,
+    ) -> SynthesisDoc:
+        # No model: every question is OPEN. Returning empty answers would read as "nothing to
+        # report", which is the one thing a stub must never imply.
+        return SynthesisDoc(
+            job_id=kb.job_id,
+            answers=[
+                SynthesisAnswer(
+                    question=q,
+                    status=AnswerStatus.OPEN,
+                    # the reason, not a question: nothing here is for the researcher to answer
+                    answer="no reasoning model was wired for this run",
+                )
+                for q in questions
+            ],
+        )
+
+    def synthesis_panel(self) -> list[str]:
+        return ["stub"]
+
     async def falsify_contracts(
         self,
         kb: IntakeReport,
@@ -209,7 +440,9 @@ class StubReasoner(Reasoner):
         # No LLM → empty → the pipeline falls back to the deterministic `auto` flags.
         return []
 
-    async def orient_bundle(self, portrait: BundlePortrait, kb: IntakeReport) -> BundleVerdict:
+    async def orient_bundle(
+        self, portrait: BundlePortrait, kb: IntakeReport, guidance: str = ""
+    ) -> BundleVerdict:
         # No LLM → a low-confidence 'ask' verdict; the phase falls back to the deterministic
         # entry-point + opaque-subtree path (never blocks headless).
         return BundleVerdict(confidence="low", need_researcher=True)
@@ -259,27 +492,62 @@ class PydanticAIReasoner(Reasoner):
         from pydantic_ai.providers.litellm import LiteLLMProvider  # noqa: TID251
 
         if self._openai_client is None:
+            import httpx2  # the openai SDK's own transport fork — not the banned seam lib
             from openai import AsyncOpenAI
+
+            # Feed the gateway's live x-ratelimit-* counters into the brake on EVERY response,
+            # so the allowance steps down before the 429 (see throttle.note_headers).
+            async def _note_headers(resp: httpx2.Response) -> None:
+                LIMITER.note_headers(resp.headers)
 
             self._openai_client = AsyncOpenAI(
                 base_url=self._settings.llm.base_url,
                 api_key=self._settings.llm.api_key,
                 max_retries=self._settings.llm.max_retries,
                 timeout=self._settings.llm.request_timeout_s,
+                http_client=httpx2.AsyncClient(event_hooks={"response": [_note_headers]}),
             )
         return LiteLLMProvider(openai_client=self._openai_client)
 
-    def _model(self, capability: Capability) -> Any:
+    def _model(self, capability: Capability, alias: str | None = None) -> Any:
         """Build an ``OpenAIChatModel`` addressed by the capability's configured **alias** only.
 
         The alias (``analysis/think`` / ``analysis/fast`` / …) is resolved in ``reason.tiers`` from
         ``Settings.llm`` — NEVER a hardcoded model id. The LiteLLM config backs the alias with a
         concrete model; a model swap is one config line (charter best-isolated seam).
+
+        ``alias`` overrides the mapping for ONE call. Used by the synthesis panel, where the point
+        is deliberately to ask several different models the same question; it is still a configured
+        alias from ``Settings.llm``, never a model id from the domain.
         """
         from pydantic_ai.models.openai import OpenAIChatModel  # noqa: TID251
 
-        alias = alias_for(capability, self._settings.llm)
-        return OpenAIChatModel(alias, provider=self._provider())
+        tier_alias = alias_for(capability, self._settings.llm)
+        resolved = alias or tier_alias
+        # The tier's own alias keeps the tier's fallbacks. An explicit synthesis-panel member gets
+        # the finalize chain minus itself and the other panel members: measured on blind runs, an
+        # empty panel model otherwise lost its pass and the report read "Not known yet". The swap
+        # is named in the ledger. Any other per-call alias is the caller's choice: no chain.
+        if resolved == tier_alias:
+            fallbacks: Sequence[str] = fallbacks_for(capability, self._settings.llm)
+        elif capability is Capability.FINALIZE:
+            panel = self.synthesis_panel()
+            fallbacks = [a for a in self.synthesis_fallbacks() if a != resolved and a not in panel]
+        else:
+            fallbacks = ()
+        return _throttled_model_cls(OpenAIChatModel)(
+            resolved, provider=self._provider(), fallbacks=fallbacks
+        )
+
+    def synthesis_panel(self) -> list[str]:
+        """The aliases to run synthesis passes against, in order."""
+        raw = (self._settings.llm.alias_synthesis_panel or "").strip()
+        panel = [a.strip() for a in raw.split(",") if a.strip()]
+        return panel or [alias_for(Capability.FINALIZE, self._settings.llm)]
+
+    def synthesis_fallbacks(self) -> list[str]:
+        """The finalize tier's fallback aliases — what an empty synthesis pass falls back to."""
+        return list(fallbacks_for(Capability.FINALIZE, self._settings.llm))
 
     # -- MCP servers as native toolsets (charter rule #3) -------------------
 
@@ -288,7 +556,7 @@ class PydanticAIReasoner(Reasoner):
     #: (wayback: snapshots→available→fetch→judge) out of the analyst's flat toolset.
     _SPECIALIST_ONLY = frozenset({"wayback-mcp"})
 
-    def _mcp_toolsets(self) -> list[Any]:
+    def _mcp_toolsets(self, workspace: Workspace) -> list[Any]:
         """Wire ``mcp.configured_servers()`` as PydanticAI **native** MCP toolsets (relaxed rule).
 
         Each configured side-car (pyghidra-mcp, radare2-mcp — DESIGN §4) reachable over HTTP becomes
@@ -314,13 +582,13 @@ class PydanticAIReasoner(Reasoner):
                 )
                 continue
             try:
-                toolsets.append(self._build_mcp_toolset(server))
+                toolsets.append(self._build_mcp_toolset(server, _binary_import_gate(workspace)))
             except Exception as exc:  # never let a toolset-build error sink the whole think phase
                 _log.warning("MCP toolset for %s failed to build (%s) — skipping", server.name, exc)
         return toolsets
 
     @staticmethod
-    def _build_mcp_toolset(server: MCPServer) -> object:
+    def _build_mcp_toolset(server: MCPServer, gate: Any = None) -> object:
         """One declared MCP server -> a PydanticAI native MCP toolset (transport auto-detected).
 
         pydantic-ai v2 collapsed the per-transport classes (``MCPServerStreamableHTTP`` /
@@ -337,7 +605,7 @@ class PydanticAIReasoner(Reasoner):
         raw = server.url or ""
         if raw.rstrip("/").endswith("/sse"):
             return MCPToolset(
-                raw, process_tool_call=_refuse_commodity_binary
+                raw, process_tool_call=gate or _refuse_commodity_binary
             )  # /sse suffix -> SSE transport (deprecated upstream)
         url = streamable_http_url(raw)
         # Rewrite the Host header to localhost:<port> (via an httpx event hook in local_host_client)
@@ -346,8 +614,14 @@ class PydanticAIReasoner(Reasoner):
         # host. None (no port / no httpx) → the default transport client.
         client = local_host_client(url)
         if client is not None:
-            return MCPToolset(url, http_client=client, process_tool_call=_refuse_commodity_binary)  # type: ignore[arg-type]  # client is an httpx.AsyncClient (httpx import-banned here)
-        return MCPToolset(url, process_tool_call=_refuse_commodity_binary)
+            # client is an httpx.AsyncClient (httpx is import-banned in this module, so it
+            # arrives typed as object and mypy cannot see the match)
+            return MCPToolset(
+                url,
+                http_client=client,  # type: ignore[arg-type]
+                process_tool_call=gate or _refuse_commodity_binary,
+            )
+        return MCPToolset(url, process_tool_call=gate or _refuse_commodity_binary)
 
     # -- agents (built once, memoized) --------------------------------------
 
@@ -358,6 +632,8 @@ class PydanticAIReasoner(Reasoner):
         agent: Agent = Agent(
             self._model(Capability.CLASSIFY),  # fast tier
             deps_type=IntakeReport,
+            # a fast model's malformed list was one retry away from leaving a file unclassified
+            retries={"output": _CLASSIFY_OUTPUT_RETRIES},
             system_prompt=(
                 "You are the fast stage of artwork-autopsy. Classify/summarize ONE member along the "
                 "host/guest/network model. Deterministic facts outrank you; cite evidence, flag "
@@ -382,8 +658,35 @@ class PydanticAIReasoner(Reasoner):
             .replace("{target}", target)
             .replace("{kb_digest}", _bounded_digest(kb, _CLASSIFY_DIGEST_CHARS))
         )
+        from pydantic_ai.exceptions import UnexpectedModelBehavior  # noqa: TID251
+
         try:
             result = await self._fast().run(prompt, deps=kb, output_type=list[_FindingOutput])
+        except UnexpectedModelBehavior as exc:
+            # The model's output kept failing validation (measured: a fast model, 1 of 15 members
+            # of one run, not reproducible in 27 re-runs). Another model family is asked once
+            # before the member is given up; the error names both, so the trace says who failed.
+            fallback = next(iter(fallbacks_for(Capability.CLASSIFY, self._settings.llm)), None)
+            if fallback is None:
+                _log.warning("classify on %s failed (model=%s): %s", Path(target).name, alias, exc)
+                raise RuntimeError(f"{alias}: {exc}") from exc
+            _log.warning(
+                "classify on %s: %s output invalid (%s) — retrying on %s",
+                Path(target).name,
+                alias,
+                exc,
+                fallback,
+            )
+            try:
+                result = await self._fast().run(
+                    prompt,
+                    deps=kb,
+                    output_type=list[_FindingOutput],
+                    model=self._model(Capability.CLASSIFY, fallback),
+                )
+            except Exception as exc2:
+                raise RuntimeError(f"{alias}: {exc}; {fallback}: {exc2}") from exc2
+            alias = fallback
         except Exception as exc:  # gateway/key/model error — surfaced, control flow unchanged
             _log.warning("classify on %s failed (model=%s): %s", Path(target).name, alias, exc)
             raise
@@ -419,6 +722,7 @@ class PydanticAIReasoner(Reasoner):
         alias = alias_for(Capability.INVESTIGATE, self._settings.llm)
         finalize_alias = alias_for(Capability.FINALIZE, self._settings.llm)
         _log.info("investigate session start (explore=%s finalize=%s)", alias, finalize_alias)
+        before = LEDGER.snapshot()
         report = await _investigate.run_investigation(
             kb,
             workspace,
@@ -428,7 +732,7 @@ class PydanticAIReasoner(Reasoner):
             finalize_model=self._model(Capability.FINALIZE),
             finalize_model_name=finalize_alias,
             deep_reader=deep_reader,
-            extra_toolsets=self._mcp_toolsets(),
+            extra_toolsets=self._mcp_toolsets(workspace),
             on_activity=on_activity,
             cancel=cancel,
             ask=ask,
@@ -440,7 +744,13 @@ class PydanticAIReasoner(Reasoner):
                 self._prognose_archives if self._settings.sidecars.wayback_mcp_url else None
             ),
         )
-        _log.info("investigate session end (model=%s)", alias)
+        # Which alias(es) — and backing model(s) — ACTUALLY answered this session: with fallbacks
+        # configured it can differ from ``alias``, and an evaluation needs the real answerer.
+        used = LEDGER.snapshot() - before
+        if used:
+            report.grounding = {**(report.grounding or {}), "models": dict(used)}
+            report.note = f"{report.note} models={served_line(used)}"
+        _log.info("investigate session end (configured=%s, answered=%s)", alias, dict(used))
         return report
 
     def _wayback_toolset(self) -> object | None:
@@ -560,8 +870,13 @@ class PydanticAIReasoner(Reasoner):
         wrote it — no marking its own homework). Never raises — a degraded judge yields ungraded."""
         from autopsy.ai import reflexion
 
-        findings = reflexion.eval_recorded_contracts(
-            kb, workspace, self._settings, on_activity=on_activity
+        # off the event loop: the grading blocks for minutes (to_thread carries the cancel probe)
+        findings = await asyncio.to_thread(
+            reflexion.eval_recorded_contracts,
+            kb,
+            workspace,
+            self._settings,
+            on_activity=on_activity,
         )
         _log.info("characterisation eval: %d contract(s) graded", len(findings))
         return findings
@@ -620,7 +935,114 @@ class PydanticAIReasoner(Reasoner):
         _log.info("scope specialist end: %d verdict(s)", len(verdicts))
         return verdicts
 
-    async def orient_bundle(self, portrait: BundlePortrait, kb: IntakeReport) -> BundleVerdict:
+    async def synthesize(
+        self,
+        kb: IntakeReport,
+        fact_table: str,
+        questions: tuple[str, ...],
+        *,
+        prior: SynthesisDoc | None = None,
+        alias: str | None = None,
+        on_activity: Callable[[str], None] | None = None,
+    ) -> SynthesisDoc:
+        """Answer the four questions over the assembled report, on the DEEP tier.
+
+        One call, no tools: the retrieval already happened, and what is left is the judgement no
+        earlier phase was in a position to make — reading every part of the report at once and
+        saying where it disagrees with itself. That is the whole-context, think-hard job, which is
+        why it runs on the finalize tier rather than the per-member fast one.
+
+        Never raises: a gateway or parse failure returns all-OPEN rather than a confident blank,
+        because "the model did not answer" and "there is nothing to report" must not look alike.
+        """
+        from pydantic_ai import Agent, ModelRetry  # noqa: TID251
+
+        alias = alias or alias_for(Capability.FINALIZE, self._settings.llm)
+        _log.info("synthesis start (model=%s, %d chars of facts)", alias, len(fact_table))
+        if on_activity is not None:
+            on_activity("synthesis: checking the report against itself")
+
+        asked = "\n".join(f"{i + 1}. {q}" for i, q in enumerate(questions))
+        # Surrogate-scrub: node labels carry surrogateescape'd Shift-JIS / classic-Mac filenames,
+        # and an unencodable prompt is a 400 on the last phase of the run.
+        facts = (fact_table or "").encode("utf-8", "replace").decode("utf-8")
+        prompt = f"QUESTIONS\n{asked}\n\nFACT TABLE\n{facts}"
+        if prior is not None and prior.answers:
+            revised = "\n".join(
+                f"- {a.question} [{a.status.value}] {a.answer[:300]}" for a in prior.answers
+            )
+            prompt += (
+                "\n\nYOUR PREVIOUS ANSWERS (the researcher has since replied — revise rather "
+                f"than restart; their replies are in the conservator record above)\n{revised}"
+            )
+
+        agent: Any = Agent(
+            self._model(Capability.FINALIZE, alias),
+            output_type=_SynthesisDocOut,
+            system_prompt=prompt_sections(
+                _load_prompt("synthesize"), identity_research=kb.identity_research.enabled
+            ),
+            # one more try for the network guard below, on top of the schema retry
+            retries={"output": _SYNTHESIS_OUTPUT_RETRIES},
+        )
+        use = classify_network_use(kb)
+        evidence = claim_evidence(kb, facts)
+        rejected: list[_SynthesisDocOut] = []  # schema-valid, sent back only by ``answer_faults``
+        last_faults: list[str] = []
+
+        @agent.output_validator
+        def _bound(out: _SynthesisDocOut) -> _SynthesisDocOut:
+            # The internet answer is bound to the classification read from the work's code, bundled
+            # files are never fetched, and question 2 opens with the start. The pipeline repairs
+            # what still fails after the retries (``bind_network_answer``/``bind_local_files``), the
+            # renderer falls back to the entry + runtime sentence for a methods-only lead.
+            faults = answer_faults(out, kb, use, evidence)  # type: ignore[arg-type]
+            last_faults[:] = faults
+            if faults:
+                rejected.append(out)
+                raise ModelRetry(" ".join(faults))
+            return out
+
+        try:
+            result = await agent.run(prompt)
+            doc = SynthesisDoc.model_validate(result.output.model_dump(exclude_unset=True))
+        except Exception as exc:  # never sink the run on the last phase
+            if rejected:
+                # retries spent on the answer guards alone: keep the last valid document; the
+                # pipeline repairs it (``bind_network_answer`` / ``bind_local_files``) — an expected
+                # path, so it is logged with WHICH guard held out, at info
+                _log.info(
+                    "synthesis (%s): answer guards still fail after retries, the pipeline repairs "
+                    "the last answer: %s",
+                    alias,
+                    " | ".join(f[:160] for f in last_faults) or exc,
+                )
+                doc = SynthesisDoc.model_validate(rejected[-1].model_dump(exclude_unset=True))
+                doc.job_id = kb.job_id
+                return doc
+            _log.warning("synthesis failed: %s — reporting all questions OPEN", exc)
+            return SynthesisDoc(
+                job_id=kb.job_id,
+                answers=[
+                    # OPEN and blank: nothing for the researcher to answer (a failed call is not
+                    # a question), and a blank pass never displaces one that spoke (pipeline)
+                    SynthesisAnswer(question=q, status=AnswerStatus.OPEN)
+                    for q in questions
+                ],
+            )
+        doc.job_id = kb.job_id
+        _log.info(
+            "synthesis end: %d answer(s), %d contradiction(s), answered by %s→%s",
+            len(doc.answers),
+            len(doc.contradictions),
+            alias,
+            getattr(getattr(result, "response", None), "model_name", None),
+        )
+        return doc
+
+    async def orient_bundle(
+        self, portrait: BundlePortrait, kb: IntakeReport, guidance: str = ""
+    ) -> BundleVerdict:
         """The ORIENTATION judge: one focused FINALIZE-tier shot over the deterministic portrait ->
         entry point(s) + work-vs-commodity partition (design note §5b). No tools. Never raises: a
         gateway/parse failure returns a low-confidence ``need_researcher`` verdict so the phase falls
@@ -639,13 +1061,53 @@ class PydanticAIReasoner(Reasoner):
             output_type=_OrientVerdictOut,
             system_prompt=_load_prompt("orient-bundle"),
         )
-        try:
-            result = await agent.run(portrait.render())
-            verdict = result.output.to_domain()
-        except Exception as exc:  # a gateway/parse failure must never sink the pipeline
-            _log.warning("orient failed: %s — deterministic fallback", exc)
+        prompt = portrait.render()
+        if guidance:
+            # Second pass: the researcher answered the judge's own question. Their words go in as
+            # EVIDENCE to re-read the portrait against, not as an instruction to obey — a curator
+            # saying "that installer is the work" is a fact about the delivery, and the judge still
+            # has to make the partition follow from it.
+            prompt += (
+                "\n\nRESEARCHER'S ANSWER to your question (authoritative evidence — reconcile your "
+                f"reading with it, and say so if it changes the partition):\n{guidance[:2000]}"
+            )
+        # Retried, unlike the judge's request-rejection path (ai.throttle.is_permanent_client_error),
+        # and for a reason worth stating: what fails here is usually not our request but the
+        # PROVIDER parsing a reasoning model's own output — measured on the live gateway as a 400
+        # reading `unexpected tokens remaining in message header: Some("<|constrain|>commentary")`,
+        # on 2 of 3 attempts with the same portrait, the third succeeding. That is not deterministic
+        # the way a malformed request is: the output varies per attempt, so another attempt is a
+        # different draw. Orient is one shot per job, so three of them is a bounded cost against
+        # losing the entry-point judgment entirely and falling back to the collapse this phase
+        # exists to prevent.
+        last: Exception | None = None
+        for attempt in range(_ORIENT_ATTEMPTS):
+            try:
+                result = await agent.run(prompt)
+                verdict = result.output.to_domain()
+                break
+            except Exception as exc:  # a gateway/parse failure must never sink the pipeline
+                # Same-draw guard on the retry rationale above: when the SAME permanent client
+                # error repeats verbatim, another attempt on the same alias is NOT a different
+                # draw — switch the remaining attempt(s) to the think tier instead of burning
+                # them (measured: ovh-reason failing 3/3 identically while ovh-max answered).
+                if _same_permanent_error(last, exc):
+                    _log.warning(
+                        "orient: identical permanent error twice — switching to the think tier"
+                    )
+                    agent = Agent(
+                        self._model(Capability.REFLECT),
+                        output_type=_OrientVerdictOut,
+                        system_prompt=_load_prompt("orient-bundle"),
+                    )
+                last = exc
+                _log.warning("orient attempt %d/%d failed: %s", attempt + 1, _ORIENT_ATTEMPTS, exc)
+        else:
+            _log.warning(
+                "orient failed after %d attempts — deterministic fallback", _ORIENT_ATTEMPTS
+            )
             return BundleVerdict(
-                confidence="low", need_researcher=True, question=f"orient failed: {exc}"
+                confidence="low", need_researcher=True, question=f"orient failed: {last}"
             )
         _log.info(
             "orient end: %d entry-point(s), confidence=%s, ask=%s",
@@ -671,7 +1133,24 @@ class PydanticAIReasoner(Reasoner):
 # framework-free; only the Agent that produces them is pydantic_ai. Each maps to a domain object.
 # ---------------------------------------------------------------------------
 
-from pydantic import BaseModel, Field  # noqa: E402  (kept below the adapter for readability)
+from pydantic import (  # noqa: E402  (kept below the adapter for readability)
+    BaseModel,
+    Field,
+    field_validator,
+)
+
+
+class _SynthesisAnswerOut(SynthesisAnswer):
+    """The synthesis answer as the MODEL must fill it: ``status`` required. The domain default
+    (OPEN) is for code; from a model a missing status is a schema violation — pydantic-ai sends
+    the validation error back and the model retries — not a silent "open" (measured: one panel
+    model omitted it on every answer, every run)."""
+
+    status: AnswerStatus
+
+
+class _SynthesisDocOut(SynthesisDoc):
+    answers: list[_SynthesisAnswerOut] = Field(default_factory=list)  # type: ignore[assignment]
 
 
 class _ScopeVerdictOut(BaseModel):
@@ -752,12 +1231,15 @@ def _render_scope_prompt(candidates: list[ScopeCandidate], kb: IntakeReport) -> 
             f"- size: {c.member_count} of {c.total_members} member(s) ({c.density:.0%} of the bundle)",
             "- sample paths (relative to the subtree root):",
             *(f"    {s}" for s in c.samples),
+            *(f"- deterministic fact (vetoes collapse): {f}" for f in c.facts),
         ]
     lines += [
         "",
         "Return ONE verdict per subtree: root (EXACTLY as given above), opaque (true/false), kind, "
         "confidence (high/medium/low), and a one-line reason. Judge from the evidence — a runtime's "
-        "layout (bin/, lib/, sample applets, an 'About <runtime>' file) vs the work's own files.",
+        "layout (bin/, lib/, sample applets, an 'About <runtime>' file) vs the work's own files. A "
+        "subtree with a deterministic fact is the work by rule (referenced by the entry or by the "
+        "work's documents, or holding its authored content) — it is kept whatever you return.",
     ]
     return "\n".join(lines)
 
@@ -789,6 +1271,17 @@ class _FindingOutput(BaseModel):
     confidence: str = "low"
     target_path: str | None = None
 
+    @field_validator("detail", mode="before")
+    @classmethod
+    def _detail_as_dict(cls, v: object) -> object:
+        # a small model writes the payload as a bare string or list; keep it, do not fail the file
+        return v if isinstance(v, dict) else {} if v in (None, "") else {"value": v}
+
+    @field_validator("layer", "evidence", "confidence", mode="before")
+    @classmethod
+    def _scalar_as_text(cls, v: object) -> object:
+        return "" if v is None else v if isinstance(v, str) else str(v)
+
     def to_domain(self) -> Finding:
         from autopsy.domain.model import Confidence
 
@@ -812,6 +1305,37 @@ class _FindingOutput(BaseModel):
 #: How long to wait for a side-car TCP connect before treating it as unreachable (a quick liveness
 #: probe — the toolset is optional, so a down side-car must not stall agent construction).
 _SIDECAR_PROBE_TIMEOUT_S = 0.75
+
+
+def _binary_import_gate(workspace: Workspace) -> Any:
+    """Build the MCP tool-call gate for THIS session, jailed to its evidence roots.
+
+    ``WorkspaceRoot`` is documented as "a jail boundary" and the investigator's own read tools
+    honour it — but ``import_binary`` on the pyghidra toolset takes a path the MODEL writes and
+    went straight to the side-car, gated only by the commodity check. The model's input includes
+    the artwork's own strings and file names, so a crafted work can propose the path: point it at
+    another job's tree and the decompiled result comes back inside this run's report. Same jail,
+    now on both paths.
+    """
+    roots = [Path(r.path).resolve() for r in workspace.roots]
+
+    async def _gate(ctx: Any, call_tool: Any, name: str, tool_args: dict[str, Any]) -> Any:
+        target = tool_args.get("binary_path")
+        if isinstance(target, str) and target and roots:
+            try:
+                resolved = Path(target).resolve()
+            except OSError:
+                resolved = Path(target)
+            if not any(resolved.is_relative_to(r) for r in roots) or is_own_record(resolved):
+                _log.warning("MCP %s REFUSED %s — outside the evidence workspace", name, target)
+                return (
+                    f"REFUSED: {Path(target).name} is outside this job's evidence workspace. "
+                    f"Only paths under {', '.join(r.label for r in workspace.roots)} can be "
+                    f"imported."
+                )
+        return await _refuse_commodity_binary(ctx, call_tool, name, tool_args)
+
+    return _gate
 
 
 async def _refuse_commodity_binary(
@@ -839,6 +1363,148 @@ async def _refuse_commodity_binary(
             _log.info("MCP %s REFUSED %s — %s", name, Path(target).name, reason)
             return f"REFUSED: {Path(target).name} was not imported — {reason}."
     return await call_tool(name, tool_args)
+
+
+#: Built on first use, because ``OpenAIChatModel`` is imported lazily (pydantic_ai stays inside
+#: this seam and out of module import time). Cached so every tier shares one class.
+_THROTTLED_CLS: Any = None
+
+
+def _throttled_model_cls(base: Any) -> Any:
+    """A subclass of ``base`` that takes a slot from the process-wide brake for each call.
+
+    Retries alone made a saturated gateway key worse: several calls in flight, each backing off on
+    its own, all aimed at the same throttle. The brake halves the allowance on the first 429 and
+    walks it back up when calls land again, so the pressure comes off in one step instead of every
+    caller discovering the limit separately. See ``autopsy.ai.throttle``.
+
+    Only ``request`` is wrapped: this codebase drives models through ``agent.iter``, which asks for
+    complete turns — nothing here streams (checked: no ``run_stream``/``request_stream`` caller).
+    """
+    global _THROTTLED_CLS
+    if _THROTTLED_CLS is None:
+
+        class _ThrottledChatModel(base):  # type: ignore[misc,valid-type]
+            # ``fallbacks``: aliases tried in order when this one keeps failing TRANSIENTLY
+            # (``throttle.call_with_fallback``); a sibling model on the same provider serves them.
+            def __init__(
+                self, model_name: str, *, provider: Any, fallbacks: Sequence[str] = (), **kw: Any
+            ) -> None:
+                super().__init__(model_name, provider=provider, **kw)
+                self._autopsy_provider = provider
+                self._autopsy_fallbacks = tuple(fallbacks)
+
+            async def _one(self, target: Any, *args: Any, **kwargs: Any) -> Any:
+                async with LIMITER.slot():
+                    try:
+                        out = await base.request(target, *args, **kwargs)
+                    except BaseException as exc:
+                        LIMITER.note(exc)
+                        raise
+                if _no_answer(out):
+                    _log.warning(
+                        "llm: %s returned no content (no text, no tool call)", target.model_name
+                    )
+                    raise EmptyModelOutput(target.model_name, out)
+                return out
+
+            async def request(self, *args: Any, **kwargs: Any) -> Any:
+                if args and isinstance(args[0], list):
+                    args = (legal_tool_names(args[0]), *args[1:])
+                elif isinstance(kwargs.get("messages"), list):
+                    kwargs["messages"] = legal_tool_names(kwargs["messages"])
+
+                def call(alias: str) -> Any:
+                    target = (
+                        self
+                        if alias == self.model_name
+                        else type(self)(alias, provider=self._autopsy_provider)
+                    )
+                    return self._one(target, *args, **kwargs)
+
+                try:
+                    return await call_with_fallback(self.model_name, self._autopsy_fallbacks, call)
+                except EmptyModelOutput as exc:
+                    # Every alias came back empty: hand pydantic-ai the last reply, so its own
+                    # output-retry prompt (and then its error) decides — never worse than before.
+                    return exc.response
+
+        _THROTTLED_CLS = _ThrottledChatModel
+    return _THROTTLED_CLS
+
+
+#: The tool-call grammar the strictest backend enforces (Mistral): a function name of a-z, A-Z,
+#: 0-9, ``_``, ``-`` (at most 64) and a call id of exactly 9 alphanumerics. OpenAI-compatible
+#: gateways pass the history through as written; any other backend accepts these too.
+_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_TOOL_CALL_ID = re.compile(r"[A-Za-z0-9]{9}")
+
+
+def _legal_tool_name(name: str) -> str:
+    if _TOOL_NAME.fullmatch(name):
+        return name
+    return re.sub(r"[^A-Za-z0-9_-]", "_", name)[:64] or "unnamed_tool"
+
+
+def _legal_tool_call_id(call_id: str) -> str:
+    # deterministic: a call and the part answering it map to the same id within one request
+    if _TOOL_CALL_ID.fullmatch(call_id):
+        return call_id
+    return hashlib.sha1(call_id.encode("utf-8", "replace")).hexdigest()[:9]
+
+
+def _legal_part(part: Any) -> Any:
+    if not dataclasses.is_dataclass(part) or isinstance(part, type):
+        return part
+    changes: dict[str, str] = {}
+    name = getattr(part, "tool_name", None)
+    if isinstance(name, str) and not _TOOL_NAME.fullmatch(name):
+        changes["tool_name"] = _legal_tool_name(name)
+    call_id = getattr(part, "tool_call_id", None)
+    if isinstance(call_id, str) and not _TOOL_CALL_ID.fullmatch(call_id):
+        changes["tool_call_id"] = _legal_tool_call_id(call_id)
+    return dataclasses.replace(part, **changes) if changes else part
+
+
+def legal_tool_names(messages: list[Any]) -> list[Any]:
+    """The message history with every tool name and call id a backend can accept.
+
+    A model that emits a tool call with an EMPTY name (seen from a GWDG model) puts that call into
+    the history, and pydantic-ai answers it with a retry part under the same name (and an id of its
+    own making, ``pyd_ai_…``, when the model sent none). Replayed to a Mistral backend — the next
+    turn, an output retry, a fallback alias — the whole request is rejected: "Function name was ''
+    but must be a-z, A-Z, 0-9, or contain underscores and dashes" / "Tool call id was … but must be
+    a-z, A-Z, 0-9, with a length of 9" (measured on the gateway, 2026-10-07). A call and the part
+    answering it are rewritten identically, so their pairing holds and the model still reads that
+    its call named no tool. The run's own message record is never modified (copies)."""
+    out: list[Any] = []
+    for msg in messages:
+        parts = getattr(msg, "parts", None)
+        if not isinstance(parts, list | tuple):
+            out.append(msg)
+            continue
+        fixed = [_legal_part(p) for p in parts]
+        changed = any(a is not b for a, b in zip(fixed, parts, strict=True))
+        out.append(
+            dataclasses.replace(msg, parts=fixed)
+            if changed and dataclasses.is_dataclass(msg) and not isinstance(msg, type)
+            else msg
+        )
+    return out
+
+
+def _no_answer(response: Any) -> bool:
+    """Whether a ``ModelResponse`` carries nothing to act on: only text/thinking parts, and the
+    text blank or a spelled-out null. Thinking-only replies count as empty on purpose (see
+    ``throttle.EmptyModelOutput``); any tool call or other part is an answer."""
+    from pydantic_ai.messages import TextPart, ThinkingPart  # noqa: TID251
+
+    parts = getattr(response, "parts", None)
+    if parts is None:  # not a ModelResponse — nothing to judge
+        return False
+    if not all(isinstance(p, TextPart | ThinkingPart) for p in parts):
+        return False
+    return blank_text("".join(p.content for p in parts if isinstance(p, TextPart)))
 
 
 def _toolset_endpoint(server: MCPServer) -> str:

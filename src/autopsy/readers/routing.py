@@ -23,6 +23,7 @@ import re
 from pathlib import Path, PurePosixPath
 
 from autopsy.config import Settings
+from autopsy.domain.macho import macho_kind
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
 from autopsy.domain.ports import DeepReader
 from autopsy.readers import net_probe
@@ -33,9 +34,14 @@ from autopsy.readers.dotnet import build_dotnet_deep_reader
 from autopsy.readers.flash import build_flash_deep_reader
 from autopsy.readers.ghidra import GhidraDeepReader, NullDeepReader, build_deep_reader
 from autopsy.readers.hypercard import build_hypercard_deep_reader, looks_like_hypercard_stack
+from autopsy.readers.hyperstudio import (
+    build_hyperstudio_deep_reader,
+    looks_like_hyperstudio_stack,
+)
 from autopsy.readers.java import build_java_deep_reader
 from autopsy.readers.source_code import build_source_code_deep_reader
 from autopsy.readers.unity import build_unity_deep_reader
+from autopsy.static.tools.director_cast import looks_like_director_container
 
 _log = logging.getLogger(__name__)
 
@@ -54,13 +60,14 @@ _RUNTIME_TOOL: dict[str, str] = {
     "dotnet": "ilspycmd (IL → C#)",
     "scummvm_engine": "ScummVM --detect (engine fingerprint)",
     "hypercard": "pure-Python STAK parser (HyperTalk scripts + XCMD/XFCN + net capability)",
+    "hyperstudio": "pure-Python stack walk (cards, buttons, file references, action text)",
     "authorware": "no open decompiler — VM-only (flag)",
     "modern_web": "webcrack/de-webpack + js-beautify + source-map extract + retire.js (CRX/webpack unbundle)",
     "pulse3d": "no open decompiler — HARD VM-only (Pulse Player 5.2 + period IE in a Win-XP VM)",
 }
 
 #: Native PE/ELF/Mach-O modules whose correct deep-reader IS Ghidra (analysis-arsenal §2).
-_NATIVE_MODULES = frozenset({"native_pe", "dos"})
+_NATIVE_MODULES = frozenset({"native_pe", "dos", "macosx_native"})
 
 #: Imperative-source extensions — ALWAYS routed to code-semantics (server_script), never
 #: hijacked by a web_html/flash module tag a mixed bundle assigns to a .php/.sh. That tag makes
@@ -109,13 +116,10 @@ _SERVER_SCRIPT_EXTS = frozenset(
 
 #: Leading magic of the executable formats Ghidra actually handles — used to keep an UNTAGGED
 #: (runtime_id None) native binary on the Ghidra path, while everything else falls to content-scan.
+#: Mach-O (thin + FAT) is recognised by ``macho_kind`` so a Java class never passes as universal.
 _NATIVE_MAGIC = (
     b"MZ",  # PE / DOS
     b"\x7fELF",  # ELF
-    b"\xfe\xed\xfa\xce",  # Mach-O 32 BE
-    b"\xce\xfa\xed\xfe",  # Mach-O 32 LE
-    b"\xfe\xed\xfa\xcf",  # Mach-O 64 BE
-    b"\xcf\xfa\xed\xfe",  # Mach-O 64 LE
 )
 
 
@@ -123,10 +127,10 @@ def _is_native_binary(target: str) -> bool:
     """True if ``target`` starts with a PE/ELF/Mach-O magic (a Ghidra-appropriate native binary)."""
     try:
         with open(target, "rb") as fh:
-            head = fh.read(4)
+            head = fh.read(8)
     except OSError:
         return False
-    return any(head.startswith(m) for m in _NATIVE_MAGIC)
+    return any(head.startswith(m) for m in _NATIVE_MAGIC) or bool(macho_kind(head))
 
 
 #: Extension → fallback runtime id when the KB carries no module finding for a node (defence).
@@ -160,6 +164,7 @@ _EXT_RUNTIME: dict[str, str] = {
     ".class": "java",
     ".exe": "native_pe",
     ".dll": "native_pe",
+    ".scr": "native_pe",
     ".crx": "modern_web",
     ".pwc": "pulse3d",
     ".pws": "pulse3d",
@@ -167,6 +172,7 @@ _EXT_RUNTIME: dict[str, str] = {
     # rare explicit ones are covered here as a defensive fallback.
     ".stak": "hypercard",
     ".hc": "hypercard",
+    ".stk": "hyperstudio",
     ".unity3d": "unity",
     ".assetbundle": "unity",
     ".unityweb": "unity",
@@ -287,6 +293,16 @@ class RoutingDeepReader:
             out.setdefault(rid, _availability_of(seam))
         return out
 
+    def reanchor_reference(self, f: Finding, copy_target: str) -> Finding | None:
+        """Ask the sub-reader that resolves ``f`` by context to re-resolve it for a byte-identical
+        copy (``domain.phases.deepread``); ``None`` = copy it as-is."""
+        for sub in self._sub.values():
+            hook = getattr(sub, "reanchor_reference", None)
+            out = hook(f, copy_target) if hook is not None else None
+            if isinstance(out, Finding):
+                return out
+        return None
+
     def route_runtime(self, target: str, kb: IntakeReport) -> str:
         """The :meth:`availability` key ``target`` routes to (``native``/``<runtime-id>``/``content``)."""
         key, _ = self._route(_runtime_id_for(kb, target), target, kb)
@@ -306,6 +322,17 @@ class RoutingDeepReader:
             return "server_script", self._sub["server_script"]
         if runtime_id is None:
             runtime_id = _EXT_RUNTIME.get(PurePosixPath(target).suffix.lower())
+        # A Director movie is recognised by its content, not its name or the carrier's tag: on a
+        # classic-Mac disc a movie with a resource fork carries ``mac_resource``'s ``classic_mac``
+        # runtime finding (the FORK, not the content), and one named without ``.dir`` has no
+        # extension route — both fell to the generic string scan (27 of 493 movies on one disc).
+        if (
+            "director" in self._sub
+            and runtime_id not in self._sub
+            and runtime_id not in _NATIVE_MODULES
+            and looks_like_director_container(target)
+        ):
+            return "director", self._sub["director"]
         # PROJECTOR fallback: a Director/Flash/Authorware projector IS a PE, so a bare ``.exe`` (the
         # entry/projector) detects as native_pe — but if the bundle is a Director/Flash work, the
         # right deep-reader for that projector is ProjectorRays/ffdec, not Ghidra. When a specific
@@ -343,6 +370,14 @@ class RoutingDeepReader:
             and looks_like_hypercard_stack(target)
         ):
             return "hypercard", hc
+        # Same for HyperStudio: extension-less on a Mac disc, recognised by its header shape.
+        hs = self._sub.get("hyperstudio")
+        if (
+            hs is not None
+            and runtime_id not in _NATIVE_MODULES
+            and looks_like_hyperstudio_stack(target)
+        ):
+            return "hyperstudio", hs
         # No specialized reader. A genuine native binary (PE/ELF/Mach-O magic) still belongs to
         # Ghidra even when untagged; EVERYTHING else — a Mac PEF data fork, an unknown blob, a
         # runtime with no wired decompiler — gets the GENERIC content scan so it is ALWAYS inspected
@@ -420,7 +455,6 @@ class RoutingDeepReader:
 
 
 _PERSISTED_READ_CAP = 32 * 1024 * 1024  # bounded read of the decompiled corpus
-_PERSISTED_MAX_FILES = 400
 
 
 def _net_probe_persisted_output(target: str, existing: list[Finding]) -> Finding | None:
@@ -442,24 +476,30 @@ def _net_probe_persisted_output(target: str, existing: list[Finding]) -> Finding
     }
     if not roots:
         return None
+    # Deterministic order, single files (a reader's report) before trees, and bounded by BYTES only.
+    # ``roots`` is a set, so its order followed the per-process string hash; with a 400-FILE cap, a
+    # 5,972-file decompiled tree listed first used the whole cap and the report holding all 738
+    # indicator sites was never read — the MANDATORY review finding vanished in some runs only.
     files: list[Path] = []
-    for r in roots:
+    for r in sorted(roots, key=lambda r: (not Path(r).is_file(), r)):
         rp = Path(r)
         if rp.is_file():
             files.append(rp)
         elif rp.is_dir():
             files.extend(x for x in sorted(rp.rglob("*")) if x.is_file())
+    files = list(dict.fromkeys(files))
     sources: list[tuple[str, str]] = []
     total = 0
-    for src in files[:_PERSISTED_MAX_FILES]:
+    for src in files:
+        if total >= _PERSISTED_READ_CAP:
+            break
         try:
             data = src.read_bytes()
         except OSError:
             continue
         sources.append((src.name, data.decode("latin-1", "replace")))
         total += len(data)
-        if total >= _PERSISTED_READ_CAP:
-            break
+    unread = len(files) - len(sources)
     # COMPLETE per-file indicator inventory (uncapped — the MUST-review list). Filenames are scrubbed
     # to strict UTF-8: classic-Mac/Shift-JIS member names carry surrogate bytes that otherwise crash
     # model_dump_json downstream (behavior map / manifest serialization).
@@ -503,6 +543,8 @@ def _net_probe_persisted_output(target: str, existing: list[Finding]) -> Finding
             "indicator_lines": lines,
             "needs_llm_opinion": True,
             "note": f"network indicators in: {file_list}",
+            # A corpus over the byte cap is inventoried in part — said, never implied complete.
+            **({"files_unread": unread, "read_cap_bytes": _PERSISTED_READ_CAP} if unread else {}),
         },
         evidence="net_probe complete per-file indicator inventory over the persisted decompiled output",
         source_tool="deep-read (persisted-output net_probe)",
@@ -608,6 +650,7 @@ def build_routing_deep_reader_from_settings(settings: Settings) -> RoutingDeepRe
         "dotnet": build_dotnet_deep_reader(settings.sidecars.dotnet_deep_read_url),
         # HyperCard is pure-Python (no side-car) — safe to wire unconditionally.
         "hypercard": build_hypercard_deep_reader(),
+        "hyperstudio": build_hyperstudio_deep_reader(),
         "unity": build_unity_deep_reader(settings.sidecars.unity_deep_read_url),
         # AmigaDOS m68k — rides the SAME pyghidra-mcp side-car as the native path (it wraps the
         # relocated HUNK image in an m68k ELF Ghidra can load), so it needs no side-car of its own.

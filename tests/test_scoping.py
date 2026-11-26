@@ -180,7 +180,7 @@ def test_commodity_signal_flags_versioned_library_anywhere() -> None:
     """A version-named library artifact is commodity by its NAME, in a lib dir OR loose at the root —
     the generic published-artifact signal, never a hardcoded 'byte-buddy is commodity'."""
     for member in (
-        "SurfaceBrowser-1.0/lib/byte-buddy-1.15.11.jar",
+        "Strata-1.0/lib/byte-buddy-1.15.11.jar",
         "byte-buddy-1.15.11.jar",  # loose at the bundle root — still commodity
         "app/lib/antlr-2.7.7.jar",
     ):
@@ -191,7 +191,7 @@ def test_commodity_signal_flags_versioned_library_anywhere() -> None:
 def test_commodity_signal_spares_authored_and_engines() -> None:
     """An artist's hand-named unversioned artifact, a real engine label, and plain source trip NOTHING
     (so an authored component is never subtracted)."""
-    for member in ("Work.jar", "bin/SurfaceBrowser", "Java", "src/main.py", "index.html"):
+    for member in ("Work.jar", "bin/Strata", "Java", "src/main.py", "index.html"):
         assert commodity_signal(member) is None, member
 
 
@@ -225,7 +225,7 @@ def test_commodity_signal_vendor_manifest_respects_authored_anchor() -> None:
     """A vendor/build manifest on a jar whose NAME matches the work is AMBIGUOUS, not confident: every
     gradle/maven-built jar carries a build-tool ``Created-By`` (the artist's own included), so without a
     Maven coordinate it can't confidently be subtracted. Regression for the gradle artist-jar bug."""
-    v = commodity_signal("lib/SurfaceBrowser-1.25.jar", vendor_manifest=True, authored_anchor=True)
+    v = commodity_signal("lib/Strata-1.25.jar", vendor_manifest=True, authored_anchor=True)
     assert v.confidence == "ambiguous" and "matches the work" in v.reason
     # a non-anchor branded jar is still CONFIDENT commodity (unchanged).
     assert commodity_signal("lib/somelib-1.0.jar", vendor_manifest=True).confidence == "confident"
@@ -236,9 +236,7 @@ def test_commodity_signal_name_fallback_bare_jar() -> None:
     work → CONFIDENT (antlr, too old for Maven); name == work → AMBIGUOUS (researcher)."""
     antlr = commodity_signal("lib/antlr-2.7.7.jar")  # bare, non-anchor
     assert antlr.confidence == "confident" and "bare version-named" in antlr.reason
-    art = commodity_signal(
-        "SurfaceBrowser-1.2.jar", authored_anchor=True
-    )  # bare, name matches work
+    art = commodity_signal("Strata-1.2.jar", authored_anchor=True)  # bare, name matches work
     assert art.confidence == "ambiguous" and "plausible authored anchor" in art.reason
     # non-jar confident structural signals unchanged.
     subs = detect_opaque_subtrees(["w/main.js", "w/node_modules/x/i.js"])
@@ -249,22 +247,22 @@ def test_commodity_signal_name_fallback_bare_jar() -> None:
 
 def test_coordinate_matches_work() -> None:
     """A jar whose Maven coordinate's artifactId names the work is the artist's OWN published jar."""
-    assert coordinate_matches_work("com.artist/surfacebrowser", "SurfaceBrowser-1.25")
-    assert not coordinate_matches_work("com.google.guava/guava", "SurfaceBrowser-1.25")
-    assert not coordinate_matches_work(None, "SurfaceBrowser-1.25")
-    assert not coordinate_matches_work("com.artist/surfacebrowser", "")  # no single bundle root
+    assert coordinate_matches_work("com.artist/strata", "Strata-1.25")
+    assert not coordinate_matches_work("com.google.guava/guava", "Strata-1.25")
+    assert not coordinate_matches_work(None, "Strata-1.25")
+    assert not coordinate_matches_work("com.artist/strata", "")  # no single bundle root
 
 
 def test_is_authored_anchor_matches_bundle_coordinate() -> None:
     root = sole_bundle_root(
         [
-            "SurfaceBrowser-1.25/lib/SurfaceBrowser-1.25.jar",
-            "SurfaceBrowser-1.25/lib/antlr-2.7.7.jar",
+            "Strata-1.25/lib/Strata-1.25.jar",
+            "Strata-1.25/lib/antlr-2.7.7.jar",
         ]
     )
-    assert root == "SurfaceBrowser-1.25"
-    assert is_authored_anchor("SurfaceBrowser-1.25/lib/SurfaceBrowser-1.25.jar", root)
-    assert not is_authored_anchor("SurfaceBrowser-1.25/lib/antlr-2.7.7.jar", root)
+    assert root == "Strata-1.25"
+    assert is_authored_anchor("Strata-1.25/lib/Strata-1.25.jar", root)
+    assert not is_authored_anchor("Strata-1.25/lib/antlr-2.7.7.jar", root)
     assert not is_authored_anchor("app/lib/byte-buddy-1.15.11.jar", "")  # no single bundle root
 
 
@@ -274,17 +272,17 @@ def test_sole_bundle_root_ignores_non_file_nodes() -> None:
     Those are not bundle directories and must not fracture the top set, else the wrapper is lost and the
     artist's own ``<Name>.jar`` is confidently subtracted instead of surfaced to the researcher."""
     members = [
-        "SurfaceBrowser-1.250129.0/bin/SurfaceBrowser.bat",
-        "SurfaceBrowser-1.250129.0/lib/SurfaceBrowser-1.250129.0.jar",
-        "SurfaceBrowser-1.250129.0/lib/byte-buddy-1.15.11.jar",
+        "Strata-1.250129.0/bin/Strata.bat",
+        "Strata-1.250129.0/lib/Strata-1.250129.0.jar",
+        "Strata-1.250129.0/lib/byte-buddy-1.15.11.jar",
         "KERNEL32.dll",  # system import ref (no "/")
         "libc.so.6",  # system import ref (no "/")
         "sb-single.zip",  # the archive node (no "/")
         "https://example.com/api",  # network endpoint (URL)
     ]
     root = sole_bundle_root(members)
-    assert root == "SurfaceBrowser-1.250129.0"
-    assert is_authored_anchor("SurfaceBrowser-1.250129.0/lib/SurfaceBrowser-1.250129.0.jar", root)
+    assert root == "Strata-1.250129.0"
+    assert is_authored_anchor("Strata-1.250129.0/lib/Strata-1.250129.0.jar", root)
 
 
 def test_commodity_signal_prevalence_hash_is_authoritative() -> None:
@@ -503,3 +501,175 @@ def test_is_generated_file_names_and_content() -> None:
         "sketch.js", b"// my artwork\nfunction setup(){\n  createCanvas(800,600);\n}\n"
     )
     assert not is_generated_file("main.py", b"import os\n\n\ndef run():\n    print('art')\n")
+
+
+def test_submitted_disc_image_tree_is_never_collapsed_whole() -> None:
+    """A disc image submitted as the work: its ``X.iso.unpacked`` tree (and the volume folder inside
+    it) IS the work, even when it is dense and holds a vendored runtime somewhere inside — only
+    that runtime's own subtree may collapse. The image file beside its extraction does not make the
+    extraction look like a partial subtree."""
+    members = ["DISC.iso"]
+    members += [f"DISC.iso.unpacked/VOL/stacks/s{i:03d}" for i in range(300)]
+    members += [
+        "DISC.iso.unpacked/VOL/Player.app/Contents/Frameworks/Q.framework/Q",
+        "DISC.iso.unpacked/VOL/Player.app/Contents/MacOS/Player",
+    ]
+    subs = detect_opaque_subtrees(members)
+    roots = {s.root for s in subs}
+    assert "DISC.iso.unpacked" not in roots and "DISC.iso.unpacked/VOL" not in roots
+    assert is_under_opaque("DISC.iso.unpacked/VOL/stacks/s000", subs) is None
+    assert any(r.endswith("Q.framework") for r in roots)
+
+
+# ── the deterministic VETO: a candidate that holds / is referenced as the work never collapses ──
+
+
+def test_dense_dir_of_authored_movies_is_not_a_candidate() -> None:
+    """A dense dir carrying the work's Director movies (the content folder a projector navigates
+    into) is the work, never offered for collapse; the same size of plain binaries still is."""
+    movies = [f"disc/Content/M_{i:03d}.DIR" for i in range(20)]
+    pics = [f"disc/Content/P_{i:03d}.PIC" for i in range(280)]
+    subs = detect_opaque_subtrees(["disc/Player", *movies, *pics])
+    assert not any(s.root == "disc/Content" for s in subs)
+    # AppleDouble sidecars carry the data fork's name — they are not authored documents
+    sidecars = [f"disc/Content/._M_{i:03d}.DIR" for i in range(20)]
+    subs = detect_opaque_subtrees(["disc/Player", *sidecars, *pics])
+    assert any(s.root == "disc/Content" and s.kind == "dense-subtree" for s in subs)
+
+
+def _say_collapse(root: str) -> _FakeReasoner:
+    from autopsy.domain.scoping import ScopeVerdict
+
+    return _FakeReasoner(
+        [ScopeVerdict(root=root, opaque=True, kind="dependency", confidence="medium", reason="big")]
+    )
+
+
+def _disc(tmp_path: Path, *, entry_bytes: bytes, movie_magic: bool = False) -> Path:
+    """A disc: an entry beside a dense 250-file extension-less content dir (a deterministic
+    NON-auto dense-subtree candidate)."""
+    vol = tmp_path / "a.zip.unpacked" / "disc"
+    content = vol / "Content"
+    content.mkdir(parents=True)
+    for i in range(250):
+        body = b"RIFX\x00\x00\x10\x00MV93imap" if movie_magic and i < 10 else b"\x00data"
+        (content / f"SCENE{i:03d}").write_bytes(body)
+    (vol / "Player").write_bytes(entry_bytes)
+    return tmp_path
+
+
+async def test_scope_veto_keeps_subtree_referenced_by_entry(tmp_path: Path) -> None:
+    """The specialist says collapse; the entry names a member inside → kept, with evidence."""
+    from autopsy.domain.pipeline import _scope_phase
+
+    ws = _disc(tmp_path, entry_bytes=b'\x00\x01on startMovie\r  play movie ":Content:SCENE007"\x00')
+    kb = _kb(entry="disc/Player")
+    await _scope_phase(kb, ws, reasoner=_say_collapse("disc/Content"))
+
+    rec = next(r for r in kb.opaque_subtrees if r.root == "disc/Content")
+    assert rec.opaque is False and rec.judged_by == "deterministic-veto"
+    assert "referenced by name" in rec.reason and "SCENE007" in rec.reason
+    assert "specialist judged it opaque" in rec.reason
+    assert not any(f.detail.get("opaque_subtree") == "disc/Content" for f in kb.findings)
+    graph = build_run_graph(kb, ws)
+    assert "disc/Content/SCENE007" in {n.id for n in graph.nodes}  # not collapsed
+
+
+async def test_scope_veto_reference_from_authored_member_outside(tmp_path: Path) -> None:
+    """A movie OUTSIDE the candidate (the entry's first movie) references one inside → kept."""
+    from autopsy.domain.pipeline import _scope_phase
+
+    ws = _disc(tmp_path, entry_bytes=b"\x00\x00")
+    (ws / "a.zip.unpacked" / "disc" / "INTRO.DIR").write_bytes(
+        b'RIFX\x00\x00\x10\x00MV93 go to movie "Content/SCENE042"'
+    )
+    kb = _kb(entry="disc/Player")
+    await _scope_phase(kb, ws, reasoner=_say_collapse("disc/Content"))
+    rec = next(r for r in kb.opaque_subtrees if r.root == "disc/Content")
+    assert rec.opaque is False and "SCENE042" in rec.reason
+
+
+async def test_scope_veto_keeps_subtree_holding_the_authored_content(tmp_path: Path) -> None:
+    """Extension-less movies (RIFX/MV93 by content) all inside the candidate → kept."""
+    from autopsy.domain.pipeline import _scope_phase
+
+    ws = _disc(tmp_path, entry_bytes=b"\x00\x00", movie_magic=True)
+    kb = _kb(entry="disc/Player")
+    await _scope_phase(kb, ws, reasoner=_say_collapse("disc/Content"))
+    rec = next(r for r in kb.opaque_subtrees if r.root == "disc/Content")
+    assert rec.opaque is False and "holds 10 of the bundle's 10 authored document(s)" in rec.reason
+
+
+async def test_scope_veto_keeps_subtree_holding_the_entry(tmp_path: Path) -> None:
+    from autopsy.domain.pipeline import _scope_phase
+
+    ws = _disc(tmp_path, entry_bytes=b"\x00\x00")
+    kb = _kb(entry="disc/Content/SCENE000")
+    await _scope_phase(kb, ws, reasoner=_say_collapse("disc/Content"))
+    rec = next(r for r in kb.opaque_subtrees if r.root == "disc/Content")
+    assert rec.opaque is False and "holds the entry point" in rec.reason
+
+
+async def test_scope_no_veto_without_facts_and_named_runtime_exempt(tmp_path: Path) -> None:
+    """No reference / authorship → the specialist's collapse stands. A NAMED runtime the entry
+    references (a projector loading its Xtras) still collapses — that is how a runtime is used."""
+    from autopsy.domain.pipeline import _scope_phase
+
+    ws = _disc(tmp_path, entry_bytes=b'\x00 open xtra "NetLingo.x32" \x00')
+    xtras = ws / "a.zip.unpacked" / "disc" / "Xtras"
+    xtras.mkdir()
+    (xtras / "NetLingo.x32").write_bytes(b"MZ")
+    kb = _kb(entry="disc/Player")
+    await _scope_phase(kb, ws, reasoner=_say_collapse("disc/Content"))
+    recs = {r.root: r for r in kb.opaque_subtrees}
+    assert recs["disc/Content"].opaque and recs["disc/Content"].judged_by == "specialist"
+    assert recs["disc/Xtras"].opaque and recs["disc/Xtras"].judged_by == "deterministic"
+
+
+def test_scope_prompt_carries_the_facts() -> None:
+    from autopsy.ai.pydanticai import _render_scope_prompt
+    from autopsy.domain.scoping import ScopeCandidate
+
+    c = ScopeCandidate(
+        "d/C", "dense-subtree", 250, 300, 0.83, ["x"], facts=("holds the entry point",)
+    )
+    assert "deterministic fact (vetoes collapse): holds the entry point" in _render_scope_prompt(
+        [c], _kb()
+    )
+
+
+def test_reference_matching_is_path_aware() -> None:
+    """A path reference must match the member's folder; a bare name only counts when it is unique
+    to the subtree (a same-named file outside makes it no proof)."""
+    from autopsy.domain.scoping import name_tokens, referenced_members
+
+    members = [
+        "w/index.html",
+        "w/pages/help.html",
+        "w/old_archive/help.html",
+        "w/old_archive/p.gif",
+    ]
+    toks = name_tokens('<a href="pages/help.html">Help</a> <a href="index.html">')
+    assert referenced_members("w/old_archive", members, toks) == []
+    assert referenced_members("w/pages", members, toks) == ["w/pages/help.html"]
+    # Lingo: a Mac path with a leading colon, and a bare movie name without extension
+    toks = name_tokens('play movie ":Content:SCENE01.DIR"\n go to movie "INTRO2"')
+    mem = ["d/Content/SCENE01.DIR", "d/Content/INTRO2.DIR", "d/Other/SCENE01.DIR"]
+    assert referenced_members("d/Content", mem, toks) == mem[:2]
+
+
+async def test_scope_veto_ignores_generated_libs(tmp_path: Path) -> None:
+    """A minified library is not authored content: it cannot make a vendored tree 'the work'."""
+    from autopsy.domain.pipeline import _scope_phase
+
+    unpacked = tmp_path / "a.zip.unpacked" / "w"
+    vend = unpacked / "vendor"
+    vend.mkdir(parents=True)
+    (vend / "jquery.min.js").write_text("x")
+    for i in range(250):
+        (vend / f"f{i}.bin").write_bytes(b"\x00")
+    (unpacked / "index.html").write_text("<p>no refs</p>")
+    kb = _kb(entry="w/index.html")
+    await _scope_phase(kb, tmp_path, reasoner=_say_collapse("w/vendor"))
+    rec = next(r for r in kb.opaque_subtrees if r.root == "w/vendor")
+    assert rec.opaque and rec.judged_by == "specialist"

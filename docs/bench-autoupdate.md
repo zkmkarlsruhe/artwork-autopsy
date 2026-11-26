@@ -39,30 +39,31 @@ Everything is appended to `~/.autopsy-bench-updater.log` (size-rotated at 5 MB -
 
 ## Trigger
 
-A systemd **timer** (`bench-autoupdate.timer`) runs the updater `--now` every 5 minutes as
-`User=scharc` (a system unit -- user lingering is off on the bench). Check it:
+MANUAL, on demand -- there is **no timer**. (A recurring 5-min mirror used to `docker compose up -d`
+the fleet mid-run and cancel in-flight analysis jobs; removed 2026-09-12.) Update the bench with:
 
 ```
-systemctl status bench-autoupdate.timer
-systemctl list-timers bench-autoupdate.timer
+sudo systemctl start bench-autoupdate.service   # mirror origin/main + rebuild fleet, once
 journalctl -u bench-autoupdate.service -n 50
 tail -f ~/.autopsy-bench-updater.log
 ```
 
+A long analysis on the bench is safe to leave running; nothing recreates the fleet unless you
+trigger this service.
+
 ## Usage
 
 ```
-bench-autoupdate.sh              # install script to /usr/local/bin + enable the timer, then run once
-bench-autoupdate.sh --now        # run one update now (what the timer calls); no install
-bench-autoupdate.sh --no-timer   # run one update now; install nothing
-bench-autoupdate.sh --install    # install script + timer only; don't run an update
+bench-autoupdate.sh              # install script to /usr/local/bin + the service, then run once
+bench-autoupdate.sh --now        # run one update now (what the service calls); no install
+bench-autoupdate.sh --install    # install script + service only; don't run an update
 bench-autoupdate.sh --force      # build + recreate even if the SHAs are unchanged
 ```
 
 The script installs a **copy** of itself to `/usr/local/bin/bench-autoupdate.sh` (the stable path the
-timer runs) so that resetting the repo to `main` cannot delete the running updater. When the script
-*itself* changes (this file / the units), re-run `bench-autoupdate.sh` (default mode) to refresh the
-installed copy and units.
+service runs) so that resetting the repo to `main` cannot delete the running updater. When the script
+*itself* changes (this file / the unit), re-run `bench-autoupdate.sh` (default mode) to refresh the
+installed copy and unit -- this also removes any leftover timer from an older install.
 
 ### Overridable env vars
 
@@ -72,6 +73,6 @@ installed copy and units.
 
 ## Webhook (optional, not installed)
 
-A push-triggered rebuild is trivial if lower latency than 5 min is ever wanted: point a git.zkm.de
-webhook at a tiny listener that runs `systemctl start bench-autoupdate.service`. The timer is the
-supported deliverable; the webhook is only noted here.
+A push-triggered rebuild is trivial if automatic updates are ever wanted back: point a git.zkm.de
+webhook at a tiny listener that runs `systemctl start bench-autoupdate.service`. Manual trigger is
+the supported deliverable; the webhook is only noted here.

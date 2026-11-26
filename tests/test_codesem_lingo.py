@@ -172,7 +172,7 @@ end
         "casts/Internal/BehaviorScript 4 - search.ls",
         src,
         source_kind="decompiled",
-        decompiled_from="stanza.dir",
+        decompiled_from="piece.dir",
         decompiled_runtime="director",
         decompiled_tool="projectorrays",
     )
@@ -458,3 +458,18 @@ def test_interactions_exclude_network_causal_owns_it() -> None:
     src = 'on mouseUp me\n  gotoNetPage "http://x.example/y"\nend\n'
     pairs = _interactions(analyze_text(src, "lingo", "WORK"))
     assert not any(ek == "network" for _, ek in pairs)
+
+
+def test_only_a_computed_target_reads_as_a_computed_endpoint() -> None:
+    """getNetText(gBase & x) computes its address; getNetText("data.txt") reads a file beside the
+    movie and netDone() only asks for a state — neither is an address computed at run time."""
+    src = """on go
+  getNetText(gBase & field "url")
+  getNetText("data.txt")
+  if netDone() then put netTextResult()
+end go
+"""
+    net = _summaries(_unified(src), "net-navigation")
+    computed = {s for s in net if "computed at runtime" in s}
+    assert computed == {"net navigation: getNetText (endpoint computed at runtime)"}
+    assert any("data.txt" in s and "relative target" in s for s in net)

@@ -89,7 +89,7 @@ def test_content_index_blank_metadata_does_not_clobber_coordinate() -> None:
     """Clobber regression: a jar member gets a ``metadata`` finding from BOTH Tika (bulk, NO coordinate)
     and java_fingerprint (the coordinate). Order is not guaranteed — the priority-cap fold appends
     identity findings late — so a blank Tika finding folded AFTER the coordinate must not erase it. guava
-    stays confident-via-COORDINATE, not the name fallback (the real surface-browser regression)."""
+    stays confident-via-COORDINATE, not the name fallback (the real Java-work regression)."""
     kb = _kb()
     kb.findings.append(_meta("SB-1.0/lib/guava-33.4.0-jre.jar"))  # Tika-style blank, appended LAST
     v = classify_commodity_members(kb)
@@ -151,24 +151,24 @@ def test_gate_silent_when_no_ambiguous() -> None:
 
 
 def test_authored_anchor_jar_flagged_ambiguous() -> None:
-    """A gradle app jar named like the bundle (SurfaceBrowser-1.2.jar in SurfaceBrowser-1.2/) is
+    """A gradle app jar named like the bundle (Strata-1.2.jar in Strata-1.2/) is
     structurally a library but a plausible AUTHORED anchor — surfaced ambiguous with an anchor note,
     never silently subtracted."""
     kb = IntakeReport(job_id="j", source=SourceInfo(key="local", filename="w.zip"))
     g = RunGraph()
-    g.upsert("SurfaceBrowser-1.2/bin/SurfaceBrowser", NodeRole.ENTRY)
-    g.upsert("SurfaceBrowser-1.2/lib/SurfaceBrowser-1.2.jar", NodeRole.DATA)
-    g.upsert("SurfaceBrowser-1.2/lib/guava-33.4.0-jre.jar", NodeRole.DATA)
+    g.upsert("Strata-1.2/bin/Strata", NodeRole.ENTRY)
+    g.upsert("Strata-1.2/lib/Strata-1.2.jar", NodeRole.DATA)
+    g.upsert("Strata-1.2/lib/guava-33.4.0-jre.jar", NodeRole.DATA)
     kb.run_graph = g
     kb.entry_point = EntryPoint(
-        path="SurfaceBrowser-1.2/bin/SurfaceBrowser",
+        path="Strata-1.2/bin/Strata",
         kind="executable-guess",
         authority=Authority.LLM_FALLBACK,
         evidence="x",
     )
     v = classify_commodity_members(kb)
-    anchor = v["SurfaceBrowser-1.2/lib/SurfaceBrowser-1.2.jar"]
+    anchor = v["Strata-1.2/lib/Strata-1.2.jar"]
     assert anchor.confidence == "ambiguous"
     assert "plausible authored anchor" in anchor.reason
     # a genuine third-party lib in the same bundle is CONFIDENT (auto-subtracted, no HITL).
-    assert v["SurfaceBrowser-1.2/lib/guava-33.4.0-jre.jar"].confidence == "confident"
+    assert v["Strata-1.2/lib/guava-33.4.0-jre.jar"].confidence == "confident"

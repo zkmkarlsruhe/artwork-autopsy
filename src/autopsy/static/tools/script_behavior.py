@@ -123,7 +123,7 @@ def script_behavior(target: str, context: IntakeReport) -> list[Finding]:
         src = p.read_text("utf-8", "replace")[:_CAP]
     except OSError:
         return []
-    member, lang = p.name, _LANG.get(p.suffix.lower(), "script")
+    member, lang = target, _LANG.get(p.suffix.lower(), "script")
     src = _strip_noncode(src, lang)
     findings: list[Finding] = []
 

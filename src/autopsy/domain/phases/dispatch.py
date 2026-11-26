@@ -91,7 +91,7 @@ def _dispatch_phase(
     except Exception as exc:  # graceful degradation — dispatch must never crash the pipeline
         kb.phase_trace.append(f"dispatch: FAILED ({exc}) — degraded, no runtime findings this run")
         return 0
-    added = _add_findings(kb, new)
+    added = _add_findings(kb, new, phase="dispatch")
     module_ids = sorted({str(f.detail.get("module_id")) for f in new if f.kind == "runtime"})
     kb.phase_trace.append(
         f"dispatch: {len(module_ids)} module(s) {module_ids} "

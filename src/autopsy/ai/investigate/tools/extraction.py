@@ -22,6 +22,7 @@ from autopsy.ai.investigate.tools.accumulator import (
     _attach_guidance,
     _checkpoint,
     _merge_findings,
+    _untrusted,
 )
 from autopsy.ai.investigate.tools.navigation import _rel_label
 from autopsy.domain.model import Finding, IntakeReport
@@ -84,6 +85,26 @@ async def unpack(ctx: RunContext[InvestigationDeps], member: str) -> dict:
         _activity(ctx.deps, f"→ unpack failed: {str(exc)[:120]}")
         return {"status": "error", "reason": str(exc)[:300]}
     added = _merge_findings(ctx.deps.kb, new)
+    if not new and not produced.is_dir():
+        # Nothing opened: say so, and where this member's readable output already is — never an
+        # "ok" that sends the analyst back to unpack the same file again.
+        outputs = [
+            _rel_label(ctx.deps, Path(str(m.get("outdir") or m.get("report_path"))))
+            for m in _member_manifest(ctx.deps.kb, str(f))
+        ]
+        _activity(ctx.deps, f"→ {Path(member).name}: not a container, nothing unpacked")
+        return _attach_guidance(
+            ctx.deps,
+            {
+                "status": "nothing-unpacked",
+                "reason": f"{Path(member).name} is not an archive, installer or disk image the "
+                "unpacker opens — calling unpack on it again changes nothing",
+                "deep_read_output": outputs,
+                "hint": "read the deep-read output listed (list_tree/read_slice on those paths)"
+                if outputs
+                else "deep_read decompiles a program or movie; read_slice shows its strings",
+            },
+        )
     _activity(ctx.deps, f"→ unpacked {Path(member).name}: {added} new finding(s)")
     result: dict[str, object] = {
         "status": "ok",
@@ -93,7 +114,7 @@ async def unpack(ctx: RunContext[InvestigationDeps], member: str) -> dict:
     }
     if pre_existed and produced.is_dir():
         result["note"] = "merged into existing .unpacked (dest dir pre-existed)"
-    return _attach_guidance(ctx.deps, result)
+    return _untrusted(_attach_guidance(ctx.deps, result))
 
 
 async def deep_read(ctx: RunContext[InvestigationDeps], member: str, force: bool = False) -> dict:
@@ -123,11 +144,13 @@ async def deep_read(ctx: RunContext[InvestigationDeps], member: str, force: bool
     manifest = _member_manifest(ctx.deps.kb, str(f))
     if not force and ((node is not None and node.deep_read) or manifest):
         _activity(ctx.deps, f"→ already deep-read {Path(member).name} — output on disk")
-        return {
-            "status": "already-read",
-            "manifest": manifest,
-            "hint": "output already on disk — grep/read it; pass force=true to re-run",
-        }
+        return _untrusted(
+            {
+                "status": "already-read",
+                "manifest": manifest,
+                "hint": "output already on disk — grep/read it; pass force=true to re-run",
+            }
+        )
     # -- per-runtime availability (the router's map): a routed runtime whose side-car is
     # absent gets a structured verdict up front; force=true still runs the always-on
     # pure-Python half of that reader ---------------------------------------------------
@@ -163,12 +186,14 @@ async def deep_read(ctx: RunContext[InvestigationDeps], member: str, force: bool
         ctx.deps,
         f"→ deep-read {Path(member).name}: {added} finding(s){f' — {first}' if first else ''}",
     )
-    return _attach_guidance(
-        ctx.deps,
-        {
-            "status": "ok",
-            "new_findings": added,
-            "produced": [_scrub_text(p) for p in _produced_paths(new)],
-            "summaries": [_scrub_text(fi.summary[:160]) for fi in new[:10]],
-        },
+    return _untrusted(
+        _attach_guidance(
+            ctx.deps,
+            {
+                "status": "ok",
+                "new_findings": added,
+                "produced": [_rel_label(ctx.deps, Path(p)) for p in _produced_paths(new)],
+                "summaries": [_scrub_text(fi.summary[:160]) for fi in new[:10]],
+            },
+        )
     )

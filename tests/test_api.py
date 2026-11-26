@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import re
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -90,6 +92,23 @@ class FakeJobStore:
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         return self.rows.get(job_id)
+
+    def cancel_queued(self, job_id: str, error: str) -> bool:
+        row = self.rows.get(job_id)
+        if row is None or row["status"] not in ("queued", "staging"):
+            return False
+        row.update(status="failed", error=error)
+        return True
+
+    def get_payload(self, job_id: str) -> Any:
+        return next((j for j in reversed(self.submitted) if j.job_id == job_id), None)
+
+    def recent_jobs(self, *, limit: int = 30) -> list[dict[str, Any]]:
+        rows = [
+            {**r, "filename": self.get_payload(r["job_id"]).source.filename}
+            for r in self.rows.values()
+        ]
+        return rows[::-1][:limit]
 
     def events(self, job_id: str, *, after_id: int = 0, limit: int = 500) -> list[dict[str, Any]]:
         return [e for e in self.evts.get(job_id, []) if e["id"] > after_id][:limit]
@@ -226,6 +245,17 @@ def test_post_jobs_submits(settings: Settings, fake_store: FakeJobStore) -> None
     assert fake_store.submitted[0].source.filename == "artwork.zip"
 
 
+def test_post_jobs_carries_the_offline_identity_option(
+    settings: Settings, fake_store: FakeJobStore
+) -> None:
+    client = TestClient(create_app(settings))
+    files = {"file": ("artwork.zip", _zip_bytes(), "application/zip")}
+    assert client.post("/jobs", files=files, data={"offline_identity": "true"}).status_code == 202
+    assert fake_store.submitted[-1].offline_identity is True
+    assert client.post("/jobs", files=files).status_code == 202
+    assert fake_store.submitted[-1].offline_identity is False
+
+
 def test_post_jobs_sanitizes_traversal_filename(
     settings: Settings, fake_store: FakeJobStore
 ) -> None:
@@ -249,17 +279,15 @@ def test_post_jobs_rejects_oversize_upload(tmp_path: Any, fake_store: FakeJobSto
     )
     client = TestClient(create_app(settings))
     before = len(fake_store.submitted)
-    resp = client.post(
-        "/jobs",
-        files={"file": ("big.bin", b"x" * 4096, "application/octet-stream")},
-    )
+    big = io.BytesIO()
+    with zipfile.ZipFile(big, "w") as zf:
+        zf.writestr("blob.dat", bytes(range(256)) * 16)  # stored: 4 KiB of member data
+    resp = client.post("/jobs", files={"file": ("big.zip", big.getvalue(), "application/zip")})
     assert resp.status_code == 413
+    assert "upload limit" in resp.json()["detail"]
     assert len(fake_store.submitted) == before  # nothing enqueued
     # A within-cap upload on the same tight ceiling still succeeds (the cap isn't a hard block).
-    ok = client.post(
-        "/jobs",
-        files={"file": ("small.bin", b"x" * 100, "application/octet-stream")},
-    )
+    ok = client.post("/jobs", files={"file": ("small.zip", _zip_bytes(), "application/zip")})
     assert ok.status_code == 202
 
 
@@ -306,6 +334,16 @@ def test_get_job_unknown_404(settings: Settings, fake_store: FakeJobStore) -> No
     assert client.get("/jobs/does-not-exist").status_code == 404
 
 
+def test_get_unknown_job_creates_no_directory(settings: Settings, fake_store: FakeJobStore) -> None:
+    """A read-only GET for an unknown id must not leave a job skeleton on disk (on the fleet the
+    storage root is the shared artwork-drives directory the workbench lists)."""
+    client = TestClient(create_app(settings))
+    assert client.get("/jobs/typo/artifacts").status_code == 404
+    assert client.get("/jobs/typo/report.pdf").status_code == 404
+    assert client.get("/ui/jobs/typo/finder-layout/x.json").status_code == 404
+    assert not (_jobs_dir(settings) / "typo").exists()
+
+
 def test_get_job_running_then_done(settings: Settings, fake_store: FakeJobStore) -> None:
     client = TestClient(create_app(settings))
     job_id = client.post(
@@ -340,6 +378,28 @@ def test_get_job_running_then_done(settings: Settings, fake_store: FakeJobStore)
     assert done["status"] == "done"
     assert done["summary"]["entry_point"] == "PLAY.exe"
     assert done["phase_log"][-1] == "reflect: gate PASS"
+
+
+def test_get_job_says_when_the_pdfs_exist(settings: Settings, fake_store: FakeJobStore) -> None:
+    """The status turns done on the deterministic record; the PDFs follow minutes later."""
+    from autopsy.report.artifacts import PDF_NAMES
+    from autopsy.storage import build_storage
+
+    client = TestClient(create_app(settings))
+    job_id = client.post(
+        "/jobs", files={"file": ("artwork.zip", _zip_bytes(), "application/zip")}
+    ).json()["job_id"]
+    fake_store.set_status(job_id, "done", result={"verdict": "v", "artifacts": "provisional"})
+    early = client.get(f"/jobs/{job_id}").json()
+    assert early["status"] == "done" and early["pdf_ready"] is False
+    assert early["artifacts"] == "provisional"
+    root = Path(build_storage(settings).reports_path(job_id))
+    root.mkdir(parents=True, exist_ok=True)
+    for name in PDF_NAMES:
+        (root / name).write_bytes(b"%PDF-1.7")
+    fake_store.set_status(job_id, "done", result={"verdict": "v"})
+    late = client.get(f"/jobs/{job_id}").json()
+    assert late["pdf_ready"] is True and "artifacts" not in late
 
 
 def _write_preflight(settings: Settings, job_id: str) -> dict[str, Any]:
@@ -600,6 +660,19 @@ def test_enrich_returns_proposal(
     assert "proposed" in proposal and "confidence" in proposal
 
 
+def test_enrich_rejects_oversize_upload(tmp_path: Any, fake_store: FakeJobStore) -> None:
+    """``/enrich`` streams the binary to disk under the same byte ceiling as ``POST /jobs``."""
+    settings = Settings(storage=StorageSettings(root=str(tmp_path / "state"), max_upload_bytes=64))
+    client = TestClient(create_app(settings))
+    resp = client.post(
+        "/enrich",
+        data={"tool_id": "big-tool"},
+        files={"file": ("big.exe", b"MZ" + bytes(200), "application/octet-stream")},
+    )
+    assert resp.status_code == 413
+    assert not (_jobs_dir(settings) / "big-tool").exists()
+
+
 def test_enrich_requires_input(settings: Settings, fake_store: FakeJobStore) -> None:
     client = TestClient(create_app(settings))
     resp = client.post("/enrich", data={"tool_id": "x"})
@@ -704,7 +777,7 @@ def test_web_ui_terminal_without_artifacts_does_not_loop(
 
 def test_web_ui_researcher_chat_roundtrip(settings: Settings, fake_store: FakeJobStore) -> None:
     """The human-in-the-loop chat through the REAL web routes: a running job whose analyst has
-    asked a question renders the 'BLOCKED, waiting on you' prompt; the ONE /say input ALWAYS delivers
+    asked a question renders the 'waiting for your answer' prompt; the ONE /say input ALWAYS delivers
     to the analyst as guidance — no 'answer vs guide' mode. Every message the researcher injects lands
     on the guidance channel (the child's ask-loop consumes it as the answer when blocked). The /say
     response re-renders the message log so it shows immediately, and #live-body (the poll target) is
@@ -726,7 +799,7 @@ def test_web_ui_researcher_chat_roundtrip(settings: Settings, fake_store: FakeJo
     assert 'hx-post="/ui/jobs/' in page.text and "/say" in page.text
     # the polled head carries the blocked prompt (it, not the log/chat, is the only replaced region)
     head = client.get(f"/ui/jobs/{job_id}/head")
-    assert "waiting on you" in head.text
+    assert "waiting for your answer" in head.text
 
     # /say ALWAYS lands on the guidance channel — the researcher just injects a thought; the analyst
     # (blocked on its question) consumes it as the answer. The response is the message <li> (echoed
@@ -780,3 +853,319 @@ def test_web_ui_preflight_pause_confirm_and_cancel(
     fake_store.set_status(job2, "awaiting-confirmation")
     client.post(f"/ui/jobs/{job2}/cancel")
     assert fake_store.get_job(job2)["status"] == "failed"
+
+
+# ---------------------------------------------------------------------------
+# The user journey: one .zip -> preflight -> chat -> progress -> every result by click
+# ---------------------------------------------------------------------------
+
+_BYTES = _zip_bytes()
+_UPLOAD = {"file": ("artwork.zip", _BYTES, "application/zip")}
+
+
+def _job_id(text: str) -> str:
+    m = re.search(r"job-[0-9a-f]{12}", text)
+    assert m is not None
+    return m.group(0)
+
+
+def _jobs_dir(settings: Settings) -> Path:
+    return Path(settings.storage.root) / "jobs"
+
+
+def test_ui_upload_streams_to_the_workspace_and_pushes_the_job_url(
+    settings: Settings, fake_store: FakeJobStore
+) -> None:
+    client = TestClient(create_app(settings))
+    resp = client.post(
+        "/ui/jobs", files=_UPLOAD, data={"context": " shown at a 1997 festival ", "year": "1997"}
+    )
+    job_id = _job_id(resp.text)
+    assert resp.headers["HX-Push-Url"] == f"/?job={job_id}"
+    staged = Path(build_storage(settings).workspace_path(job_id)) / "artwork.zip"
+    assert staged.read_bytes() == _BYTES
+    ctx = fake_store.submitted[-1].context
+    assert ctx.text == "shown at a 1997 festival" and ctx.year == "1997"
+    assert ctx.host_os is None and ctx.runtime is None  # never asked on the web form
+    assert "I don&rsquo;t know" in resp.text  # the one-click answer rides with the live view
+
+
+@pytest.mark.parametrize(
+    ("name", "body"),
+    [
+        ("disc.iso", b"\x00" * 0x8000 + b"\x01CD001"),  # a raw carrier, not zipped
+        ("artwork.zip", b"just text renamed to .zip"),  # the extension alone does not count
+        ("artwork.zip", _BYTES[: len(_BYTES) // 2]),  # zip magic, but truncated
+        ("artwork.zip", _BYTES.replace(b"PK\x01\x02", b"PK\x00\x00")),  # EOCD fine, directory not
+    ],
+    ids=["raw-iso", "renamed-text", "truncated-zip", "broken-directory"],
+)
+def test_only_a_readable_zip_is_accepted(
+    settings: Settings, fake_store: FakeJobStore, name: str, body: bytes
+) -> None:
+    client = TestClient(create_app(settings))
+    api = client.post("/jobs", files={"file": (name, body, "application/octet-stream")})
+    assert api.status_code == 415
+    ui = client.post("/ui/jobs", files={"file": (name, body, "application/octet-stream")})
+    assert ui.status_code == 415 and "Upload refused" in ui.text and ".zip" in ui.text
+    assert fake_store.submitted == []
+    assert not any(_jobs_dir(settings).glob("job-*"))  # a refused upload leaves nothing behind
+
+
+def test_ui_upload_over_the_ceiling_explains_itself(tmp_path: Path, fake_store: FakeJobStore):
+    small = Settings(
+        storage=StorageSettings(root=str(tmp_path / "s"), max_upload_bytes=64),
+        web_ui=WebUISettings(enabled=True),
+    )
+    resp = TestClient(create_app(small)).post("/ui/jobs", files=_UPLOAD)
+    assert resp.status_code == 413
+    assert "Upload refused" in resp.text and "upload limit" in resp.text
+    assert fake_store.submitted == []
+
+
+def test_index_lists_recent_jobs_and_asks_only_what_a_researcher_knows(
+    settings: Settings, fake_store: FakeJobStore
+) -> None:
+    client = TestClient(create_app(settings))
+    job_id = _job_id(client.post("/ui/jobs", files=_UPLOAD).text)
+    page = client.get("/").text
+    assert f'href="/?job={job_id}"' in page and "artwork.zip" in page
+    assert 'href="/" class="home"' in page
+    assert 'accept=".zip,application/zip"' in page
+    assert "What do you already know about how this work ran?" in page
+    for absent in ("entry_point", "host_os", "runtime", "peripherals", "network_notes"):
+        assert f'name="{absent}"' not in page
+
+
+def test_index_survives_a_store_outage(settings: Settings, monkeypatch) -> None:
+    def _down(_s: Any) -> Any:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(api_module, "_build_jobstore", _down)
+    assert TestClient(create_app(settings)).get("/").status_code == 200
+
+
+# --- results: every deliverable reachable over HTTP ---------------------------------------------
+
+
+def _finished(client: TestClient, settings: Settings, store: FakeJobStore, status="done") -> str:
+    job_id = client.post("/jobs", files=_UPLOAD, data={"year": "1997"}).json()["job_id"]
+    _write_report_to_disk(settings, _persistable_report(job_id))
+    store.set_status(job_id, status)
+    return job_id
+
+
+def _record(settings: Settings, job_id: str) -> Path:
+    return Path(build_storage(settings).reports_path(job_id))
+
+
+def test_result_files_listing_view_download_and_jail(
+    settings: Settings, fake_store: FakeJobStore
+) -> None:
+    client = TestClient(create_app(settings))
+    job_id = _finished(client, settings, fake_store)
+    (_record(settings, job_id) / "preflight.confirmed").touch()
+    files = client.get(f"/jobs/{job_id}/files").json()["files"]
+    assert {"manifest.json", "report.html", "runbook.md"} <= set(files)
+    assert "preflight.confirmed" not in files  # plumbing, not a result
+
+    view = client.get(f"/jobs/{job_id}/files/runbook.md")
+    assert view.status_code == 200 and view.headers["content-type"].startswith("text/plain")
+    assert view.headers["content-disposition"].startswith("inline")
+    down = client.get(f"/jobs/{job_id}/files/manifest.json", params={"download": "true"})
+    assert down.headers["content-disposition"].startswith("attachment")
+
+    (Path(settings.storage.root) / "secret.txt").write_text("outside the record")
+    assert client.get(f"/jobs/{job_id}/files/..%2F..%2Fsecret.txt").status_code == 404
+    assert client.get(f"/jobs/{job_id}/files/..%2Fartwork.zip").status_code == 404  # workspace
+    assert client.get(f"/jobs/{job_id}/files/preflight.confirmed").status_code == 404
+    assert client.get(f"/jobs/{job_id}/files/nope.txt").status_code == 404
+
+
+def test_result_files_are_inert_and_binaries_download(
+    settings: Settings, fake_store: FakeJobStore
+) -> None:
+    """Recovered artwork bytes in the record must not run as script on the app's origin; folders
+    the full report links to are listable; unknown bytes download, never render."""
+    client = TestClient(create_app(settings))
+    job_id = _finished(client, settings, fake_store)
+    src = _record(settings, job_id) / "sourcemap" / "sub"
+    src.mkdir(parents=True)
+    (src / "page.html").write_text("<script>alert(1)</script>")
+    (src / "blob.dat").write_bytes(b"\x00\x01\xfe\xff" * 64)
+    page = client.get(f"/jobs/{job_id}/files/sourcemap/sub/page.html")
+    csp = page.headers["content-security-policy"]
+    assert csp.startswith("sandbox") and "allow-scripts" not in csp
+    assert page.headers["x-content-type-options"] == "nosniff"
+    report = client.get(f"/jobs/{job_id}/files/report.html")
+    assert "allow-scripts" not in report.headers["content-security-policy"]
+    listing = client.get(f"/jobs/{job_id}/files/sourcemap")  # follows the slash redirect
+    assert listing.status_code == 200 and 'href="sub/"' in listing.text
+    assert listing.headers["content-security-policy"].startswith("sandbox")
+    blob = client.get(f"/jobs/{job_id}/files/sourcemap/sub/blob.dat")
+    assert blob.headers["content-type"] == "application/octet-stream"
+    assert blob.headers["content-disposition"].startswith("attachment")
+    assert client.get("/jobs/job-000000000000/files").status_code == 404
+    assert client.get("/jobs/job-000000000000/results.zip").status_code == 404
+
+
+def test_served_record_files_and_the_zip_mask_personal_contacts(
+    settings: Settings, fake_store: FakeJobStore
+) -> None:
+    """A recovered source in the record carries an author's address: served masked, like the
+    reports — single file and results.zip alike; role addresses and URLs stay."""
+    client = TestClient(create_app(settings))
+    job_id = _finished(client, settings, fake_store)
+    rec = _record(settings, job_id)
+    (rec / "lingo").mkdir()
+    (rec / "lingo" / "main.ls").write_text(
+        "-- contact jane.doe@example.org, tel: 0721 81000, info@example.org\n"
+        "go to url http://example.org/cgi?mail=jane.doe@example.org\n"
+    )
+    (rec / "notes.json").write_text('{"note": "mail jane.doe@example.org", "path": "a@b.org.dir"}')
+    (rec / "lingo" / "cast.json").write_text('{"from": "jane.doe@example.org"}')  # recovered JSON
+    (Path(settings.storage.root) / "outside.txt").write_text("jane.doe@example.org secret")
+    (rec / "lingo" / "link.txt").symlink_to(Path(settings.storage.root) / "outside.txt")
+    text = client.get(f"/jobs/{job_id}/files/lingo/main.ls").text
+    assert "jane.doe@example.org," not in text and "j…@example.org" in text
+    assert "0721 81000" not in text and "info@example.org" in text
+    assert "http://example.org/cgi?mail=jane.doe@example.org" in text  # an endpoint stays
+    js = client.get(f"/jobs/{job_id}/files/notes.json").json()
+    assert js["note"] == "mail j…@example.org" and js["path"] == "a@b.org.dir"
+    assert client.get(f"/jobs/{job_id}/files/lingo/cast.json").json() == {"from": "j…@example.org"}
+    assert client.get(f"/jobs/{job_id}/files/lingo/link.txt").status_code == 404
+
+    z = client.get(f"/jobs/{job_id}/results.zip")
+    assert z.status_code == 200
+    zf = zipfile.ZipFile(io.BytesIO(z.content))
+    names = zf.namelist()
+    assert f"{job_id}/report.html" in names and f"{job_id}/manifest.json" in names
+    assert f"{job_id}/lingo/main.ls" in names and f"{job_id}/lingo/link.txt" not in names
+    assert "jane.doe@example.org," not in zf.read(f"{job_id}/lingo/main.ls").decode()
+
+
+def test_results_are_withheld_while_the_job_runs(
+    settings: Settings, fake_store: FakeJobStore
+) -> None:
+    client = TestClient(create_app(settings))
+    job_id = _finished(client, settings, fake_store, status="running")
+    assert client.get(f"/jobs/{job_id}/files").status_code == 409
+    assert client.get(f"/jobs/{job_id}/files/report.html").status_code == 409
+    assert client.get(f"/jobs/{job_id}/results.zip").status_code == 409
+
+
+def test_reports_still_being_written_answer_202(
+    settings: Settings, fake_store: FakeJobStore
+) -> None:
+    client = TestClient(create_app(settings))
+    job_id = _finished(client, settings, fake_store)
+    fake_store.set_status(job_id, "done", result={"artifacts": "provisional"})
+    resp = client.get(f"/jobs/{job_id}/files/researcher-report.pdf")
+    assert resp.status_code == 202 and resp.headers["retry-after"] == "30"
+    assert client.get(f"/jobs/{job_id}/results.zip").status_code == 202
+    assert client.get(f"/jobs/{job_id}/files/report.html").status_code == 200  # already written
+
+
+def test_report_page_leads_with_the_answers_and_links_every_result(
+    settings: Settings, fake_store: FakeJobStore
+) -> None:
+    client = TestClient(create_app(settings))
+    job_id = _finished(client, settings, fake_store, status="done-partial")
+    rec = _record(settings, job_id)
+    (rec / "understand.md").write_text("# How it runs\n\nIt opens a window.")
+    (rec / "researcher-report.html").write_text("<p>r</p>")
+    text = client.get(f"/ui/jobs/{job_id}").text
+    assert f"/jobs/{job_id}/files/researcher-report.html" in text
+    assert f"/jobs/{job_id}/files/report.html" in text
+    assert f"/jobs/{job_id}/results.zip" in text
+    assert f"/jobs/{job_id}/files/kb/" in text  # a folder links its listing
+    assert "It opens a window." in text  # the understand narration
+    assert text.index('class="revival"') < text.index("All results")  # answers lead
+    assert "partial" in text and f'hx-post="/ui/jobs/{job_id}/rerun"' in text
+    assert 'value="1997"' in text  # the re-run form is pre-filled with the job's context
+    for href in re.findall(rf'href="(/jobs/{job_id}/[^"?]+)', text):
+        assert client.get(href).status_code in (200, 202), href
+
+
+def test_rerun_supersedes_the_same_upload_with_more_context(
+    settings: Settings, fake_store: FakeJobStore
+) -> None:
+    from autopsy.jobs.execute import confirm_marker_path
+
+    client = TestClient(create_app(settings))
+    job_id = client.post(
+        "/jobs", files=_UPLOAD, data={"host_os": "windows-98", "offline_identity": "true"}
+    ).json()["job_id"]
+    fake_store.submitted[-1].llm_api_key = "sk-caller"
+    _write_report_to_disk(settings, _persistable_report(job_id))
+    fake_store.set_status(job_id, "done-partial")
+    ws = Path(build_storage(settings).workspace_path(job_id))
+    (ws / "artwork.zip.unpacked").mkdir()
+    rec = _record(settings, job_id)
+    (rec / "max").mkdir()
+    marker = confirm_marker_path(str(rec))
+    marker.touch()
+    assert re.search(
+        r'name="offline_identity" value="true"\s+checked', client.get(f"/ui/jobs/{job_id}").text
+    )
+
+    resp = client.post(
+        f"/ui/jobs/{job_id}/rerun",
+        data={"context": "it ran in a browser kiosk", "offline_identity": "true"},
+    )
+    assert resp.status_code == 200 and resp.headers["HX-Push-Url"] == f"/?job={job_id}"
+    job = fake_store.submitted[-1]
+    assert job.job_id == job_id and job.source.filename == "artwork.zip"
+    assert job.context.text == "it ran in a browser kiosk"
+    assert job.context.host_os == "windows-98"  # the API-stated field survives
+    assert job.llm_api_key == "sk-caller" and job.offline_identity is True
+    assert fake_store.rows[job_id]["status"] == "queued"
+    assert (ws / "artwork.zip").read_bytes() == _BYTES  # no re-upload
+    assert not (ws / "artwork.zip.unpacked").exists() and not (rec / "max").exists()
+    assert not (rec / "manifest.json").exists() and marker.exists()
+
+    fake_store.set_status(job_id, "done", result={"artifacts": "provisional"})
+    busy = client.post(f"/ui/jobs/{job_id}/rerun", data={"context": "x"})
+    assert busy.status_code == 409 and "still being written" in busy.text
+    fake_store.set_status(job_id, "queued")
+    again = client.post(f"/ui/jobs/{job_id}/rerun", data={"context": "x"})
+    assert again.status_code == 409  # in flight: refused, nothing touched
+    assert (ws / "artwork.zip").is_file()
+
+
+def test_cancelling_a_queued_job_ends_it_at_once(
+    settings: Settings, fake_store: FakeJobStore
+) -> None:
+    client = TestClient(create_app(settings))
+    api_id = client.post("/jobs", files=_UPLOAD).json()["job_id"]
+    assert client.post(f"/jobs/{api_id}/cancel").json()["status"] == "failed"
+    ui_id = _job_id(client.post("/ui/jobs", files=_UPLOAD).text)
+    client.post(f"/ui/jobs/{ui_id}/cancel")
+    for job_id in (api_id, ui_id):
+        assert fake_store.rows[job_id]["status"] == "failed"
+        assert "before the analysis started" in fake_store.rows[job_id]["error"]
+
+
+def test_chat_question_closes_on_any_reply_and_dont_know_is_one_click(
+    settings: Settings, fake_store: FakeJobStore
+) -> None:
+    """The analyst's question (the network-scope one included) is open until the researcher
+    replies with anything; "I don't know" posts the neutral unknown answer the gate reads as no
+    decision."""
+    from autopsy.domain.phases.gates import scope_answer_decides
+    from autopsy.web.deps import DONT_KNOW
+
+    client = TestClient(create_app(settings))
+    job_id = _job_id(client.post("/ui/jobs", files=_UPLOAD).text)
+    fake_store.set_status(job_id, "running")
+    fake_store.post_message(job_id, "analyst", "question", "Which hosts should I pursue?")
+    page = client.get(f"/ui/jobs/{job_id}").text
+    assert "I don&rsquo;t know" in page and "Answer from the files only." in page
+    assert "waiting for your answer" in client.get(f"/ui/jobs/{job_id}/head").text
+    client.post(f"/ui/jobs/{job_id}/say", data={"body": DONT_KNOW})
+    assert "waiting for your answer" not in client.get(f"/ui/jobs/{job_id}/head").text
+    css = client.get("/static/app.css").text
+    assert ".chat:has(#chat-log li) .chat-empty" in css  # the "nothing asked yet" note goes
+    assert "white-space: pre-line" in css  # a multi-line question keeps its lines
+    assert fake_store.drain_guidance(job_id) == [DONT_KNOW]
+    assert scope_answer_decides(DONT_KNOW, ["example.org"]) is False

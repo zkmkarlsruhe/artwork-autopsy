@@ -2,8 +2,10 @@
 
 ``binary_parse`` lists a PE's imported DLLs; ``runtime-dispatch`` names the runtime. Neither says what
 the program DOES. A native ``.exe`` has no decompilable script, but its IMPORT TABLE is a strong,
-deterministic signal of behaviour: a work that imports ``opengl32.dll`` RENDERS 3D; ``ws2_32.dll``
-reaches the NETWORK; ``dsound.dll`` plays AUDIO; ``CreateProcess`` SPAWNS. This tool maps the import
+deterministic signal of CAPABILITY: a work that imports ``opengl32.dll`` renders via OpenGL; ``ws2_32.dll``
+can reach the network; ``dsound.dll`` can output OR capture audio; ``CreateProcess`` spawns. Linkage
+is "can", never "does" — direction/actual use is refined by function names or judged by the LLM.
+This tool maps the import
 table (+ embedded URL strings) to work-specific ``behavior`` findings — the native sibling of the
 source-scanning modules (``web_behavior`` / ``lingo_behavior`` / ``java_behavior``).
 
@@ -38,21 +40,25 @@ _DLL_BEHAVIORS: tuple[tuple[str, str, str], ...] = (
     ),
     ("winhttp", "network-call", "Fetches over HTTP via WinHTTP."),
     ("urlmon", "network-call", "Downloads a URL to disk (urlmon URLDownloadToFile/URLOpenStream)."),
-    ("opengl32", "render", "Renders 3D via OpenGL."),
-    ("glu32", "render", "Renders 3D via OpenGL (GLU)."),
-    ("glut", "render", "Renders 3D via OpenGL/GLUT."),
+    ("opengl32", "render", "Renders via OpenGL (2D or 3D is not decided by the import)."),
+    ("glu32", "render", "Renders via OpenGL (GLU)."),
+    ("glut", "render", "Renders via OpenGL/GLUT."),
     ("d3d", "render", "Renders 3D via Direct3D."),
     ("ddraw", "render", "Renders via DirectDraw (2D/blitting surfaces)."),
     ("dinput", "interaction", "Reads game input via DirectInput (joystick/mouse/keyboard)."),
     ("xinput", "interaction", "Reads gamepad input via XInput."),
-    ("dsound", "media-control", "Plays audio via DirectSound."),
-    ("winmm", "media-control", "Plays sound/MIDI/MCI via winmm (PlaySound/mciSendString)."),
-    ("openal", "media-control", "Plays 3D audio via OpenAL."),
-    ("fmod", "media-control", "Plays audio via the FMOD engine."),
-    ("bass", "media-control", "Plays audio via the BASS engine."),
-    ("quartz", "media-control", "Plays video via DirectShow."),
-    ("msvfw32", "media-control", "Plays video via Video for Windows (AVI)."),
-    ("vorbis", "media-control", "Decodes Ogg Vorbis audio."),
+    # Direction-neutral on purpose: dsound is DirectSound playback AND DirectSoundCapture,
+    # winmm is waveOut AND waveIn — a 1990 installation's report asserted "plays audio" for a work
+    # that only CAPTURES the microphone. Linkage says "can", never "does"; the function-level
+    # hints below refine direction deterministically when the import names allow it.
+    ("dsound", "media-control", "Links DirectSound — audio output and/or capture."),
+    ("winmm", "media-control", "Links winmm — audio/MIDI/MCI output and/or waveIn capture."),
+    ("openal", "media-control", "Links OpenAL — 3D audio output and/or capture."),
+    ("fmod", "media-control", "Links the FMOD audio engine."),
+    ("bass", "media-control", "Links the BASS audio engine."),
+    ("quartz", "media-control", "Links DirectShow (video/audio playback graphs)."),
+    ("msvfw32", "media-control", "Links Video for Windows (AVI)."),
+    ("vorbis", "media-control", "Links an Ogg Vorbis codec."),
     ("flash.ocx", "embeds-runtime", "Embeds the Flash Player ActiveX control (hosts a .swf)."),
     ("swflash", "embeds-runtime", "Embeds the Flash Player ActiveX control (hosts a .swf)."),
     ("mshtml", "embeds-runtime", "Embeds Trident (Internet Explorer HTML engine)."),
@@ -78,6 +84,16 @@ _FUNC_HINTS: tuple[tuple[str, str, str], ...] = (
     ("shellexecute", "shells-out", "Launches a file/URL via the shell (ShellExecute)."),
     ("urldownloadtofile", "network-call", "Downloads a URL to disk (URLDownloadToFile)."),
     ("createfile", "file-io", "Reads/writes local files."),
+    # Audio DIRECTION, settled by the import names the linkage line can't settle:
+    (
+        "directsoundcapturecreate",
+        "media-control",
+        "CAPTURES audio (DirectSoundCapture — microphone/line input).",
+    ),
+    ("waveinopen", "media-control", "CAPTURES audio (waveIn — microphone/line input)."),
+    ("directsoundcreate", "media-control", "Outputs audio (DirectSound playback)."),
+    ("waveoutopen", "media-control", "Outputs audio (waveOut playback)."),
+    ("playsound", "media-control", "Outputs audio (PlaySound)."),
 )
 
 
@@ -112,7 +128,7 @@ def pe_behavior(target: str, context: IntakeReport) -> list[Finding]:
     imports = _imports(p)
     if not imports:
         return []
-    member = p.name
+    member = target  # the member path, not its basename (same-named members stay apart)
     all_funcs = {f for funcs in imports.values() for f in funcs}
     findings: list[Finding] = []
     seen: set[str] = set()
@@ -139,13 +155,14 @@ def pe_behavior(target: str, context: IntakeReport) -> list[Finding]:
     for dll, funcs in imports.items():
         for needle, kind, summary in _DLL_BEHAVIORS:
             if needle in dll:
+                # media-control/network from the import TABLE is linkage, not observed behavior
+                # (a bidirectional DLL says nothing about direction; a linked WinSock may never
+                # connect) — MEDIUM, and the LLM judges. render stays HIGH: opengl32 has one job.
                 _b(
                     kind,
                     summary,
                     f"imports {dll}" + (f" ({', '.join(funcs[:4])})" if funcs else ""),
-                    Confidence.HIGH
-                    if kind in ("render", "network-call", "media-control")
-                    else Confidence.MEDIUM,
+                    Confidence.HIGH if kind == "render" else Confidence.MEDIUM,
                 )
     for needle, kind, summary in _FUNC_HINTS:
         hit = next((f for f in all_funcs if needle in f), None)
@@ -164,17 +181,30 @@ def pe_behavior(target: str, context: IntakeReport) -> list[Finding]:
         if not host or host in hosts:
             continue
         hosts.add(host)
-        _b("network-call", f"Reaches {url[:120]}", f"URL string in {member}", Confidence.HIGH)
+        # A URL STRING in the binary is an embedded literal, not an observed call — engine
+        # home pages and vendor credits live here too (anyflo.com). MEDIUM; the LLM judges
+        # whether the work actually reaches it.
+        _b(
+            "network-call",
+            f"Embeds URL string {url[:120]}",
+            f"URL string in {member}",
+            Confidence.MEDIUM,
+        )
         findings.append(
             Finding(
                 kind="fetch-mechanism",
                 layer=Layer.NETWORK,
                 target_path=member,
-                confidence=Confidence.HIGH,
+                confidence=Confidence.MEDIUM,
                 source_tool="pe_behavior (string scan)",
                 evidence=f"URL string in {member}",
-                summary=f"Reaches {host} at runtime.",
-                detail={"host": host, "tool": "pe_behavior"},
+                summary=f"Embeds URL string for {host} — whether it is reached needs judgment.",
+                detail={
+                    "host": host,
+                    "tool": "pe_behavior",
+                    "via": "strings",
+                    "needs_llm_opinion": True,
+                },
             )
         )
         if len(hosts) >= 24:

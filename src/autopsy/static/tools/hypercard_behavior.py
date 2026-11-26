@@ -423,7 +423,7 @@ def hypercard_behavior(target: str, context: IntakeReport) -> list[Finding]:
     text = _decode(data)
     if not _looks_like_stack(data, text, target):
         return []  # not a HyperCard stack — say nothing rather than guess
-    return hypertalk_behaviors(text, p.name)
+    return hypertalk_behaviors(text, target)
 
 
 __all__ = ["hypercard_behavior", "hypertalk_behaviors"]

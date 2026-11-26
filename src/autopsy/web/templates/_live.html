@@ -5,7 +5,7 @@
    - the .chat-say input is a stable sibling; sending appends the message immediately (no full swap).
    This replaced the earlier whole-#live-body outerHTML swap, which cleared+redrew every 2s. #}
 <div class="live">
-  <p class="job-id">job <code>{{ job_id }}</code></p>
+  <p class="job-id">job <code>{{ job_id }}</code> &middot; <a href="/">all analyses / new upload</a></p>
 
   <div id="live-head"
        hx-get="/ui/jobs/{{ job_id }}/head"
@@ -48,6 +48,11 @@
     <input type="text" name="body" id="chat-say-input" autocomplete="off"
            placeholder="Inject a thought — steer the analyst, add a fact, or answer its question. It sees everything you send.">
     <button type="submit">Send to analyst</button>
+    {# One click for the most common honest answer; the analyst then decides from the files. #}
+    <button type="button" class="dont-know"
+            hx-post="/ui/jobs/{{ job_id }}/say"
+            hx-vals='{"body": "{{ dont_know }}"}'
+            hx-target="#chat-log" hx-swap="beforeend">I don&rsquo;t know</button>
   </form>
 
   <div class="live-foot">

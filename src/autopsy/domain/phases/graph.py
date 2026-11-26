@@ -11,8 +11,9 @@ from pathlib import Path
 
 from autopsy.domain.graph import build_run_graph
 from autopsy.domain.model import IntakeReport
+from autopsy.domain.phases.findings import stamp_target_sha256
 
-_DEFAULT_GRAPH_NODE_BUDGET = 1200
+_DEFAULT_GRAPH_NODE_BUDGET = 4000
 _DEFAULT_NETWORK_BUDGET = 15
 
 
@@ -47,6 +48,7 @@ def _build_graph_phase(
             n.deep_read = n.deep_read or was[0]
             n.important = n.important or was[1]
     kb.run_graph = graph
+    stamp_target_sha256(kb)  # findings folded before the digests existed
     orphans = sum(1 for n in graph.nodes if n.detail.get("orphan"))
     kb.phase_trace.append(
         f"build-graph: {len(graph.nodes)} node(s), {len(graph.edges)} edge(s), "

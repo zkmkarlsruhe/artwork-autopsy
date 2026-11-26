@@ -1,5 +1,8 @@
 [Unit]
-Description=artwork-autopsy bench auto-updater (mirror origin/main, rebuild fleet)
+# MANUAL one-shot, NOT timer-driven: `sudo systemctl start bench-autoupdate.service` mirrors the
+# bench to current origin/main and rebuilds the fleet. There is no .timer on purpose (a recurring
+# mirror recreated the fleet mid-run and cancelled in-flight analysis jobs).
+Description=artwork-autopsy bench updater (manual: mirror origin/main, rebuild fleet)
 Documentation=file:///home/scharc/vmctl/artwork-autopsy/docs/bench-autoupdate.md
 Wants=network-online.target docker.service
 After=network-online.target docker.service

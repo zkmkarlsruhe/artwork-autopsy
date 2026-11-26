@@ -1,7 +1,7 @@
 """The polyglot cross-format chain — encoded as a fixture + the behavior-map linker's TARGET.
 
 The ``examples/breaking-news-mini`` fixture is a born-digital work whose behaviour is a chain that
-crosses three languages (the real "Breaking the News" shape):
+crosses three languages (the shape of a real PHP+Flash news work):
 
     index.html  --POST-->  submit.php  --shell_exec-->  getnews.sh  --curl-->  news-source.example
     (front-end)            (handler)                    (fetcher)              (live endpoint)

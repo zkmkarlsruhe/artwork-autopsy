@@ -76,6 +76,16 @@ async def test_cancel_stops_between_phases() -> None:
     assert list(ctx.kb.phase_trace) == ["first"]
 
 
+@pytest.mark.asyncio
+async def test_cancel_inside_the_last_phase_still_marks_the_run_cancelled() -> None:
+    # a per-item loop breaks on the stop and its phase returns normally; with no next boundary the
+    # engine's closing check must still raise, or the run reads as complete.
+    ctx = _ctx(_CancelAfter(1))
+    with pytest.raises(PipelineCancelled):
+        await run_plan([_mark("only")], ctx)
+    assert list(ctx.kb.phase_trace) == ["only"]
+
+
 def test_validate_accepts_valid_topological_order() -> None:
     plan = [
         Phase("static", lambda c: None, writes=frozenset({"findings", "entry_point"})),

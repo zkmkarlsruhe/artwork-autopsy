@@ -133,7 +133,10 @@ async def test_cartographer_grounds_flow_and_drops_work_and_invented(ws: Workspa
 
 @pytest.mark.asyncio
 async def test_map_endpoint_drops_junk(ws: Workspace) -> None:
-    # bare scheme, truncated prefix, and a Lingo expression are NOT endpoints — must be dropped
+    # bare scheme, truncated prefix, and a Lingo expression are NOT endpoints — must be dropped;
+    # so is a well-formed host no file of the work names (a runtime's catalog download host)
+    Path(ws.roots[0].path, "links.txt").write_text("see http://REAL.example/x\n")
+    Path(ws.roots[0].path, "app.bin").write_bytes("http://wide.example/".encode("utf-16-le"))
     kb = _kb()
     step = [0]
 
@@ -144,6 +147,8 @@ async def test_map_endpoint_drops_junk(ws: Workspace) -> None:
             ToolCallPart(tool_name="map_endpoint", args={"value": "http://www..."}),
             ToolCallPart(tool_name="map_endpoint", args={"value": 'member("URL2").text'}),
             ToolCallPart(tool_name="map_endpoint", args={"value": "http://real.example/x"}),
+            ToolCallPart(tool_name="map_endpoint", args={"value": "http://dl.runtime.example"}),
+            ToolCallPart(tool_name="map_endpoint", args={"value": "http://wide.example/"}),
         ]
         if step[0] <= len(seq):
             return ModelResponse(parts=[seq[step[0] - 1]])
@@ -153,7 +158,8 @@ async def test_map_endpoint_drops_junk(ws: Workspace) -> None:
 
     graph = await run_graph_refinement(kb, ws, Settings(), model=FunctionModel(script))
     net = {n.id for n in graph.nodes if n.role is NodeRole.NETWORK}
-    assert net == {"http://real.example/x"}  # only the one real endpoint survived
+    # the endpoints the work's files name survive (a Windows binary's wide string too)
+    assert net == {"http://real.example/x", "http://wide.example/"}
 
 
 @pytest.mark.asyncio
@@ -260,3 +266,36 @@ async def test_reconciliation_empty_when_analyst_maps_nothing(tmp_path: Path) ->
     assert rec is not None
     assert rec.convergent == [] and rec.divergent == []
     assert rec.absent == ["PLAY.exe -reads-> movie.dcr"]
+
+
+@pytest.mark.asyncio
+async def test_map_endpoint_links_only_a_referrer_that_writes_the_address(ws: Workspace) -> None:
+    # the model attributes the address to a file that never writes it: the endpoint stays, the
+    # edge does not (an edge from a source file would class the address as a fetch in its code)
+    kb = _kb()
+    step = [0]
+
+    def script(messages, info):
+        step[0] += 1
+        seq = [
+            ToolCallPart(
+                tool_name="map_endpoint",
+                args={"value": "http://art.example/api", "reached_from": "PLAY.exe"},
+            ),
+            ToolCallPart(
+                tool_name="map_endpoint",
+                args={
+                    "value": "http://art.example/api",
+                    "reached_from": "analysis:director/script.ls",
+                },
+            ),
+        ]
+        if step[0] <= len(seq):
+            return ModelResponse(parts=[seq[step[0] - 1]])
+        from pydantic_ai.messages import TextPart
+
+        return ModelResponse(parts=[TextPart(content="done")])
+
+    graph = await run_graph_refinement(kb, ws, Settings(), model=FunctionModel(script))
+    srcs = {e.src for e in graph.edges if e.dst == "http://art.example/api"}
+    assert srcs == {"analysis:director/script.ls"}

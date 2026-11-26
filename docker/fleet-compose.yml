@@ -7,13 +7,17 @@ name: vmctl-autopsy
 
 services:
   db:
-    image: harbor.zkm.de/dockerhub-cache/library/postgres:17-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
+    image: harbor.zkm.de/dockerhub-cache/library/postgres:18-alpine@sha256:d3e1620b530c944afa6e887d22eb899824da68e19c52024bf98f5220c88a65b2
     environment:
       POSTGRES_USER: autopsy
       POSTGRES_PASSWORD: autopsy
       POSTGRES_DB: autopsy
     volumes:
-      - autopsy-pgdata:/var/lib/postgresql/data
+      # postgres 18 moved its data layout: the image now keeps a major-version subdirectory
+      # (/var/lib/postgresql/18/docker) and REFUSES to start when it finds a mount at the old
+      # /var/lib/postgresql/data path — even an empty one ("unused mount/volume").
+      # See docker-library/postgres#1259. Mount the parent, not the data dir.
+      - autopsy-pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U autopsy -d autopsy"]
       interval: 3s

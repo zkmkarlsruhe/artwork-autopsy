@@ -23,7 +23,9 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field
 
 from autopsy.domain.behavior_map import BehaviorNodeKind
-from autopsy.domain.model import IntakeReport
+from autopsy.domain.model import IntakeReport, Unknown
+from autopsy.domain.network_profile import classify_network_use, computed_clause
+from autopsy.domain.runbook import base_vm_label
 from autopsy.domain.runtime_graph import NodeRole
 
 #: How many endpoints / unknowns to spell out before collapsing the tail into a "(+N more)" count.
@@ -49,11 +51,15 @@ class ReportSummary(BaseModel):
     confidence: str = ""
     complete: bool = False
     partial: bool = False
-    unknowns: list[str] = Field(default_factory=list)
+    unknowns: list[Unknown] = Field(default_factory=list)  # the not-yet-answered ones
     unknowns_overflow: int = 0
     hallucinated: list[str] = Field(default_factory=list)
     citations_valid: int | None = None
     verdict: str = ""
+    #: ``classify_network_use(kb).verdict`` (none / mentions-only / fetches) + its plain sentence —
+    #: recomputed, so a manifest written before ``network_use`` existed reads right too.
+    network_use: str = "none"
+    network_line: str = ""
 
 
 def _dedupe(items: list[str]) -> list[str]:
@@ -76,9 +82,9 @@ def build_report_summary(kb: IntakeReport) -> ReportSummary:
 
     headline = (inv.what_it_is if inv and inv.what_it_is else "") or (kb.verdict or "")
 
-    host_line = host.base_os or ""
-    if host.arch:
-        host_line = f"{host_line} ({host.arch})" if host_line else host.arch
+    host_line = (
+        base_vm_label(host) if host.base_os and host.arch else (host.base_os or host.arch or "")
+    )
 
     runtimes = _dedupe(list(guest.runtime))
     if not runtimes and inv and inv.runtime:
@@ -98,7 +104,14 @@ def build_report_summary(kb: IntakeReport) -> ReportSummary:
     endpoints_overflow = max(0, len(endpoints) - _ENDPOINT_CAP)
     endpoints = endpoints[:_ENDPOINT_CAP]
 
-    unknowns = _dedupe(inv.unknowns) if inv else []
+    # de-duped by question; an answered one is no longer an open question
+    unknowns = list(
+        {
+            u.question.strip(): u
+            for u in (inv.unknowns if inv else [])
+            if u.status != "answered" and u.question.strip()
+        }.values()
+    )
     unknowns_overflow = max(0, len(unknowns) - _UNKNOWN_CAP)
     unknowns = unknowns[:_UNKNOWN_CAP]
 
@@ -126,6 +139,8 @@ def build_report_summary(kb: IntakeReport) -> ReportSummary:
         hallucinated=hallucinated,
         citations_valid=citations_valid,
         verdict=kb.verdict or "",
+        network_use=classify_network_use(kb).verdict,
+        network_line=network_line(kb),
     )
 
 
@@ -142,23 +157,45 @@ def _host_of(endpoint_id: str) -> str:
     return host.split("@")[-1].split(":")[0] or raw
 
 
-#: Endpoint origins that are runtime/toolchain noise, not something the artwork itself reaches for.
-_NOISE_ORIGINS = frozenset({"runtime", "library", "installer"})
-
-
 def _endpoint_hosts(kb: IntakeReport) -> list[str]:
-    """Distinct hosts the ARTWORK reaches — runtime/library noise (e.g. a schema URL) dropped.
+    """Distinct hosts the WORK's code fetches or opens (``network_use.fetched``). An address only
+    named in text or metadata, commodity infrastructure, a namespace, or a bundled player's own URL
+    is never 'the internet the work pulls data from' — and there is no fall-back to all endpoints
+    when none qualifies: then the work has no network use."""
+    return list(classify_network_use(kb).fetched)
 
-    The endpoints table still shows every address with its judged origin; the plain-language
-    reading names only the ones that belong to the work, so a curator is not told the piece
-    'pulls data from' a spec reference it merely mentions."""
-    artwork = [
-        ep
-        for ep in kb.layers.network.endpoints
-        if (getattr(ep, "origin", "") or "") not in _NOISE_ORIGINS
-    ]
-    hosts = _dedupe([_host_of(ep.url) for ep in (artwork or kb.layers.network.endpoints)])
-    return hosts
+
+def network_line(kb: IntakeReport) -> str:
+    """One plain sentence on whether the work uses the internet, from ``network_use``."""
+    use = classify_network_use(kb)
+    opens = f"; it also links out to {', '.join(use.opened[:3])}" if use.opened else ""
+    if use.verdict == "fetches":
+        from autopsy.domain.phases.synthesis import fetch_clause  # synthesis -> summary (lazy)
+
+        what = "; it ".join(
+            c
+            for c in (fetch_clause(kb, use.fetched) if use.fetched else "", computed_clause(use))
+            if c
+        )
+        return f"Uses the internet: it {what}{opens}."
+    if use.verdict == "opens" and not use.opened:
+        return f"Uses the internet: it {computed_clause(use)}."
+    if use.verdict == "opens":
+        return (
+            f"Uses the internet when the visitor follows its links: it opens pages on "
+            f"{', '.join(use.opened[:3])} (nothing is fetched by itself)."
+        )
+    if use.verdict == "mentions-only":
+        return (
+            f"Does not fetch anything from the internet; web addresses only appear in its text or "
+            f"metadata ({', '.join(use.mentioned[:3])})."
+        )
+    if kb.layers.network.endpoints:
+        return (
+            "Does not use the internet: every address found belongs to the runtime, a bundled "
+            "player, or document/metadata boilerplate."
+        )
+    return "Does not use the internet: no network address was found."
 
 
 def _has_hardware(kb: IntakeReport) -> str | None:
@@ -173,10 +210,13 @@ def _plain_behaviours(kb: IntakeReport) -> list[str]:
     assets), NOT from the analyst's technical capability sentences (those stay, verbatim, in the
     behaviours table for engineers). No programming knowledge assumed."""
     phrases: list[str] = []
-    hosts = _endpoint_hosts(kb)
-    if hosts:
-        where = f" ({', '.join(hosts[:2])})" if hosts else ""
-        phrases.append(f"pulls data from the internet{where}")
+    use = classify_network_use(kb)
+    if use.fetched:
+        phrases.append(f"pulls data from the internet ({', '.join(use.fetched[:2])})")
+    elif use.runtime_computed:
+        phrases.append("reaches the internet at an address it computes while running")
+    if use.opened:
+        phrases.append(f"links out to web pages ({', '.join(use.opened[:2])})")
     hw = _has_hardware(kb)
     if hw:
         phrases.append(f"controls physical hardware through a direct cable connection ({hw})")
@@ -209,10 +249,13 @@ def run_graph_reading(kb: IntakeReport) -> str:
             "pieces load in is still uncertain."
         )
     tail = []
-    if net:
-        hosts = _endpoint_hosts(kb)
-        where = f" — mainly {', '.join(hosts[:2])}" if hosts else ""
-        tail.append(f"reaches out to the internet{where}, most likely to fetch live or remote data")
+    if net and (hosts := _endpoint_hosts(kb)):
+        tail.append(
+            f"reaches out to the internet — mainly {', '.join(hosts[:2])}, most likely to fetch "
+            "live or remote data"
+        )
+    elif net and (links := classify_network_use(kb).opened):
+        tail.append(f"links out to web pages on {', '.join(links[:2])}")
     hw = _has_hardware(kb)
     if hw:
         tail.append(f"controls physical hardware through a direct cable connection ({hw})")
@@ -242,5 +285,6 @@ __all__ = [
     "ReportSummary",
     "behavior_map_reading",
     "build_report_summary",
+    "network_line",
     "run_graph_reading",
 ]

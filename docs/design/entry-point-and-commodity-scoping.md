@@ -2,7 +2,7 @@
 
 Status: DESIGN (2026-08-04). Supersedes the auto-collapse behaviour in `domain/scoping.py`
 (`detect_opaque_subtrees`) for the ambiguous-bundle case. Motivated by a live failure on a Unity
-Windows build (`roaming.zip`).
+Windows build (a net-art Unity work).
 
 ## 1. The problem — "blind entry-point pick"
 
@@ -17,12 +17,12 @@ system must, **without executing anything**, decide two coupled things:
 These are coupled: the entry point *anchors* the work, and everything the work does not reach or
 author is a candidate for the commodity layer.
 
-### The failure that motivated this (roaming.zip, Unity)
+### The failure that motivated this (a Unity work)
 
 The bundle's payload dir `Build_2_9_2025/` held:
 
-- `JODI_COM_BROWSER_VISUALIZATION.exe` (666 KB) — **the artwork** (top-level launcher).
-- `JODI_..._Data/Managed/Assembly-CSharp.dll` — **the artist's compiled C#** (authored code).
+- `<WORK>.exe` (666 KB) — **the artwork** (top-level launcher).
+- `<WORK>_Data/Managed/Assembly-CSharp.dll` — **the artist's compiled C#** (authored code).
 - `UnityPlayer.dll` (30 MB), `MonoBleedingEdge/`, ~200 stock `UnityEngine.*` / `Unity.*` DLLs —
   genuine commodity runtime.
 - `UnityCrashHandler64.exe` — a Unity helper (commodity).
@@ -167,7 +167,7 @@ entry-point question, and **moves it before the destructive collapse** — shift
 subtract* from the density heuristic to the judge. It is an evolution of the existing seam, not a new
 one.
 
-Prototype: `scripts/proto_entry_judge.py` (validated 3/3 on roaming/babel/reconnoitre — the Unity
+Prototype: `scripts/proto_entry_judge.py` (validated 3/3 on three corpus works — the Unity
 interleaved case, a cross-platform Mac+Win dual entry, and a native multi-variant dual entry).
 
 **Inputs to the agent:**
@@ -223,7 +223,7 @@ file; the paper states application signatures for DROID/Siegfried "do not exist"
 central registry for software applications … a gap we will aim to fill in the future."
 [^rhizome]: Rhizome, "How to Preserve Your Flash Artwork Before It's Too Late" (2020) — back up
 source `.fla` + published `.swf`/`.flv` + embedding web files; compare the emulated version to
-documentation; record a guided screencast (optionally the Dullaart-Sakrowski Method).
+documentation; record a guided screencast.
 [^die]: Detect-It-Easy (DIE) — determines coarse file type (MSDOS/PE/ELF/MACH/…) then loads that
 type's signature scripts to detect packers/cryptors/compilers/protectors; used as first-triage to
 tell py2exe/PyInstaller/other before extraction.

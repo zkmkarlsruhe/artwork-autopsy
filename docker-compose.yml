@@ -22,7 +22,7 @@ services:
   db:
     # The job store: jobs / job_events / job_messages. The whole orchestrator is Postgres-backed
     # (atomic FOR UPDATE SKIP LOCKED claims, heartbeat requeue, the chat channel).
-    image: postgres:17-alpine
+    image: postgres:18-alpine@sha256:77f585114c32fbca283dc835b0596f4e52b51b4c6662d7810b2f4084f60a1873
     environment:
       POSTGRES_USER: autopsy
       POSTGRES_PASSWORD: autopsy
@@ -32,7 +32,9 @@ services:
       TZ: Europe/Berlin
       PGTZ: Europe/Berlin
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      # postgres 18+ keeps a major-version subdirectory and refuses a mount at the old
+      # /var/lib/postgresql/data path (docker-library/postgres#1259) — mount the parent.
+      - pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U autopsy -d autopsy"]
       interval: 3s
@@ -45,6 +47,10 @@ services:
       dockerfile: docker/Dockerfile
     image: artwork-autopsy:dev
     command: uvicorn autopsy.api:create_app --factory --host 0.0.0.0 --port 8000
+    # The API only accepts uploads and serves reports (uploads stream to disk, they are never
+    # read whole), so it needs far less than the runner — and a limit keeps a wedged request
+    # from starving the machine the runner is working on.
+    mem_limit: 2g
     env_file: .env
     ports:
       - "8099:8000"
@@ -68,6 +74,17 @@ services:
       context: .
       dockerfile: docker/Dockerfile
     command: autopsy runner
+    # Docker SIGTERMs on stop and SIGKILLs 10s later by default — far too short for the runner to
+    # ask its child for a partial and for that child to compose one (graceful_stop_s, 120s). With
+    # the default grace a deploy silently threw away whatever the analyst had found. Give the
+    # whole handshake room, plus slack for the artifact write.
+    stop_grace_period: 150s
+    # The runner is the process that walks an UNTRUSTED bundle: it unpacks archives, hands
+    # members to parsers, and buffers side-car traffic. The read caps and the job unpack budget
+    # bound the ordinary paths, but a limit here is what makes a miss survivable — without one an
+    # OOM takes the host and every other container with it, which is how a single hostile (or
+    # merely enormous) artwork becomes a fleet outage. Generous: real bundles are large.
+    mem_limit: 8g
     env_file: .env
     environment:
       TZ: Europe/Berlin  # house timezone (match db + host; consistent log/job timestamps)
@@ -156,7 +173,7 @@ services:
   pyghidra-mcp:
     # Headless Ghidra + JVM over MCP (streamable-http on :8000, path /mcp/). Reached via HTTP (no
     # docker exec); import_binary only READS binary_path, so /state is read-only here. ~5 GB image.
-    image: clearbluejar/pyghidra-mcp:0.2.3
+    image: clearbluejar/pyghidra-mcp:0.2.7@sha256:f433dd622b4b1c9637476a6ad4bde310ae63b661838c50eaf7d62a8402e73fa9
     profiles: ["re"]
     command: ["-t", "streamable-http", "--host", "0.0.0.0", "--port", "8000"]
     ports:
@@ -192,19 +209,19 @@ services:
   # --- JVM characterization side-cars (profile `sidecars`) ---------------------------------------
 
   tika:
-    image: apache/tika:3.3.1.0-full
+    image: apache/tika:3.3.1.0-full@sha256:d8e6ed96260ad89307a93195a1b856102987a818ac648502f8efbaf313d32470
     profiles: ["sidecars"]
     ports:
       - "9998:9998"
 
   jhove:
-    image: openpreserve/jhove-rest:latest
+    image: openpreserve/jhove-rest:latest@sha256:340438eabf1c0924b1077c5aafd82c66140ca9b2f970cb91062603f6d77dc99c
     profiles: ["sidecars"]
     ports:
       - "8080:8080"
 
   minio:
-    image: minio/minio:RELEASE.2025-01-20T14-49-07Z
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e
     profiles: ["s3"]
     command: server /data --console-address ":9001"
     environment:

@@ -408,7 +408,7 @@ are kept rather than deleted so the reasoning stays with the result.
   note). The distinction between "we looked and found nothing" and "nobody looked" is the job.
 - **The deep read followed empty data forks.** A classic-Mac program keeps its code in the RESOURCE
   fork, so an HFS extraction writes the data fork as a zero-byte file. Every routing decision was
-  correct and the decompiler still got an empty file — on Border Patrol that file is the ENTRY POINT
+  correct and the decompiler still got an empty file — on a 1994 Max installation that file is the ENTRY POINT
   (`MAXplay 3.0` = 0 bytes, `MAXplay 3.0.rsrc` = 589 KB). This affected EVERY classic-Mac work for
   as long as the tool has existed and only became visible through the coverage guard above. Fixed in
   `deep_read_carrier()`; the run afterwards read 15040 strings and 9 net-operation sites out of the

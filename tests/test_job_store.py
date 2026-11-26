@@ -11,12 +11,16 @@ Local throwaway instance::
       postgres:17-alpine
 
 Without it every test here is skipped — never failed for lack of infrastructure (the repo's
-skip-if-absent infra pattern, same as ``test_s3.py``). Gated behind the ``integration`` marker.
+skip-if-absent infra pattern). With the URL SET and no Postgres answering
+the fixture fails instead (CI provides the service; a broken one must not pass as skipped).
+Gated behind the ``integration`` marker.
 """
 
 from __future__ import annotations
 
+import os
 import threading
+import time
 import uuid
 
 import pytest
@@ -38,7 +42,9 @@ def store() -> JobStore:
     js = JobStore(settings.database_url, pool_size=6)
     try:
         js.ensure_schema()
-    except Exception as exc:  # no postgres — skip, never fail
+    except Exception as exc:  # no postgres — skip, unless one was promised via the env (CI)
+        if os.environ.get("AUTOPSY_JOBSTORE__DATABASE_URL"):
+            raise
         pytest.skip(f"no Postgres reachable at {settings.database_url}: {exc}")
     yield js
     js.close()
@@ -562,3 +568,196 @@ def test_resubmit_and_resume_clear_cancel_flag(store: JobStore) -> None:
 
     while (c := store.claim("cancel-runner")) is not None:
         store.finish(c["job_id"], "failed", error="drained by test")
+
+
+def test_concurrent_ensure_schema_does_not_deadlock(store: JobStore) -> None:
+    """N children start at once and each applies the DDL — measured on the bench as "deadlock
+    detected" -> child exit 1 -> requeue. The advisory lock serializes them."""
+    settings = Settings().jobstore
+    errors: list[BaseException] = []
+
+    def _one() -> None:
+        js = JobStore(settings.database_url, pool_size=1)
+        try:
+            js.ensure_schema()
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            js.close()
+
+    threads = [threading.Thread(target=_one) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert errors == []
+
+
+def _take(store: JobStore, job_id: str, runner: str) -> dict:
+    while (c := store.claim(runner)) is not None:
+        if c["job_id"] == job_id:
+            return c
+        store.finish(c["job_id"], "failed", error="drained by test")
+    raise AssertionError("job never came up")
+
+
+def _age(store: JobStore, job_id: str, seconds: int) -> None:
+    with store._pool.connection() as conn:
+        conn.execute(
+            "UPDATE jobs SET heartbeat_at = now() - make_interval(secs => %s) WHERE job_id = %s",
+            (seconds, job_id),
+        )
+
+
+def test_superseded_attempt_cannot_heartbeat_requeue_fail_or_emit(store: JobStore) -> None:
+    """Fleet triple-run (bench): the sweep requeued a live job, a second runner claimed it, and
+    the first runner later requeued it AGAIN from its stale reconcile ("child died (exit 0) ->
+    queued") — two attempts in one workspace. Every runner-side write is fenced on the claim
+    identity now: the superseded attempt sees ``heartbeat() -> False`` and changes nothing."""
+    job = _job()
+    store.submit(job, timeout_s=60)
+    a = _take(store, job.job_id, f"runner-a-{uuid.uuid4().hex[:6]}")
+    assert store.heartbeat(job.job_id, owner=a["claimed_by"], attempt=a["attempt"]) is True
+    _age(store, job.job_id, 3600)
+    assert job.job_id in store.requeue_stale(stale_after_s=90)
+    b = _take(store, job.job_id, f"runner-b-{uuid.uuid4().hex[:6]}")
+    assert b["attempt"] == a["attempt"] + 1
+
+    old = {"owner": a["claimed_by"], "attempt": a["attempt"]}
+    assert store.heartbeat(job.job_id, **old) is False
+    assert store.requeue_crashed(job.job_id, "child died (exit 0)", **old) == "superseded"
+    assert store.fail_if_active(job.job_id, "timeout", **old) is False
+    store.request_cancel(job.job_id, **old)
+    store.emit_event(job.job_id, "investigate", "orphan speaking", **old)
+    assert store.finish(job.job_id, "done", result={"who": "a"}, **old) is False
+
+    row = store.get_job(job.job_id)
+    assert row["status"] == "claimed" and row["claimed_by"] == b["claimed_by"]
+    assert row["attempt"] == b["attempt"] and row["error"] is None
+    assert store.is_cancel_requested(job.job_id) is False
+    assert [e["message"] for e in store.events(job.job_id)] == []
+    assert store.heartbeat(job.job_id, owner=b["claimed_by"], attempt=b["attempt"]) is True
+    store.finish(job.job_id, "failed", error="drained by test")
+
+
+def test_stale_sweep_spares_a_job_whose_runner_is_alive(store: JobStore) -> None:
+    """A stale job heartbeat alone is not death when the claiming runner still stamps its own
+    liveness (one wedged connection); past the hard horizon the job is recovered anyway."""
+    job = _job()
+    store.submit(job, timeout_s=60)
+    rid = f"live-runner-{uuid.uuid4().hex[:6]}"
+    _take(store, job.job_id, rid)
+    store.runner_seen(rid)
+    _age(store, job.job_id, 300)  # 300 s > 90 s stale, < 10 x 90 s
+    assert job.job_id not in store.requeue_stale(stale_after_s=90)
+    assert store.get_job(job.job_id)["status"] == "claimed"
+    _age(store, job.job_id, 3600)
+    assert job.job_id in store.requeue_stale(stale_after_s=90)
+    while (c := store.claim("cleanup")) is not None:
+        store.finish(c["job_id"], "failed", error="drained by test")
+
+
+def test_workspace_lock_admits_one_attempt(store: JobStore) -> None:
+    jid = f"ws-{uuid.uuid4().hex[:8]}"
+    first = store.lock_workspace(jid, wait_s=0)
+    assert first is not None
+    assert store.lock_workspace(jid, wait_s=0) is None, "two attempts in one workspace"
+    first.close()  # the holder stops (or dies): the lock goes with its connection
+    second = store.lock_workspace(jid, wait_s=5)
+    assert second is not None
+    second.close()
+
+
+def test_heartbeat_lands_within_a_second_while_the_workspace_lock_is_held(store: JobStore) -> None:
+    """Bench: every running job logged "heartbeat failed (lock timeout)". The workspace lock is a
+    session advisory lock on its own autocommit connection — it must never touch the jobs row."""
+    job = _job()
+    store.submit(job, timeout_s=60)
+    c = _take(store, job.job_id, f"runner-{uuid.uuid4().hex[:6]}")
+    ident = {"owner": c["claimed_by"], "attempt": c["attempt"]}
+    held = store.lock_workspace(job.job_id, wait_s=0)
+    assert held is not None
+    try:
+        for _ in range(3):
+            t0 = time.monotonic()
+            assert store.heartbeat(job.job_id, **ident) is True
+            store.emit_event(job.job_id, "static-1", "tick", **ident)
+            assert time.monotonic() - t0 < 1.0
+    finally:
+        held.close()
+    store.finish(job.job_id, "failed", error="drained by test")
+
+
+def test_runner_fence_check_reads_without_a_row_lock(store: JobStore) -> None:
+    """The runner's per-period check is a read: it answers while another transaction holds the
+    row (the child's stamp), and says False once the claim belongs to another attempt."""
+    import psycopg
+
+    job = _job()
+    store.submit(job, timeout_s=60)
+    c = _take(store, job.job_id, f"runner-{uuid.uuid4().hex[:6]}")
+    ident = {"owner": c["claimed_by"], "attempt": c["attempt"]}
+    with psycopg.connect(Settings().jobstore.database_url) as holder:
+        holder.execute("UPDATE jobs SET heartbeat_at = now() WHERE job_id = %s", (job.job_id,))
+        t0 = time.monotonic()
+        assert store.holds_claim(job.job_id, **ident) is True
+        assert time.monotonic() - t0 < 1.0
+        holder.rollback()
+    assert (
+        store.holds_claim(job.job_id, owner=ident["owner"], attempt=ident["attempt"] + 1) is False
+    )
+    store.finish(job.job_id, "failed", error="drained by test")
+
+
+def test_ensure_schema_on_a_current_schema_takes_no_table_lock(store: JobStore) -> None:
+    """The DDL ran on every child start and its AccessExclusiveLock queued the fleet's heartbeat
+    UPDATEs (bench: DeadlockDetected). On a current schema it must not touch the table at all:
+    here it returns while another transaction holds a row lock on ``jobs``."""
+    import psycopg
+
+    job = _job()
+    store.submit(job, timeout_s=60)
+    url = Settings().jobstore.database_url
+    with psycopg.connect(url) as holder:
+        holder.execute("UPDATE jobs SET priority = priority WHERE job_id = %s", (job.job_id,))
+        other = JobStore(url, pool_size=1)
+        done = threading.Event()
+
+        def _ensure() -> None:
+            other.ensure_schema()
+            done.set()
+
+        t = threading.Thread(target=_ensure, daemon=True)
+        t.start()
+        assert done.wait(10), "ensure_schema queued behind a jobs row lock — DDL on a hot path"
+        other.close()
+        holder.rollback()
+    store.finish(job.job_id, "failed", error="drained by test")
+
+
+def test_member_index_counts_other_works_and_a_rerun_replaces(store: JobStore) -> None:
+    tag = uuid.uuid4().hex[:8]
+    lib, own = f"lib-{tag}", f"own-{tag}"
+    for w in ("a", "b", "c"):
+        store.record_members(f"{tag}-{w}", [(lib, f"shared.dll@1.2.{tag}"), (f"{own}-{w}", "")])
+    store.record_members(f"{tag}-c", [(lib, f"shared.dll@1.2.{tag}"), (f"{own}-c", "")])
+    got = store.member_prevalence(f"{tag}-c", {lib, f"{own}-c", f"shared.dll@1.2.{tag}"})
+    assert got == {lib: 2, f"shared.dll@1.2.{tag}": 2}  # the work's own file: no other work
+
+
+def test_cancel_queued_and_recent_jobs(store: JobStore) -> None:
+    queued, claimed = _job(), _job()
+    store.submit(queued, timeout_s=60)
+    store.submit(claimed, timeout_s=60)
+    assert store.claim_specific(claimed.job_id, "test-runner-c", stale_after_s=60)
+    assert store.cancel_queued(queued.job_id, "cancelled") is True
+    assert store.get_job(queued.job_id)["status"] == "failed"
+    assert store.cancel_queued(claimed.job_id, "cancelled") is False  # a runner owns it now
+    assert store.get_job(claimed.job_id)["status"] == "claimed"
+    staged = _job()
+    store.submit(staged, timeout_s=60, claimable=False)
+    assert store.cancel_queued(staged.job_id, "cancelled") is True  # a re-run still staging
+    assert store.release_staged(staged.job_id) is False
+    recent = {r["job_id"]: r for r in store.recent_jobs(limit=500)}
+    assert recent[queued.job_id]["filename"] == "bundle.zip"
+    store.finish(claimed.job_id, "failed", error="drained by test")

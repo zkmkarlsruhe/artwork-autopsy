@@ -7,13 +7,18 @@ Reasoner failure is isolated per-member and logged; the ``--no-llm`` StubReasone
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
-from autopsy.domain.model import IntakeReport
+from autopsy.domain.model import Finding, IntakeReport
+from autopsy.domain.orchestration.context import cancel_requested
 from autopsy.domain.phases._shared import _member_target
 from autopsy.domain.phases.findings import _add_findings
 from autopsy.domain.ports import Reasoner
 from autopsy.domain.scoping import is_generated_file
+
+#: Fast-tier classify calls in flight at once (the process-wide LLM throttle's default allowance).
+_QUICK_PASS_CONCURRENCY = 4
 
 #: The quick-pass fast-tier cap now lives on ``Limits.quick_pass_cap`` (H7 — one budget object); the
 #: orchestrator passes it in as ``cap=`` and this phase keeps taking ``cap`` explicitly (tests pass it).
@@ -81,17 +86,27 @@ async def _quick_pass_phase(
     if not text:
         kb.phase_trace.append("quick-pass: 0 text member(s) routed to the fast tier")
         return 0
+    # The calls are independent one-shots: run them side by side (the process-wide LLM throttle
+    # still bounds what reaches the gateway). One after another they took 4-18 min per work.
+    gate = asyncio.Semaphore(_QUICK_PASS_CONCURRENCY)
+
+    async def _one(rel: str) -> list[Finding] | Exception | None:
+        async with gate:
+            if cancel_requested():
+                return None
+            try:
+                return await reasoner.classify(_member_target(workspace, rel), kb)
+            except Exception as exc:  # graceful degradation — never crash the pipeline
+                return exc
+
     added = 0
     failures = 0
-    for rel in text:
-        abspath = _member_target(workspace, rel)
-        try:
-            added += _add_findings(kb, await reasoner.classify(abspath, kb))
-        except (
-            Exception
-        ) as exc:  # graceful degradation — the LLM path must never crash the pipeline
+    for rel, got in zip(text, await asyncio.gather(*(_one(r) for r in text)), strict=True):
+        if isinstance(got, Exception):
             failures += 1
-            kb.phase_trace.append(f"quick-pass: classify failed on {rel}: {exc}")
+            kb.phase_trace.append(f"quick-pass: classify failed on {rel}: {got}")
+        elif got is not None:
+            added += _add_findings(kb, got, phase="quick-pass")
     kb.phase_trace.append(
         f"quick-pass: {len(text)} text member(s) -> fast tier, {added} new finding(s)"
         + (f", {failures} failed (degraded)" if failures else "")

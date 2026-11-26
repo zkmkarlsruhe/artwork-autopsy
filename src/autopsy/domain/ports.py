@@ -24,6 +24,7 @@ from autopsy.domain.model import (
     IntakeReport,
     InvestigationReport,
     KBDoc,
+    SynthesisDoc,
     UnderstandDoc,
     Workspace,
 )
@@ -180,6 +181,35 @@ class Reasoner(Protocol):
         an ``ungraded`` finding and the characterisation stands."""
         ...
 
+    async def synthesize(
+        self,
+        kb: IntakeReport,
+        fact_table: str,
+        questions: tuple[str, ...],
+        *,
+        prior: SynthesisDoc | None = None,
+        alias: str | None = None,
+        on_activity: Callable[[str], None] | None = None,
+    ) -> SynthesisDoc:
+        """Answer the four questions over the ASSEMBLED report, and name what does not hold up.
+
+        ``fact_table`` is the deterministic pairing produced by ``domain.phases.synthesis`` —
+        statements from parts of the report that never otherwise meet. The judgement is the model's:
+        which claims contradict each other, which rest on an assumption worth stating, which cannot
+        be answered at all. An OPEN answer must carry the question to put to a researcher; that is
+        the whole point of the status existing.
+
+        ``prior`` is the previous round's document when the researcher has since answered — so a
+        second pass revises rather than starts over. ``alias`` picks one configured model for this
+        pass; the caller varies it across the panel because model family, not pass count, is what
+        widens which contradictions get seen.
+        """
+        ...
+
+    def synthesis_panel(self) -> list[str]:
+        """The configured aliases for the synthesis passes, in order (at least one)."""
+        ...
+
     async def falsify_contracts(
         self,
         kb: IntakeReport,
@@ -212,7 +242,9 @@ class Reasoner(Protocol):
         an empty return (no LLM / failure) means 'fall back to the deterministic auto flags'."""
         ...
 
-    async def orient_bundle(self, portrait: BundlePortrait, kb: IntakeReport) -> BundleVerdict:
+    async def orient_bundle(
+        self, portrait: BundlePortrait, kb: IntakeReport, guidance: str = ""
+    ) -> BundleVerdict:
         """The ORIENTATION judge: from the deterministic bundle portrait (file tree + per-executable
         metadata) declare the entry point(s) and the WORK-vs-COMMODITY partition — the automated
         stand-in for the curator declaration the preservation field defers to (design note §5b). One
@@ -220,7 +252,12 @@ class Reasoner(Protocol):
         seam JUDGES it generically (never a hardcoded runtime list). Returns a PROPOSAL, never a
         destructive command: the phase keeps the anchor + summarises commodity, and asks the
         researcher when ``need_researcher``. MUST NOT raise — a failure/no-LLM returns a low-
-        confidence ``need_researcher`` verdict so the pipeline falls back to the deterministic path."""
+        confidence ``need_researcher`` verdict so the pipeline falls back to the deterministic path.
+
+        ``guidance`` is the researcher's answer to the judge's own question, on a SECOND pass: the
+        human supplies the evidence the bytes could not, and the judge re-reads the portrait with it
+        rather than the phase overwriting the verdict by hand. That keeps the division intact —
+        deterministic extracts, the judge judges, the human contributes knowledge, not a patch."""
         ...
 
     async def hint_endpoints(self, urls: list[str]) -> dict[str, str]:
@@ -384,12 +421,20 @@ class Limits:
     exact former constant values, so a default run is byte-identical."""
 
     member_cap: int = 2000  # static-1 all-files pass cap (sampled + logged beyond)
+    identity_research: bool = True  # config switch: may the analyst query external catalogues?
     static_workers: int = 0  # 0 = auto (min(32, cpu*2))
-    node_budget: int = 1200  # run-graph member-node cap
+    node_budget: int = 4000  # run-graph member-node cap (after sidecar folding)
     network_budget: int = 15  # mined network-node cap
     auto_network_cap: int = 10  # >this many endpoints → researcher scoping, no auto-resolve
     max_sessions: int = 3  # analyst re-seed ceiling
     ask_interval_s: int | None = None  # researcher circle-check interval (None = never ask)
+    #: ONE cumulative unpack allowance for the whole JOB (uncompressed bytes / extracted entries).
+    #: The unpack tool's bomb guard is per-archive and re-arms on every call, so nothing bounded a
+    #: job whose bundle holds many nested archives (breadth x rounds multiplied the per-archive cap).
+    #: Copied onto ``kb.budgets`` by ``phase1_static``; every extraction draws it down. Defaults are
+    #: the per-archive caps, so a normal single-bundle job is unchanged.
+    unpack_bytes: int = 32 * 1024**3
+    unpack_entries: int = 500_000
     # --- per-phase caps (formerly module constants in domain/phases/*) ---
     decompile_target_cap: int = 40  # carved runtime casts deep-read UNCONDITIONALLY
     #: DEFENSIVE runaway backstop for the deep-read FIXPOINT loop — NOT a coverage cap. Each round now
@@ -400,17 +445,39 @@ class Limits:
     deep_read_rounds: int = 40
     quick_pass_cap: int = 15  # TEXT members routed to the fast tier per quick pass (cost cap)
     code_semantics_cap: int = 600  # imperative-source members the code-semantics pass reads per run
-    causal_cap: int = (
-        1200  # source files the causal pass reads per run (bounds a huge decompiled tree)
-    )
+    #: Causal-pass ORIGINAL source members read per run. Skips are recorded as a coverage-gap finding.
+    causal_cap: int = 1200
+    #: Causal-pass source files read PER decompiled tree — a RUNAWAY guard, not a coverage limit
+    #: (causal findings fold past the finding budget). Measured: one authored Director movie carried
+    #: 1,484 distinct Lingo scripts; the vendored-jar explosion it guards against was 21,674 files.
+    causal_tree_cap: int = 5000
     diminishing_min: int = (
         5  # headless: min net-new findings/session before a session counts low-yield
     )
     diminishing_streak: int = 2  # headless: consecutive low-yield sessions that trip convergence
     identity_ceil_mult: int = 2  # identity fold-past ceiling as a multiple of the finding cap
+    #: How many independent synthesis passes to union before putting the result to a researcher.
+    #: Contradiction-finding turned out to be SAMPLING-limited, not capability-limited: four runs
+    #: of one model over one unchanged fact table returned 2-4 contradictions each, always the same
+    #: two, and six distinct ones across the set. A single pass therefore reports a draw, not a
+    #: finding. Passes are independent and deduped, so this trades a few cheap calls (~23 s each)
+    #: for coverage the prompt cannot buy.
+    synthesis_passes: int = 3
+    #: PER-PHASE finding budget. The cap exists to stop one phase following a path forever, so it
+    #: has to bind per phase — measured, a global cap does not: on two real bundles ``static-1``
+    #: alone folded 8001 and 8002 findings into an 8000 cap, and every later phase then lived off
+    #: the identity exemption. First past the post took the whole budget.
+    phase_max_findings: int = 8000
 
     @classmethod
-    def from_budgets(cls, *, budgets: Any, max_sessions: int, ask_interval_s: int | None) -> Limits:
+    def from_budgets(
+        cls,
+        *,
+        budgets: Any,
+        max_sessions: int,
+        ask_interval_s: int | None,
+        identity_research: bool = True,
+    ) -> Limits:
         """Map a ``config.BudgetSettings`` (+ the investigate loop's ``max_sessions``) to ``Limits``.
         Kept out of ``domain`` purity's way by taking the settings duck-typed — the entry point owns
         the config import, the domain only sees this flat value object."""
@@ -422,6 +489,9 @@ class Limits:
             auto_network_cap=budgets.max_auto_network_endpoints,
             max_sessions=max_sessions,
             ask_interval_s=budgets.ask_interval_s,
+            unpack_bytes=budgets.max_unpack_bytes,
+            unpack_entries=budgets.max_unpack_entries,
+            identity_research=identity_research,
         )
 
 
@@ -492,6 +562,16 @@ class SessionHost(Protocol):
         SIGKILL keeps the done-partial (store path); a no-op on the CLI."""
         ...
 
+    def member_prevalence(self, work: str, keys: set[str]) -> dict[str, int]:
+        """Cross-corpus member index: for each key (a content digest or a ``name@version`` key), in
+        how many works OTHER than ``work`` it occurs. Missing key = 0. ``{}`` with no index."""
+        ...
+
+    def record_members(self, work: str, rows: list[tuple[str, str]]) -> None:
+        """Feed the member index with this work's ``(digest, name_key)`` rows (replaces any earlier
+        rows of the same work — a re-run never counts twice). A no-op with no index."""
+        ...
+
 
 class NullSessionHost:
     """Headless no-op :class:`SessionHost` — no researcher, no store. Every interaction degrades
@@ -533,6 +613,12 @@ class NullSessionHost:
         return None
 
     def on_terminal(self, summary: dict[str, Any]) -> None:
+        return None
+
+    def member_prevalence(self, work: str, keys: set[str]) -> dict[str, int]:
+        return {}
+
+    def record_members(self, work: str, rows: list[tuple[str, str]]) -> None:
         return None
 
 

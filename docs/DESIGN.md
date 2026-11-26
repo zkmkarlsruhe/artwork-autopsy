@@ -666,11 +666,11 @@ that produced it):
       "note": "http://now-gone.example referenced; capture early / Wayback proxy" },
 
     // NEW — fidelity_risk: identity-defining EXPERIENTIAL properties (Part B #1), tagged by layer.
-    // If wrong, it is a DIFFERENT work. Documented: Flanagan's [phage] ran too fast to read on
-    // modern HW (guest/timing); jodi looked dead-flat on LCD vs CRT (host/display).
+    // If wrong, it is a DIFFERENT work. Documented: a 1990s Director piece ran too fast to read on
+    // modern HW (guest/timing); a net-art CD-ROM looked dead-flat on LCD vs CRT (host/display).
     { "kind": "fidelity_risk", "layer": "guest", "property": "frame-rate/timing",
       "note": "playback speed is identity-defining; modern HW may run too fast",
-      "verify_in_rvmc": true, "evidence": "Director tempo channel; cf. Flanagan [phage]" },
+      "verify_in_rvmc": true, "evidence": "Director tempo channel" },
     { "kind": "fidelity_risk", "layer": "host", "property": "display (CRT vs LCD)",
       "note": "designed for CRT; LCD flattens the intended look", "verify_in_rvmc": true }
   ],
@@ -977,8 +977,8 @@ runbook to a human-in-the-loop executor. So we are filling a gap, not duplicatin
 - "Supply the engine, own the original" — ScummVM https://www.scummvm.org/ · OpenMW https://openmw.org/
 - Variable Media Questionnaire / approach (artist-intent capture) — http://variablemedia.net/ ·
   Forging the Future / VM Network
-- Documented fidelity-loss cases — Mary Flanagan *[phage]* ran too fast to read; jodi flat on LCD vs
-  CRT (Rhizome / *Digital Preservation Coalition* born-digital-art literature)
+- Documented fidelity-loss cases — a 1990s Director piece ran too fast to read; a net-art CD-ROM flat
+  on LCD vs CRT (Rhizome / *Digital Preservation Coalition* born-digital-art literature)
 - Resource forks / HFS imaging — AppleDouble (libarchive) · hfsutils · HFSExplorer
   https://github.com/unsound/hfsexplorer
 - Flux imaging — KryoFlux https://kryoflux.com/ · Aaru https://aaru.app/

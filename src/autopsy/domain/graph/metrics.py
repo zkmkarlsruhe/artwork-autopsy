@@ -84,19 +84,25 @@ def _pagerank(graph: RunGraph, d: float = 0.85, iters: int = 40) -> None:
             w = 0.1 if indeg.get(e.dst, 0) > 5 else 1.0
             out[idx[e.src]].append((idx[e.dst], w))
     seeds = [i for i, nd in enumerate(nodes) if nd.important] or list(range(n))
-    pv = {i: (1.0 / len(seeds) if i in seeds else 0.0) for i in range(n)}
+    seed_set = set(seeds)
+    pv = {i: (1.0 / len(seeds) if i in seed_set else 0.0) for i in range(n)}
+    tots = {i: sum(w for _j, w in out[i]) for i in range(n)}
     r = {i: 1.0 / n for i in range(n)}
     for _ in range(iters):
         nr = {i: (1 - d) * pv[i] for i in range(n)}
+        dangling = 0.0
         for i in range(n):
-            links = out[i]
-            tot = sum(w for _j, w in links)
+            tot = tots[i]
             if tot > 0:
-                for j, w in links:
+                for j, w in out[i]:
                     nr[j] += d * r[i] * w / tot
-            else:  # dangling → spread to the personalization seeds
-                for j in seeds:
-                    nr[j] += d * r[i] / len(seeds)
+            else:
+                dangling += r[i]
+        # dangling mass → spread to the personalization seeds, once per iteration (was per dangling
+        # node x per seed: quadratic, 9 s of a 1,200-node classic-Mac disc's graph build)
+        share = d * dangling / len(seeds)
+        for j in seeds:
+            nr[j] += share
         r = nr
     for i, nd in enumerate(nodes):
         nd.rank = r[i]
@@ -127,7 +133,8 @@ def deep_read_targets(graph: RunGraph, top_n: int | None = None) -> list[str]:
     ``top_n`` is an OPTIONAL soft cap on a SINGLE round (defensive, for a pathological graph); ``None``
     = no per-round cap. It is NOT a coverage gate — the loop reloops until the list is empty either way.
     """
-    text_first = {NodeRole.CONFIG: 0, NodeRole.DATA: 1, NodeRole.NETWORK: 2}
+    # the work's own entry before every other binary: the shared Ghidra budget goes to it first
+    text_first = {NodeRole.CONFIG: 0, NodeRole.DATA: 1, NodeRole.NETWORK: 2, NodeRole.ENTRY: 3}
     candidates = [
         n for n in graph.important_nodes() if not n.deep_read and not n.id.startswith("__")
     ]

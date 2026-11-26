@@ -15,7 +15,8 @@ import re
 from pathlib import Path
 
 from autopsy.domain.model import Confidence, Finding, Layer
-from autopsy.textutil import decode_source
+from autopsy.domain.own_records import is_own_record
+from autopsy.textutil import decode_source, mask_personal_contacts
 
 #: Per-extension LINE-comment lead. Lingo/Lua use ``--``; C-family ``//``; scripting ``#``.
 #: Includes plain (never-compiled) source — a net.art PHP/JSP backend, a Processing sketch, a Go/Rust/
@@ -214,7 +215,7 @@ def harvest_artist_hand(workspace: Path, exclude_roots: list[str] | None = None)
         f
         for root in _harvest_roots(workspace)
         for f in root.rglob("*")
-        if f.is_file() and f.suffix.lower() in _SOURCE_EXTS
+        if f.is_file() and f.suffix.lower() in _SOURCE_EXTS and not is_own_record(f)
     )
     scanned = 0
     for f in files:
@@ -224,7 +225,7 @@ def harvest_artist_hand(workspace: Path, exclude_roots: list[str] | None = None)
         # analysis/ tree, so relative_to(workspace) would raise on it.
         base = workspace if workspace in f.parents else workspace.parent
         rel = f.relative_to(base).as_posix()
-        # skip our own analysis JSON sidecars' noise but KEEP decompiled source; skip opaque subtrees
+        # skip opaque subtrees (our own record files are already out — ``is_own_record`` above)
         if any(rel == r or f"/{r}/" in f"/{rel}" or rel.startswith(r + "/") for r in exclude):
             continue
         try:
@@ -247,5 +248,14 @@ def harvest_artist_hand(workspace: Path, exclude_roots: list[str] | None = None)
                 val = _clean(val)
                 if val and val.lower() not in seen:
                     seen.add(val.lower())
-                    findings.append(_note(kind, val, rel))
+                    # A personal address is evidence that one is there, not something to reprint
+                    # (a conference disc ships speakers' texts with their mail addresses).
+                    masked = mask_personal_contacts(val)
+                    findings.append(
+                        _note(
+                            kind,
+                            val if masked == val else f"contact address present ({masked})",
+                            rel,
+                        )
+                    )
     return findings

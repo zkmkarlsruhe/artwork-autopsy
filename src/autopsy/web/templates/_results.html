@@ -1,0 +1,25 @@
+{# Every deliverable of a finished job, reachable by clicking. The reports come first; then every
+   entry of the analysis record (folders open a listing), served inert with contact data masked. #}
+{% set named = {"researcher-report.html": "Researcher report (HTML)",
+                "researcher-report.pdf": "Researcher report (PDF)",
+                "report.html": "Technical annex (HTML)", "report.pdf": "Technical annex (PDF)",
+                "understand.md": "Understanding (text)", "runbook.md": "Revival runbook (text)",
+                "runbook.json": "Revival runbook (JSON)", "manifest.json": "Manifest (JSON)",
+                "suggestions.json": "Suggestions (JSON)", "behavior-map.json": "Behaviour map (JSON)",
+                "network-config.json": "Network configuration (JSON)", "kb": "Knowledge-base pages",
+                "preflight.json": "Preflight check (JSON)"} %}
+<section class="results">
+  <h3>All results</h3>
+  {% if entries %}
+  <p class="actions"><a class="button" href="/jobs/{{ job_id }}/results.zip" download>Download all results (zip)</a></p>
+  <ul class="files">
+    {% for name, is_dir in entries %}
+    {% set href = "/jobs/" ~ job_id ~ "/files/" ~ (name | urlencode) ~ ("/" if is_dir else "") %}
+    <li><a href="{{ href }}" target="_blank" rel="noopener">{{ named.get(name, name ~ ("/" if is_dir else "")) }}</a>
+      {% if not is_dir %}<a class="muted" href="{{ href }}?download=true" download>download</a>{% endif %}</li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">No result files were written for this job.</p>
+  {% endif %}
+</section>

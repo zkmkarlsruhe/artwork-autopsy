@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import zipfile
 from pathlib import Path
 
@@ -17,6 +18,11 @@ try:  # the framework is an optional runtime dep — a slim env still runs the d
     _pai_models.ALLOW_MODEL_REQUESTS = False
 except ImportError:  # pragma: no cover
     pass
+
+
+# The artifact writer exports report.pdf in a child process (seconds per record). Off by default in
+# the suite; the PDF tests (test_report_pdf.py) turn it on explicitly.
+os.environ.setdefault("AUTOPSY_REPORT_PDF_TIMEOUT", "0")
 
 
 @pytest.fixture

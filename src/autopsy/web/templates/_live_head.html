@@ -8,11 +8,12 @@
 <p class="phase">
   <span class="spinner" aria-hidden="true"></span>
   {{ status | default("queued") }}{% if progress %}
-    — scanning member {{ progress.done }}/{{ progress.total }}{% else %} — analyzing…{% endif %}
+    — scanning member {{ progress.done }}/{{ progress.total }}{% elif status == "queued" %} — waiting
+    for a free analysis slot{% else %} — analyzing…{% endif %}
 </p>
 {% if error %}<p class="error">last error: <code>{{ error }}</code></p>{% endif %}
 {% if open_question %}
-<p class="chat-waiting">The analyst is BLOCKED, waiting on you — your next message answers it and
-  resumes the run:<br><strong>{{ open_question.body }}</strong></p>
+<p class="chat-waiting">The analysis is waiting for your answer — your next message answers it and
+  the run continues. If you don&rsquo;t know, press &ldquo;I don&rsquo;t know&rdquo;:<br><strong>{{ open_question.body }}</strong></p>
 {% endif %}
 {% endif %}

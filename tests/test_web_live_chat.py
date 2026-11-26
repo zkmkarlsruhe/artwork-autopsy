@@ -83,7 +83,7 @@ def test_head_shows_blocked_prompt_and_terminal_reload() -> None:
         error=None,
         open_question=open_q,
     )
-    assert "waiting on you" in running and "is the API dead?" in running
+    assert "waiting for your answer" in running and "is the API dead?" in running
     # a terminal job's head returns the one-shot trigger that loads the report into #status
     done = _render("_live_head.html", job_id="job-1", terminal=True)
     assert 'hx-get="/ui/jobs/job-1"' in done and 'hx-target="#status"' in done

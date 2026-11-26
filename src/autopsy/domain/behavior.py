@@ -37,6 +37,8 @@ from autopsy.domain.behavior_map import (
 from autopsy.domain.graph import canon_runtime
 from autopsy.domain.member_id import MemberIndex
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
+from autopsy.domain.model.layers import risk_basis_label
+from autopsy.domain.network_profile import human_network_denial
 from autopsy.domain.runtime_graph import EdgeRelation, NodeRole, RunGraph
 from autopsy.domain.scoping import (
     CommoditySignal,
@@ -48,6 +50,7 @@ from autopsy.domain.scoping import (
     is_vendor_manifest,
     sole_bundle_root,
 )
+from autopsy.domain.url_hygiene import is_endpoint_address, mechanism_opens
 from autopsy.textutil import readable_text
 
 #: The synthetic id of the artwork's primary behaviour node (what the work DOES, at a glance).
@@ -111,9 +114,21 @@ def build_behavior_map(kb: IntakeReport) -> BehaviorMap:
     from autopsy.domain.behavior_linker import link_behavior_map
 
     link_behavior_map(kb, bmap)
+    _drop_context(bmap)
     _tag_commodity(kb, bmap)
     _connect_bundled(kb, bmap, root_id)
     return bmap
+
+
+def _drop_context(bmap: BehaviorMap) -> None:
+    """Context material (the bundle's ``context/`` folder: device disks, manuals, photos) is not part
+    of the work: its file nodes and their edges leave the behaviour map."""
+    from autopsy.domain.inventory import is_context
+
+    gone = {n.id for n in bmap.nodes if n.source_refs and all(is_context(r) for r in n.source_refs)}
+    if gone:
+        bmap.nodes = [n for n in bmap.nodes if n.id not in gone]
+        bmap.edges = [e for e in bmap.edges if e.src not in gone and e.dst not in gone]
 
 
 def _connect_bundled(kb: IntakeReport, bmap: BehaviorMap, root_id: str | None) -> int:
@@ -194,7 +209,7 @@ def _researcher_authored(kb: IntakeReport) -> set[str]:
 
     The gate (``_commodity_scope_gate``) surfaces the AMBIGUOUS version-named jars and records the
     researcher's free-text answer in ``detail['researcher_scope']`` alongside the scoped member list.
-    That answer is a HUMAN verdict ("SurfaceBrowser-1.2.jar is the artist's own"), so any ambiguous
+    That answer is a HUMAN verdict ("Strata-1.2.jar is the artist's own"), so any ambiguous
     member whose id/basename the answer names OVERRIDES the heuristic commodity tag → authored. Match is
     conservative: only over the gate's own ambiguous set (never a free-for-all substring hunt)."""
     graph = kb.run_graph
@@ -215,15 +230,19 @@ def _researcher_authored(kb: IntakeReport) -> set[str]:
     return out
 
 
-def _authored_members(kb: IntakeReport) -> set[str]:
+def _authored_members(kb: IntakeReport, *, code_is_authored: bool = True) -> set[str]:
     """The members EXEMPT from the commodity signal — authored by definition: the resolved entry point
     and any member carrying an authored-behaviour finding. Normalised to canonical run-graph ids so a
-    deep reader's absolute path matches. Shared by the tag pass and the commodity-scope gate."""
+    deep reader's absolute path matches. Shared by the tag pass and the commodity-scope gate.
+
+    ``code_is_authored=False`` drops the behaviour-finding exemption: a vendored library's decompiled
+    code yields behaviour findings too, so a question ABOUT that code (whose fetch is it?) must not
+    use them to call the library authored."""
     graph = kb.run_graph
     authored: set[str] = set()
     if kb.entry_point is not None:
         authored.add(_member_for_target(graph, kb.entry_point.path))
-    for f in kb.findings:
+    for f in kb.findings if code_is_authored else ():
         if f.kind in _AUTHORED_FINDING_KINDS and f.target_path:
             authored.add(_member_for_target(graph, f.target_path))
     # HUMAN override: a conservator's authored verdict from the commodity-scope gate wins over heuristics.
@@ -260,7 +279,9 @@ def _jar_content_index(kb: IntakeReport) -> dict[str, tuple[str | None, bool]]:
     return idx
 
 
-def classify_commodity_members(kb: IntakeReport) -> dict[str, CommoditySignal]:
+def classify_commodity_members(
+    kb: IntakeReport, *, code_is_authored: bool = True
+) -> dict[str, CommoditySignal]:
     """Deterministic commodity verdict per run-graph FILE member — the SHARED source of truth for the
     behavior-map tag and the commodity-scope gate (so both agree on what is confident vs ambiguous).
 
@@ -279,7 +300,7 @@ def classify_commodity_members(kb: IntakeReport) -> dict[str, CommoditySignal]:
     ]
     subtrees = detect_opaque_subtrees(members)
     bundle_root = sole_bundle_root(members)
-    authored = _authored_members(kb)
+    authored = _authored_members(kb, code_is_authored=code_is_authored)
     content = _jar_content_index(kb)
     out: dict[str, CommoditySignal] = {}
     for m in members:
@@ -290,11 +311,7 @@ def classify_commodity_members(kb: IntakeReport) -> dict[str, CommoditySignal]:
         if coord and coordinate_matches_work(coord, bundle_root):
             continue
         gn = graph.get(m)
-        sha = (
-            str(gn.detail["sha256"])
-            if gn is not None and isinstance(gn.detail.get("sha256"), str)
-            else None
-        )
+        sha = (gn.digest or None) if gn is not None else None  # the node's content digest
         verdict = commodity_signal(
             m,
             under_opaque=is_under_opaque(m, subtrees),
@@ -302,6 +319,7 @@ def classify_commodity_members(kb: IntakeReport) -> dict[str, CommoditySignal]:
             maven_coordinate=coord,
             vendor_manifest=vendor,
             authored_anchor=is_authored_anchor(m, bundle_root),
+            prevalence=kb.member_prevalence.get(m, 0),
         )
         if verdict is not None:
             out[m] = verdict
@@ -588,7 +606,10 @@ def _lift_code_semantics(kb: IntakeReport, bmap: BehaviorMap, root_id: str | Non
             # so the chain reads front -> handler -> fetcher -> host, not entry -> host.
             fsrc = _lift_component(kb.run_graph, bmap, tgt) if tgt else root_id
             if fsrc:
-                bmap.link(fsrc, nid, BehaviorRelation.TALKS_TO, summary="fetches content")
+                # a link / window.open hands the address to the visitor: opened, not fetched
+                opens = mechanism_opens(str(f.detail.get("mechanism") or ""))
+                verb = "opens it (a link)" if opens else "fetches content"
+                bmap.link(fsrc, nid, BehaviorRelation.TALKS_TO, summary=verb)
             # click/keypress → fetch(url): the causal ``trigger`` names the enclosing input handler.
             _wire_input(bmap, nid, str(f.detail.get("trigger") or ""), prov)
         elif f.kind == "exec-sink":
@@ -817,8 +838,17 @@ def _lift_capabilities(kb: IntakeReport, bmap: BehaviorMap, root_id: str | None)
     a ``talks-to`` edge, so the network layer reflects "reaches the network (endpoint computed at
     runtime — not statically resolved)" instead of a false "no endpoints".
     """
+    denial = human_network_denial(kb.findings)
     for f in kb.findings:
         if f.kind != "dependency" or f.detail.get("signal") != "capability":
+            continue
+        if (
+            denial
+            and f.detail.get("reaches_network")
+            and f.detail.get("via") == "content-scan net_probe"
+        ):
+            # a network capability guessed from strings, against the conservator's "no network":
+            # the human statement wins (DETERMINISTIC > HUMAN > guess); no node, no placeholder endpoint
             continue
         label = str(f.detail.get("identified") or f.summary)
         cap_id = f"capability:{label}"
@@ -935,6 +965,8 @@ def _lift_network(
         if f.kind != "dead-link":
             continue
         url = str(f.detail.get("url") or f.summary)
+        if not is_endpoint_address(url):  # "none" is no endpoint — never draw a talks-to to it
+            continue
         ep_id = _upsert_endpoint(
             bmap, url, status=str(f.detail.get("status") or "likely-dead"), f=f
         )
@@ -1008,12 +1040,18 @@ def _lift_fidelity_risks(kb: IntakeReport, bmap: BehaviorMap, root_id: str | Non
     """Fidelity risks ANNOTATE the behaviour (guest) / output (host) they concern (identity-defining)."""
     for fr in kb.fidelity_risks:
         note = f"[{fr.layer.value}] {fr.property}: {fr.note}"
+        note = risk_basis_label(fr.basis) + note  # the digest reads the prefix back
         if fr.layer is Layer.HOST:
+            # The node SUMMARY stays neutral: a fidelity risk is a catalog-template HYPOTHESIS
+            # (conditional, per-runtime boilerplate), and a risk text in the summary gets narrated
+            # as observed behavior ("emulating CRT phosphor" — a real narration). The risk
+            # itself travels ONLY in the risk annotation (_annotate_risk below), which the digest
+            # renders explicitly marked.
             bmap.upsert(
                 _DISPLAY_OUTPUT,
                 BehaviorNodeKind.OUTPUT,
                 label="rendered display",
-                summary=f"{fr.property} — {fr.note}",
+                summary="primary rendered output",
                 layer=Layer.HOST,
                 confidence=Confidence.MEDIUM,
                 provenance=[
@@ -1108,7 +1146,8 @@ def _member_index(graph: RunGraph) -> MemberIndex:
     be O(findings x nodes) — the same trap the findings/reads/linker passes hit)."""
     if graph._member_index_cache is None or graph._member_index_len != len(graph.nodes):
         graph._member_index_cache = MemberIndex(
-            n.id for n in graph.nodes if n.role is not NodeRole.NETWORK
+            (n.id for n in graph.nodes if n.role is not NodeRole.NETWORK),
+            aliases=graph.member_aliases(),
         )
         graph._member_index_len = len(graph.nodes)
     return graph._member_index_cache

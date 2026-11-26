@@ -47,7 +47,7 @@ def test_distinct_facts_still_accrete() -> None:
 
 def test_persistent_index_stays_correct_across_many_batches() -> None:
     """The dedup index is a PrivateAttr cached on the KB (not rebuilt per call — that was O(n²) and
-    stalled surface-browser on 21k findings). Folding many disjoint batches must still dedup exactly,
+    stalled a Java work on 21k findings). Folding many disjoint batches must still dedup exactly,
     and the cached index must equal a fresh rebuild after every batch."""
     kb = _kb()
     for batch in range(50):
@@ -104,7 +104,7 @@ def _identity_meta(coord: str, target: str) -> Finding:
 
 def test_priority_cap_identity_survives_metadata_firehose(monkeypatch) -> None:
     """The finding cap is PRIORITY-AWARE: a bulk metadata firehose that saturates the cap must NOT evict
-    the identity findings the commodity classifier reads. Regression for the surface-browser starvation
+    the identity findings the commodity classifier reads. Regression for the Java-work starvation
     (7671 Tika findings evicting java_fingerprint's Maven coordinates). See EXTENSION-POINTS-EVAL.md §1."""
     import autopsy.domain.pipeline as P
 
@@ -112,7 +112,11 @@ def test_priority_cap_identity_survives_metadata_firehose(monkeypatch) -> None:
     kb = _kb()
     # Saturate the cap with the Tika firehose (non-identity metadata).
     _add_findings(kb, [_tika_meta(i) for i in range(20)])
-    assert len(kb.findings) == 5  # capped
+    # 5 real findings + the path-truncated record: a hit budget is itself a finding now, so
+    # synthesis can put the cut path to the researcher instead of it living only in a log line.
+    assert [f for f in kb.findings if f.kind != "path-truncated"] != []
+    assert len(kb.findings) == 6
+    assert sum(1 for f in kb.findings if f.kind == "path-truncated") == 1
 
     # AFTER the cap is full, the coordinate-bearing identity finding still folds in...
     added = _add_findings(kb, [_identity_meta("com.google.guava/guava", "lib/guava.jar")])
@@ -138,8 +142,11 @@ def test_findings_capped_at_backstop(monkeypatch) -> None:
     kb = _kb()
     added = _add_findings(kb, [_f(f"fact {i}", target=f"m{i}") for i in range(20)])
     assert added == 5
-    assert len(kb.findings) == 5
-    assert any(t.startswith("findings: capped at 5") for t in kb.phase_trace)
-    # The cap note is idempotent — a second overflow round does not re-append it.
+    assert len(kb.findings) == 6  # 5 kept + the path-truncated record (see above)
+    assert sum(1 for f in kb.findings if f.kind == "path-truncated") == 1
+    assert any("capped at 5" in t for t in kb.phase_trace)
+    # The cap note is idempotent — a second overflow round does not re-append it, and the count
+    # it would have carried lives in the path-truncated finding instead.
     _add_findings(kb, [_f("more", target="z")])
-    assert sum(t.startswith("findings: capped at 5") for t in kb.phase_trace) == 1
+    assert sum("capped at 5" in t for t in kb.phase_trace) == 1
+    assert sum(1 for f in kb.findings if f.kind == "path-truncated") == 1

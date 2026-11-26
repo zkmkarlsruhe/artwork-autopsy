@@ -13,6 +13,7 @@ web UI and the REST API share the same store registry.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from pathlib import Path
 from typing import Annotated, Any
@@ -35,6 +36,10 @@ _POLL_SECONDS = 2
 _REPO_ROOT = _HERE.parent.parent.parent
 _ARCH_DOC = _REPO_ROOT / "docs" / "ARCHITECTURE.md"
 _TIMELINE_JSON = _REPO_ROOT / "docs" / "timeline.json"
+
+#: The one-click chat answer: the researcher does not know. Worded so the network-scope gate reads it
+#: as no decision (``gates._IGNORANCE``) and the analyst decides from the files.
+DONT_KNOW = "Unknown to the researcher: I do not know. Answer from the files only."
 
 _TERMINAL_UI = ("done", "done-partial", "failed", "awaiting-confirmation")
 
@@ -136,6 +141,34 @@ def _report_summary(manifest: dict[str, Any]) -> Any:
         return None
 
 
+def _report_record(storage: Storage, job_id: str, manifest: dict[str, Any]) -> dict[str, Any]:
+    """What the result page shows beyond the manifest card: the revival answers first (the
+    researcher report's brief — how it starts and runs, what it needs, whether it needs the
+    internet), the understand narration, and every top-level entry of the analysis record (a folder
+    links its listing; a deliverable added later appears without a template change).
+    Best-effort: a missing or malformed record is an empty section, never a 500."""
+    from autopsy.api.routes.artifacts import _hidden
+    from autopsy.domain.model import IntakeReport
+    from autopsy.report.report_html import _md_to_html
+    from autopsy.report.researcher import brief_html
+
+    out: dict[str, Any] = {"entries": [], "understand_html": "", "brief_html": ""}
+    with contextlib.suppress(Exception):  # the card below still answers from the manifest
+        out["brief_html"] = brief_html(IntakeReport.model_validate(manifest))
+    try:
+        base = Path(storage.reports_path(job_id))
+        out["entries"] = sorted(
+            ((p.name, p.is_dir()) for p in base.iterdir() if not _hidden(p.name)),
+            key=lambda e: (not e[1], e[0].lower()),
+        )
+        und = base / "understand.md"
+        if und.is_file():
+            out["understand_html"] = _md_to_html(und.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    return out
+
+
 def _load_timeline() -> dict[str, Any] | None:
     """Read the git-derived timeline written by ``scripts/gen_timeline.py`` (or None)."""
     try:
@@ -161,11 +194,15 @@ def _chat_state(store: Any, job_id: str) -> tuple[list[dict[str, Any]], dict[str
         msgs = store.messages(job_id)
     except Exception:
         return [], None
-    answered = {m["ref_id"] for m in msgs if m["kind"] == "answer" and m["ref_id"] is not None}
-    open_q = next(
-        (m for m in reversed(msgs) if m["kind"] == "question" and m["id"] not in answered), None
+    # The web sends every researcher line as guidance and the blocked analyst takes the next one as
+    # its answer — so a question is open until ANY researcher message follows it.
+    last_q = next((m for m in reversed(msgs) if m["kind"] == "question"), None)
+    answered = last_q is None or any(
+        m["sender"] == "researcher"
+        and (m["id"] > last_q["id"] or (m["kind"] == "answer" and m["ref_id"] == last_q["id"]))
+        for m in msgs
     )
-    return msgs, open_q
+    return msgs, None if answered else last_q
 
 
 async def _render_live(request: Request, store: Any, job_id: str) -> HTMLResponse:
@@ -194,6 +231,7 @@ async def _render_live(request: Request, store: Any, job_id: str) -> HTMLRespons
             "events": events,
             "chat": chat,
             "open_question": open_q,
+            "dont_know": DONT_KNOW,
         },
     )
 
@@ -242,17 +280,11 @@ StorageDep = Annotated[Storage, Depends(get_storage)]
 
 async def get_store(request: Request) -> Any:
     """The lazily-built, Postgres-backed job store (the registry + queue) — the web ``_chat_store``.
+    One builder for both surfaces: ``api.deps._ensure_store`` holds the lock that keeps two
+    concurrent first requests from building two pools."""
+    from autopsy.api.deps import _ensure_store
 
-    Resolves ``_build_jobstore`` through the ``autopsy.api`` namespace at call time so tests that
-    ``monkeypatch.setattr(api_module, "_build_jobstore", ...)`` take effect here too.
-    """
-    app = request.app
-    store = app.state.jobstore
-    if store is None:  # e.g. first request after an API restart — the store is the registry
-        from autopsy.api import _build_jobstore
-
-        store = app.state.jobstore = await asyncio.to_thread(_build_jobstore, app.state.settings)
-    return store
+    return await _ensure_store(request.app)
 
 
 StoreDep = Annotated[Any, Depends(get_store)]

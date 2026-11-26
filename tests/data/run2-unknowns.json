@@ -1,0 +1,58 @@
+[
+ {
+  "question": "Quesa.framework functionality — 3 opaque files bundled with HyperStudio 5 Legacy Player.app; dependency graph shows it as '<EXTERNAL>' with no further resolution",
+  "why_it_matters": "",
+  "next_lead": "",
+  "status": "answered",
+  "answered_by": [
+   "unpacked:WORKCD.iso.unpacked/HyperStudio 5 Legacy Player.app/Contents/Frameworks/Quesa.framework/Versions/A/Resources/Info.plist:8-14",
+   "unpacked:WORKCD.iso.unpacked/HyperStudio 5 Legacy Player.app/Contents/Frameworks/Quesa.framework/Versions/A/Resources/Info.plist: Quesa is open-source QuickDraw 3D API implementation"
+  ]
+ },
+ {
+  "question": "objects.xib files in player bundle (About.nib, MainMenu.nib, Dialogs.nib) — content-ID says 'xml' but no code reader parses this language; behavior is UNKNOWN",
+  "why_it_matters": "",
+  "next_lead": "",
+  "status": "answered",
+  "answered_by": [
+   "unpacked:WORKCD.iso.unpacked/HyperStudio 5 Legacy Player.app/Contents/Resources/English.lproj/About.nib/objects.xib:1-33",
+   "unpacked:WORKCD.iso.unpacked/HyperStudio 5 Legacy Player.app/Contents/Resources/English.lproj/About.nib/objects.xib: Standard Mac OS X Interface Builder UI definition files for player dialogs"
+  ]
+ },
+ {
+  "question": "Start stack resolution from bytes alone — publisher documentation identifies HOME STACK, but byte-level analysis shows 3 stacks with no incoming links; cannot independently verify which is true entry without running",
+  "why_it_matters": "",
+  "next_lead": "",
+  "status": "answered",
+  "answered_by": [
+   "shipped documentation WORKCD.iso.unpacked/Read Me.pdf: \"To enter the work, double-click on the icon \"HOME STACK\".\"",
+   "shipped documentation WORKCD.iso.unpacked/Read Me.pdf: publisher authority identifies HOME STACK as entry"
+  ]
+ },
+ {
+  "question": "Platform conflict: shipped documentation states OS X 10.4.11+, but bundle contains Classic Mac OS 68k code and 332 resource forks as AppleDouble sidecars — requires verification which runtime path is primary",
+  "why_it_matters": "",
+  "next_lead": "",
+  "status": "answered",
+  "answered_by": [
+   "unpacked:WORKCD.iso.unpacked/Read Me.pdf: SYSTEM REQUIREMENTS states OS X 10.4.11+",
+   "unpacked:WORKCD.iso.unpacked/HyperStudio 5 Legacy Player.app/Contents/Info.plist: LSRequiresCarbon=true, CFBundlePackageType=APPL",
+   "unpacked:WORKCD.iso.unpacked/Read Me.pdf: SYSTEM REQUIREMENTS OS X 10.4.11+",
+   "unpacked:WORKCD.iso.unpacked/HyperStudio 5 Legacy Player.app/Contents/Info.plist: Carbon-based Mac OS X application that loads Classic-format stacks"
+  ]
+ },
+ {
+  "question": "Platform execution path: shipped documentation states OS X 10.4.11+, but bundle contains Classic Mac OS 68k code and 332 resource forks as AppleDouble sidecars — does the Carbon player correctly interpret the Classic-format stacks?",
+  "why_it_matters": "If the 68k code in resource forks is not correctly interpreted by the Mac OS X Carbon player, navigation logic and NBA functionality may fail or behave differently than intended.",
+  "next_lead": "Runtime verification in rvmc required to confirm Classic-format stack execution through the OS X player",
+  "status": "open",
+  "answered_by": []
+ },
+ {
+  "question": "4 investigation citation(s) failed grounding — no file, graph node or finding matches them — and were dropped: Info.plist: Quesa — open-source implementation of the QuickDraw 3D API, KB DIGEST dependency_graph: stacks reference SOUNDKIT sounds, SERVER-SIDE / CONTROL FLOW: 24 BEHAVIOR entries with codec details, entry_candidates: score 8.117 (tier 1)",
+  "why_it_matters": "",
+  "next_lead": "",
+  "status": "open",
+  "answered_by": []
+ }
+]

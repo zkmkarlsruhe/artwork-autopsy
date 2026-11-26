@@ -16,6 +16,7 @@ from __future__ import annotations
 from autopsy.domain.scoping.anchors import (
     BUILD_TOOL_CREATED_BY,
     COMMODITY_HASHES,
+    PREVALENCE_MIN_WORKS,
     VENDOR_MANIFEST_KEYS,
     CommoditySignal,
     commodity_signal,
@@ -27,6 +28,9 @@ from autopsy.domain.scoping.anchors import (
     sole_bundle_root,
 )
 from autopsy.domain.scoping.opaque import (
+    SYSTEM_ADDITIONS,
+    WORK_INSTALLER,
+    WORK_PROVIDED_KINDS,
     OpaqueSubtree,
     ScopeCandidate,
     ScopeVerdict,
@@ -34,7 +38,13 @@ from autopsy.domain.scoping.opaque import (
     detect_opaque_subtrees,
     is_generated_file,
     is_under_opaque,
+    name_tokens,
+    referenced_members,
+    shared_programs,
     subtree_evidence,
+    subtree_items,
+    work_installer_programs,
+    work_provided_kind,
 )
 from autopsy.domain.scoping.portrait import (
     BundlePortrait,
@@ -47,7 +57,11 @@ from autopsy.domain.scoping.portrait import (
 __all__ = [
     "BUILD_TOOL_CREATED_BY",
     "COMMODITY_HASHES",
+    "PREVALENCE_MIN_WORKS",
+    "SYSTEM_ADDITIONS",
     "VENDOR_MANIFEST_KEYS",
+    "WORK_INSTALLER",
+    "WORK_PROVIDED_KINDS",
     "BundlePortrait",
     "BundleVerdict",
     "CommoditySignal",
@@ -70,6 +84,12 @@ __all__ = [
     # anchors / commodity
     "is_vendor_manifest",
     "is_vendored_artifact",
+    "name_tokens",
+    "referenced_members",
+    "shared_programs",
     "sole_bundle_root",
     "subtree_evidence",
+    "subtree_items",
+    "work_installer_programs",
+    "work_provided_kind",
 ]

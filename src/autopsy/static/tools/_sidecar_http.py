@@ -13,10 +13,16 @@ package can import-ban ``httpx`` everywhere else. Callers get a neutral :class:`
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 import httpx
+
+# Ceiling on what a side-car reply may buffer into worker RAM. These are JSON metadata
+# seams (JHOVE/Tika results) — 64 MiB is far above any honest reply; a bigger one degrades
+# to ``json=None`` exactly like a junk body.
+_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,22 +63,31 @@ def _request(
     rather than raising, matching the tools' original "empty on junk" handling.
     """
     try:
-        with httpx.Client(timeout=timeout) as client:
-            resp = client.request(
+        with (
+            httpx.Client(timeout=timeout) as client,
+            client.stream(
                 method,
                 url,
                 headers=headers,
                 files=files,
                 params=params,
                 content=content,
-            )
+            ) as resp,
+        ):
+            status_code = resp.status_code
+            buf = bytearray()
+            for chunk in resp.iter_bytes():
+                buf += chunk
+                if len(buf) > _MAX_RESPONSE_BYTES:
+                    # an over-cap body degrades like a junk body — flagged, never buffered
+                    return SidecarResponse(status_code=status_code, json=None)
     except httpx.HTTPError:
         return None
     try:
-        payload: object | None = resp.json()
+        payload: object | None = json.loads(bytes(buf))
     except ValueError:
         payload = None
-    return SidecarResponse(status_code=resp.status_code, json=payload)
+    return SidecarResponse(status_code=status_code, json=payload)
 
 
 def post(

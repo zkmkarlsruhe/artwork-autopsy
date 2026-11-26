@@ -1,0 +1,85 @@
+{
+  "_comment": "Hardware catalog: the buses a work's code speaks through and generic device classes on them. DATA, read by static/tools/hardware_bus.py. Never a specific work's device: a work's own hardware is described by what its code says (bus keywords in its strings), not by a catalog entry. See docs/design/hardware-modules-design.md.",
+  "buses": {
+    "scsi": {
+      "label": "SCSI",
+      "mac68k_traps": [
+        "A815"
+      ],
+      "amiga_devices": [
+        "scsi.device"
+      ],
+      "emulation": "Needs a SCSI target model on the emulated bus (QEMU q800 ESP, MAME 53C96) that answers the device's command set; disk images alone do not stand in for it.",
+      "fidelity": "A SCSI peripheral other than a disk is custom hardware; without it the software finds no device and runs without input or output.",
+      "keywords": [
+        "SCSI"
+      ],
+      "flag": "A SCSI device other than a disk or CD-ROM is usually custom hardware: no emulator models it. Find out what was on the bus (the code's own messages are listed in the report); a run needs the physical device or a target model of its command set."
+    },
+    "serial": {
+      "label": "serial port",
+      "mac_strings": [
+        ".AIn",
+        ".AOut",
+        ".BIn",
+        ".BOut"
+      ],
+      "amiga_devices": [
+        "serial.device"
+      ],
+      "emulation": "Bridge the emulated serial port to a host pty or socket (MIDI, a second machine, a controller).",
+      "fidelity": "Whatever sat on the wire (MIDI interface, second computer, controller) is part of the work.",
+      "max_objects": [
+        "serial"
+      ],
+      "keywords": [
+        "serial",
+        "modem port",
+        "printer port",
+        "baud"
+      ]
+    },
+    "parallel": {
+      "label": "parallel port",
+      "amiga_devices": [
+        "parallel.device"
+      ],
+      "emulation": "Map the emulated parallel port to a host file or device, or model what was attached.",
+      "fidelity": "Parallel ports drove printers, dongles and home-made interfaces; check what was attached.",
+      "keywords": [
+        "parallel"
+      ]
+    }
+  },
+  "devices": [
+    {
+      "id": "midi-interface",
+      "label": "MIDI interface",
+      "bus": "serial",
+      "strings": [
+        "MIDI"
+      ],
+      "max_objects": [
+        "midiin",
+        "midiout",
+        "notein",
+        "noteout",
+        "ctlin",
+        "ctlout",
+        "pgmin",
+        "pgmout",
+        "bendin",
+        "bendout",
+        "xbendin",
+        "xbendout",
+        "polyin",
+        "polyout",
+        "touchin",
+        "touchout",
+        "sysexin",
+        "rtin"
+      ],
+      "note": "A MIDI interface on the serial port (Mac modem/printer port, Amiga serial port). What sits on the MIDI wire (a second machine, a sampler, a controller) is part of the work."
+    }
+  ]
+}

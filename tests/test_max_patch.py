@@ -7,6 +7,7 @@ artwork. The module is validated against real Max/MSP installation patches out-o
 from __future__ import annotations
 
 import json
+import struct
 from pathlib import Path
 
 import pytest
@@ -406,7 +407,7 @@ def test_pmax_truncated_stream_reports_partial_coverage(
 
 def test_text_patch_reads_like_its_binary_twin(tmp_path: Path, empty_kb: IntakeReport) -> None:
     """'max v2;' text form: same language, same state, same findings."""
-    f = tmp_path / "borderpatrol.DK"
+    f = tmp_path / "patch.DK"
     f.write_bytes(
         b"max v2;\r"
         b"#N vpatcher 31 40 566 480;\r"
@@ -519,3 +520,27 @@ def test_pmax_decompile_failure_does_not_cost_the_findings(
     out = max_patch(str(f), empty_kb)
     assert any(x.kind == "content-type" for x in out)
     assert not [x for x in out if x.kind == "decompile"]
+
+
+def test_pmax_signed_ints_floats_and_abstraction_args_decode() -> None:
+    """Corrections verified against real patches: 0x12 is SIGNED (a clamp `limit -200 200`, not
+    65336), 0x14 is a 4-byte int (the box font word 0x00030009 = 196617), 0x24 a 4-byte float, and
+    0xc0..0xc9 are the abstraction arguments `#0`..`#9`."""
+    from autopsy.static.tools.max_patch import _pmax_statements
+
+    raw = (
+        _PMAX_HEADER
+        + b"\x71#P\x00\x72newex\x00"
+        + b"\x12\x38\xff"
+        + b"\x11\xc8"
+        + b"\x14\x09\x00\x03\x00"
+        + b"\x73limit\x00\xa0"
+        + b"\x71\x72"
+        + b"\x24"
+        + struct.pack("<f", 63.661976)
+        + b"\xc1\xa0"
+    )
+    stmts, lost = _pmax_statements(raw)
+    assert lost == 0
+    assert stmts[0] == ["#P", "newex", -200, 200, 196617, "limit"]
+    assert stmts[1] == ["#P", "newex", 63.661976, "#1"]

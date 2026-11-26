@@ -271,10 +271,11 @@ async def test_investigate_failure_does_not_abort_pipeline(tmp_path: Path) -> No
         limits=Limits(member_cap=2000),
     )
 
-    # The pipeline finished (did NOT raise) and returned an accumulated KB; every session was
-    # tried (a raising reasoner is retried up to max_sessions) and each failure was traced.
+    # The pipeline finished (did NOT raise) and returned an accumulated KB; the failure was traced
+    # ONCE and the loop stopped (a raise is an adapter bug every further session would repeat).
     assert kb.status.value in ("done", "done-partial")
-    assert any("investigate: session 1 FAILED" in t for t in kb.phase_trace)
+    failed = [t for t in kb.phase_trace if "FAILED" in t and t.startswith("investigate:")]
+    assert len(failed) == 1 and "session 1 FAILED" in failed[0]
 
 
 def test_member_target_basename_fallback(tmp_path: Path) -> None:
@@ -326,7 +327,7 @@ async def test_deep_read_records_a_reader_that_answers_nothing(tmp_path: Path) -
 def test_deep_read_follows_an_empty_data_fork_to_its_resource_sidecar(tmp_path: Path) -> None:
     """A classic-Mac program's code lives in the RESOURCE fork; the data fork is 0 bytes.
 
-    Border Patrol's entry point is exactly that: `MAXplay 3.0` is empty, `MAXplay 3.0.rsrc` is
+    A 1994 Max installation's entry point is exactly that: `MAXplay 3.0` is empty, `MAXplay 3.0.rsrc` is
     589 KB. Resolving the member literally handed the decompiler an empty file — every routing
     decision correct, nothing to find, an empty list back, and a silent hole where the report had
     just named the entry point.

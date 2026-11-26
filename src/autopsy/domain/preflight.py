@@ -23,6 +23,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from autopsy.domain.model import IntakeReport
+from autopsy.domain.scoping import shared_programs
 
 
 @dataclass
@@ -39,6 +40,9 @@ class PreflightReport:
     needs_confirmation: bool = False
     #: The plain-language message shown to the researcher at step 1.5.
     message: str = ""
+    #: Installers of the work's own program (installer -> the programs it shares with the work):
+    #: part of the work, never a reason to pause.
+    work_installers: dict[str, str] = field(default_factory=dict)
 
 
 def _installer_trees(kb: IntakeReport) -> list[tuple[str, str, int]]:
@@ -56,13 +60,26 @@ def _installer_trees(kb: IntakeReport) -> list[tuple[str, str, int]]:
         if not route.startswith("installer:"):
             continue
         dest = str(f.detail.get("dest") or f.detail.get("target") or "")
-        key = f"{dest}|{route}"
+        # The same tree can be reported with a relative AND an absolute dest (a relative storage
+        # root) — one installer, keyed by its path below the bundle's own ``.unpacked/`` root (the
+        # nested archive path is kept, so two discs' ``setup.msi`` stay two installers).
+        key = f"{dest.split('.unpacked/', 1)[-1]}|{route}"
         if key in seen:
             continue
         seen.add(key)
         m = f.detail.get("members")
         out.append((dest, route, m if isinstance(m, int) else 0))
     return out
+
+
+def _under_dest(member: str, dest: str) -> bool:
+    """Whether the RELATIVE member id lies under an unpack ``dest``, which is usually ABSOLUTE
+    (``/…/job/x.zip.unpacked/disc.iso.unpacked/setup.msi.unpacked``): some ancestor directory of
+    the member must be a path-boundary suffix of ``dest``. A nested installer is matched too, not
+    only one sitting at the bundle root."""
+    tail = "/" + dest.strip("/")
+    parts = member.split("/")
+    return any(tail.endswith("/" + "/".join(parts[:i])) for i in range(1, len(parts)))
 
 
 def preflight(kb: IntakeReport, members: list[str]) -> PreflightReport:
@@ -79,17 +96,26 @@ def preflight(kb: IntakeReport, members: list[str]) -> PreflightReport:
     trees = _installer_trees(kb)
     total = len([m for m in members if m])
     report = PreflightReport(total_members=max(total, 0))
+    # An installer that installs the work's OWN program (the same .scr/.exe the disc ships beside
+    # it — an artist's MSI) is part of the work, not a bundled runtime: no question to ask.
+    for dest, route, _ in list(trees):
+        inside = [m for m in members if dest and _under_dest(m, dest)]
+        if own := shared_programs(inside, [m for m in members if m not in inside]):
+            trees.remove((dest, route, _))
+            report.work_installers[dest.split(".unpacked/", 1)[-1].removesuffix(".unpacked")] = (
+                ", ".join(sorted({m.rsplit("/", 1)[-1] for m in own}))
+            )
     if not trees:
         return report
 
-    report.installers = {dest or route: route for dest, route, _ in trees}
+    # Shown to the researcher: the installer as a path inside THEIR upload, not the runner's disk.
+    report.installers = {
+        (dest.split(".unpacked/", 1)[-1].removesuffix(".unpacked") if dest else route): route
+        for dest, route, _ in trees
+    }
     # Members that live UNDER an installer subtree (its dest dir) — the redundant-runtime payload.
     dests = [d for d, _, _ in trees if d]
-    installer_members = sum(
-        1
-        for m in members
-        if any(d and (d in m or m.startswith(d.rsplit("/", 1)[-1])) for d in dests)
-    )
+    installer_members = sum(1 for m in members if any(_under_dest(m, d) for d in dests))
     report.installer_members = installer_members
     share = (installer_members / total) if total else 0.0
 

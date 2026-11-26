@@ -90,3 +90,21 @@ def alias_for_tier(tier: Tier, llm: LLMSettings) -> str:
         Tier.AGENT: llm.alias_agent,
         Tier.FINALIZE: llm.alias_finalize,
     }[tier]
+
+
+def fallbacks_for_tier(tier: Tier, llm: LLMSettings) -> tuple[str, ...]:
+    """The tier's configured fallback aliases, in order (``alias_<tier>_fallbacks``, comma-separated)."""
+    raw = {
+        Tier.FAST: llm.alias_fast_fallbacks,
+        Tier.THINK: llm.alias_think_fallbacks,
+        Tier.VISION: llm.alias_vision_fallbacks,
+        Tier.CODE: llm.alias_code_fallbacks,
+        Tier.AGENT: llm.alias_agent_fallbacks,
+        Tier.FINALIZE: llm.alias_finalize_fallbacks,
+    }[tier]
+    return tuple(a.strip() for a in raw.split(",") if a.strip())
+
+
+def fallbacks_for(capability: Capability, llm: LLMSettings) -> tuple[str, ...]:
+    """The fallback aliases for a capability's tier (see :func:`fallbacks_for_tier`)."""
+    return fallbacks_for_tier(tier_for(capability), llm)

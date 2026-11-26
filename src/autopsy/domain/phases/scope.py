@@ -9,8 +9,10 @@ and the scan ticker sit alongside because they gate the same static-1 breadth-vs
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+import re
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from autopsy.domain.model import (
     Confidence,
@@ -19,9 +21,26 @@ from autopsy.domain.model import (
     Layer,
     OpaqueSubtreeRecord,
 )
-from autopsy.domain.phases._shared import _under_any_root, _unpacked_members
+from autopsy.domain.phases._shared import (
+    _member_target,
+    _under_any_root,
+    _unpacked_members,
+    _unpacked_root,
+    deep_read_carrier,
+)
 from autopsy.domain.ports import Progress, Reasoner
-from autopsy.domain.scoping import build_candidates, detect_opaque_subtrees
+from autopsy.domain.scoping import (
+    WORK_PROVIDED_KINDS,
+    ScopeCandidate,
+    build_candidates,
+    detect_opaque_subtrees,
+    is_generated_file,
+    name_tokens,
+    referenced_members,
+    subtree_items,
+    work_provided_kind,
+)
+from autopsy.domain.scoping.opaque import _ARTWORK_SOURCE_EXTS, AUTHORED_DOC_EXTS
 from autopsy.static.registry import REGISTRY
 
 
@@ -56,6 +75,110 @@ def _member_scan_ticker(progress: Progress | None, total_members: int) -> Callab
 
 _CONF = {"high": Confidence.HIGH, "medium": Confidence.MEDIUM, "low": Confidence.LOW}
 
+#: Printable runs in a referrer's bytes (MacRoman high half included: classic-Mac names).
+_STRING_RUN = re.compile(rb"[\x20-\x7e\x80-\xff]{3,}")
+# ponytail: per-file + file-count read caps; a bundle past them is judged on the first referrers
+# only (entry first). Raise if a real work hides its references deeper than that.
+_REF_READ_CAP = 8 << 20
+_REF_FILES_CAP = 400
+
+
+def _is_authored(path: Path) -> bool:
+    """An AUTHORED document by extension or content: a Director movie/cast, a Flash movie, a
+    HyperStudio/HyperCard stack, or imperative source — the work's own decompilable content."""
+    if path.name.startswith("._") or is_generated_file(path.name):
+        return False  # a sidecar carries its data fork's name; a minified lib is not the artist's
+    if path.suffix.lower() in AUTHORED_DOC_EXTS | _ARTWORK_SOURCE_EXTS:
+        return True
+    # function-level: the static-tools package self-registers on import and imports the domain back.
+    from autopsy.readers.hyperstudio import looks_like_hyperstudio_stack
+    from autopsy.static.tools.director_cast import looks_like_director_container
+    from autopsy.static.tools.mac_resource import finder_type
+
+    p = str(path)
+    return (
+        looks_like_director_container(p)
+        or looks_like_hyperstudio_stack(p)
+        or finder_type(p) == "STAK"
+    )
+
+
+def _strings_of(path: Path) -> str:
+    """The printable strings of a file (bounded read), joined — never raises."""
+    try:
+        with path.open("rb") as fh:
+            data = fh.read(_REF_READ_CAP)
+    except OSError:
+        return ""
+    return "\n".join(r.decode("mac_roman") for r in _STRING_RUN.findall(data))
+
+
+def _keep_facts(
+    kb: IntakeReport,
+    workspace: Path,
+    members: list[str],
+    candidates: list[ScopeCandidate],
+    auto_roots: set[str],
+) -> dict[str, list[str]]:
+    """Deterministic reasons an AMBIGUOUS candidate (not a named runtime) holds the WORK, per root.
+
+    A candidate is the work when it holds the entry point, holds most of the bundle's authored
+    documents, or has members referenced BY NAME from outside it — from the entry, from an authored
+    document elsewhere (a Lingo ``play movie``, a stack's button link, an HTML href), or from a
+    static file-reference finding. Named runtimes (auto roots) are exempt: a projector referencing
+    its ``Xtras`` is how a runtime is used, not a sign it is the work. Empty facts = no veto."""
+    ambiguous = [c for c in candidates if c.root not in auto_roots]
+    if not ambiguous:
+        return {}
+    base = _unpacked_root(workspace)
+    entry = kb.entry_point.path if kb.entry_point is not None else ""
+    authored = {m for m in members if _is_authored(base / m)}
+    base_prefix = f"{base.resolve()}/"
+    ref_findings: list[tuple[str, set[str]]] = []
+    for f in kb.findings:
+        refs = f.detail.get("references")
+        if f.kind == "file-reference" and isinstance(refs, list) and f.target_path:
+            tp = str(Path(f.target_path).resolve())
+            rel = tp[len(base_prefix) :] if tp.startswith(base_prefix) else f.target_path
+            ref_findings.append((rel, name_tokens("\n".join(str(r) for r in refs))))
+    strings: dict[str, set[str]] = {}
+
+    def tokens_of(m: str) -> set[str]:
+        if m not in strings:
+            p = Path(_member_target(workspace, m))
+            text = _strings_of(p)
+            carrier = Path(deep_read_carrier(str(p)))
+            if carrier != p:  # a classic-Mac program whose code lives in the resource fork
+                text += "\n" + _strings_of(carrier)
+            strings[m] = name_tokens(text)
+        return strings[m]
+
+    out: dict[str, list[str]] = {}
+    for c in ambiguous:
+        facts: list[str] = []
+        if entry and _under_any_root(entry, [c.root]):
+            facts.append("holds the entry point")
+        inside = sum(1 for m in authored if _under_any_root(m, [c.root]))
+        if inside and 2 * inside > len(authored):
+            facts.append(f"holds {inside} of the bundle's {len(authored)} authored document(s)")
+        referrers = [entry] if entry and not _under_any_root(entry, [c.root]) else []
+        referrers += sorted(m for m in authored if m != entry and not _under_any_root(m, [c.root]))
+        tokens: set[str] = set()
+        for m in referrers[:_REF_FILES_CAP]:
+            tokens |= tokens_of(m)
+        for rel, toks in ref_findings:
+            if not _under_any_root(rel, [c.root]):
+                tokens |= toks
+        refs = referenced_members(c.root, members, tokens)
+        if refs:
+            shown = ", ".join(PurePosixPath(r).name for r in refs[:5])
+            facts.append(
+                f"referenced by name from the entry/members outside it ({len(refs)} ref(s): {shown})"
+            )
+        if facts:
+            out[c.root] = facts
+    return out
+
 
 async def _scope_phase(
     kb: IntakeReport,
@@ -75,6 +198,11 @@ async def _scope_phase(
     if not candidates:
         return
     auto_roots = {s.root for s in detect_opaque_subtrees(members) if s.auto}
+    # The deterministic VETO: an ambiguous candidate that holds / is referenced as the work is never
+    # collapsed, whatever the specialist says (it collapsed a disc's whole movie folder once). The
+    # specialist still sees the facts, so its reason can engage with them.
+    keep = _keep_facts(kb, workspace, members, candidates, auto_roots)
+    candidates = [dataclasses.replace(c, facts=tuple(keep.get(c.root, ()))) for c in candidates]
     verdicts = []
     if cancel is None or not cancel():
         verdicts = await reasoner.scope_subtrees(candidates, kb, on_activity=on_activity)
@@ -82,7 +210,22 @@ async def _scope_phase(
     records: list[OpaqueSubtreeRecord] = []
     for c in candidates:
         v = vmap.get(c.root)
-        if v is not None:
+        if c.root in keep:
+            overruled = f" (specialist judged it opaque: {v.reason})" if v and v.opaque else ""
+            records.append(
+                OpaqueSubtreeRecord(
+                    root=c.root,
+                    kind=c.kind_guess,
+                    label=Path(c.root).name or c.root,
+                    member_count=c.member_count,
+                    opaque=False,
+                    confidence=Confidence.HIGH,
+                    reason="kept: " + "; ".join(keep[c.root]) + overruled,
+                    judged_by="deterministic-veto",
+                )
+            )
+            kb.phase_trace.append(f"scoping: kept {c.root} — {'; '.join(keep[c.root])}")
+        elif v is not None:
             records.append(
                 OpaqueSubtreeRecord(
                     root=c.root,
@@ -108,6 +251,13 @@ async def _scope_phase(
                     judged_by="deterministic",
                 )
             )
+    for r in records:
+        # Deterministic, whoever judged it: an installer of the work's own program and a disc's
+        # "To Your System Folder" are the work's delivery, not a third-party runtime.
+        if r.opaque and (wk := work_provided_kind(r.root, members)) is not None:
+            r.reason = f"{wk} (the work's own delivery); {r.reason}"
+            r.kind = wk
+            r.items = subtree_items(r.root, members)
     kb.opaque_subtrees = records
     opaque = [r for r in records if r.opaque]
     for r in opaque:
@@ -116,8 +266,11 @@ async def _scope_phase(
                 kind="runtime",
                 layer=Layer.GUEST,
                 summary=(
-                    f"opaque dependency ({r.kind}): {r.label} — {r.member_count} file(s); provision "
-                    "in the VM, not analysed as artwork"
+                    f"work-provided ({r.kind}): {r.label} — {r.member_count} file(s); shipped by "
+                    "the work itself, not a third-party runtime"
+                    if r.kind in WORK_PROVIDED_KINDS
+                    else f"opaque dependency ({r.kind}): {r.label} — {r.member_count} file(s); "
+                    "provision in the VM, not analysed as artwork"
                 ),
                 detail={
                     "opaque_subtree": r.root,
@@ -146,17 +299,71 @@ async def _scope_phase(
         )
 
 
-def _sample_members(members: list[str], cap: int) -> tuple[list[str], int]:
+#: Leading bytes of a file that RUNS: PE, ELF, Mach-O (thin, both endians, and FAT — which shares
+#: CAFEBABE with Java class files; both are code, keeping either is right), PEF.
+_EXEC_MAGIC = (
+    b"MZ",
+    b"\x7fELF",
+    b"\xfe\xed\xfa\xce",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"Joy!peff",
+)
+_APPLEDOUBLE_MAGIC = b"\x00\x05\x16\x07"
+
+
+def _is_executable(path: Path) -> bool:
+    """A member that runs: an executable by magic (PEF also behind a projector's 4-byte tag), or an
+    AppleDouble sidecar whose FinderInfo (entry 9) says ``APPL``."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(512)
+    except OSError:
+        return False
+    if head.startswith(_EXEC_MAGIC) or b"Joy!peff" in head[:16]:
+        return True
+    if head[:4] != _APPLEDOUBLE_MAGIC or len(head) < 26:
+        return False
+    for i in range(min(int.from_bytes(head[24:26], "big"), 16)):
+        entry = head[26 + 12 * i : 38 + 12 * i]
+        if len(entry) == 12 and entry[:4] == b"\x00\x00\x00\x09":
+            off = int.from_bytes(entry[4:8], "big")
+            return head[off : off + 4] == b"APPL"
+    return False
+
+
+def _sample_members(
+    members: list[str], cap: int, root: Path | None = None
+) -> tuple[list[str], int]:
     """Cap the static-1 member list, returning (kept, skipped_count).
 
     The cheap deterministic pass runs over EVERY member (DESIGN §3.1: "Siegfried over every file")
     — but a pathological huge tree is sampled to ``cap`` so cost stays bounded. We keep a
     deterministic, evenly-strided sample (so the breadth is preserved across the tree, not just the
     first N) and LOG what was skipped — never a silent truncation (STRUCTURAL_LOOP.md §3).
+
+    The unit is a FILE OF THE ORIGINAL DISK: a data fork ``x`` and its AppleDouble ``._x`` (resource
+    fork + type/creator) count once and are kept or skipped together — a Mac disc otherwise doubles
+    past the cap and the sample splits the pairs. With ``root`` given, every unit holding an
+    executable (PE / ELF / Mach-O / PEF, or a sidecar typed ``APPL``) is always kept.
     """
     if cap <= 0 or len(members) <= cap:
         return members, 0
-    ordered = sorted(members)
-    stride = len(ordered) / cap
-    kept = [ordered[int(i * stride)] for i in range(cap)]
-    return kept, len(ordered) - len(kept)
+    units: dict[str, list[str]] = {}
+    for m in sorted(members):
+        head, sep, base = m.rpartition("/")
+        key = head + sep + base[2:] if base.startswith("._") else m
+        units.setdefault(key, []).append(m)
+    if len(units) <= cap:
+        return members, 0
+    keys = sorted(units)
+    must = [k for k in keys if root is not None and any(_is_executable(root / m) for m in units[k])]
+    must_set = set(must)
+    rest = [k for k in keys if k not in must_set]
+    room = max(0, cap - len(must))
+    stride = len(rest) / room if room else 0.0
+    picked = must_set | {rest[int(i * stride)] for i in range(min(room, len(rest)))}
+    kept = [m for k in keys if k in picked for m in units[k]]
+    return kept, len(members) - len(kept)

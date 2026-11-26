@@ -229,7 +229,13 @@ def network_calls(parsed: P.ParsedSource, member: str) -> list[CodeFact]:
         summary = (
             f"Uses a network primitive ({mech})"
             + (f" [{method}]" if method else "")
-            + (f" — reaches {host}" if host else " — endpoint computed at runtime")
+            + (
+                f" — reaches {host}"
+                if host
+                else " — loads a network module"
+                if mech.startswith("require(")
+                else " — endpoint computed at runtime"
+            )
         )
         facts.append(
             _fact(

@@ -30,10 +30,10 @@ what it needs. These are real runs on the current build, on public open-source w
 
 | Work | It found | Runtime it needs |
 |---|---|---|
-| **AdNauseam** (ad-obfuscation activist extension, built on uBlock Origin) | entry `manifest.json`, kind **browser-extension** | a modern WebExtension environment; **260** endpoints surveyed — its own bundled scripts and vendored uBlock engine are *not* listed as things to supply |
-| **Rick-Rollette** | entry `manifest.json`, kind **browser-extension** (a *complete* analysis) | a modern Chromium extension environment (Puppeteer kiosk, CRX); reaches 7 endpoints |
-| **Add-Art** | entry `index.js`, kind **node-package** | a Firefox `.xpi` extension + Node.js + web; reaches 120 endpoints |
-| **katamari-hack** | entry `index.html`, kind **web-page** | period-browser HTML+JS; reaches 25 endpoints |
+| **An ad-obfuscation activist extension** (built on uBlock Origin) | entry `manifest.json`, kind **browser-extension** | a modern WebExtension environment; **260** endpoints surveyed — its own bundled scripts and vendored uBlock engine are *not* listed as things to supply |
+| **A prank WebExtension** | entry `manifest.json`, kind **browser-extension** (a *complete* analysis) | a modern Chromium extension environment (Puppeteer kiosk, CRX); reaches 7 endpoints |
+| **An art-replaces-ads extension** | entry `index.js`, kind **node-package** | a Firefox `.xpi` extension + Node.js + web; reaches 120 endpoints |
+| **A page-toy bookmarklet** | entry `index.html`, kind **web-page** | period-browser HTML+JS; reaches 25 endpoints |
 
 Every finding cites a real file in the package; no invented endpoints. Note what is *not* in the
 "needs to run" column: the extensions' own bundled component scripts and vendored engines do not
@@ -76,9 +76,9 @@ twenty-four**, with **zero hallucination** — every entry maps to a real file, 
 The one it could not resolve (a server-side PHP proxy with no launchable file at its root) it
 reported as *unresolved*, plainly, rather than guessing.
 
-Named public works in this set include **AdNauseam, Add-Art, katamari-hack, Rick-Rollette, The
-Ethical Ad Blocker, ChinaEye, GLITCH.ext** and others — activist and net-art browser pieces whose
-source is public. AdNauseam, the largest, contacts hundreds of endpoints; the survey enumerates
+The set holds ad blockers turned artworks, censorship mirrors, glitch filters, page toys and
+others — activist and net-art browser pieces whose source is public. The ad-obfuscation
+extension, the largest, contacts hundreds of endpoints; the survey enumerates
 them so a conservator knows exactly which dead hosts a revival must stand in for.
 
 ---

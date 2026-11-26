@@ -132,7 +132,7 @@ def _fuzzy(ref_tokens: set[str], denom: float, hay_tokens: frozenset[str]) -> fl
     only on boilerplate ("submit", "index") lands near zero because those tokens barely count. Both token
     sets are computed ONCE by the caller (ref per resolve, candidate in ``prepare_candidates``) — the old
     per-candidate re-tokenisation made the linker O(refs x candidates x tokenise) and stalled large
-    bundles (surface-browser: 2154 members) for >30 min."""
+    bundles (a Java work: 2154 members) for >30 min."""
     if denom <= 0:
         return 0.0
     num = sum(_weight(t) for t in ref_tokens if t in hay_tokens)

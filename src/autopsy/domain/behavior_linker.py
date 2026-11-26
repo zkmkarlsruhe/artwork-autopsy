@@ -249,6 +249,10 @@ def _stranded_ref(detail: dict[str, object]) -> str:
         return str(detail.get("argv_script") or "")
     # A generic in-bundle target a module named on the node (e.g. Director score-navigation's
     # ``go to movie "chapter2.dcr"`` -> the next movie component). Unresolved -> external boundary.
+    # A marker jump (``go to "label"``) names a frame label INSIDE the movie, never a component —
+    # fuzzy-matching it to a file is the name-collision trap.
+    if str(detail.get("mechanism") or "").endswith(" marker"):
+        return ""
     if detail.get("ref"):
         return str(detail.get("ref") or "")
     return ""

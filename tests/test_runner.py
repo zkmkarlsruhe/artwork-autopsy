@@ -9,6 +9,7 @@ Two layers (job-orchestration-design.md §4):
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 import uuid
@@ -28,14 +29,24 @@ pytestmark = pytest.mark.integration
 class FakeStore:
     """Records supervision calls; get_job returns a fixed status."""
 
-    def __init__(self, status_after_child: str = "running") -> None:
+    def __init__(self, status_after_child: str = "running", *, ours: bool = True) -> None:
         self.status_after_child = status_after_child
+        self.ours = ours
         self.heartbeats = 0
         self.finished: list[tuple[str, str | None]] = []
         self.requeued: list[str] = []
+        self.cancelled: list[str] = []
 
-    def heartbeat(self, job_id: str) -> None:
+    def heartbeat(self, job_id: str, *, owner=None, attempt=None) -> bool:
         self.heartbeats += 1
+        return self.ours
+
+    def holds_claim(self, job_id: str, *, owner=None, attempt=None) -> bool:
+        self.heartbeats += 1
+        return self.ours
+
+    def request_cancel(self, job_id: str, *, owner=None, attempt=None) -> None:
+        self.cancelled.append(job_id)
 
     def get_job(self, job_id: str) -> dict[str, Any]:
         return {"job_id": job_id, "status": self.status_after_child}
@@ -44,14 +55,14 @@ class FakeStore:
         self.finished.append((status, error))
         self.status_after_child = status
 
-    def fail_if_active(self, job_id: str, error: str) -> bool:
+    def fail_if_active(self, job_id: str, error: str, *, owner=None, attempt=None) -> bool:
         if self.status_after_child in ("done", "done-partial", "failed"):
             return False  # the child's terminal state stands
         self.finished.append(("failed", error))
         self.status_after_child = "failed"
         return True
 
-    def requeue_crashed(self, job_id: str, error: str) -> str:
+    def requeue_crashed(self, job_id: str, error: str, *, owner=None, attempt=None) -> str:
         self.requeued.append(error)
         return "queued"
 
@@ -114,6 +125,23 @@ def test_supervise_timeout_yields_to_child_finish_in_grace_window() -> None:
     assert store.status_after_child == "done"
 
 
+def test_supervise_stops_a_superseded_child_and_never_requeues() -> None:
+    """Fleet triple-run: a live job was swept as dead and re-claimed; the original runner kept its
+    child running for two more hours, then requeued the job the new attempt was running. A fenced
+    heartbeat that says "not your claim any more" now stops the child at once, and the runner
+    reconciles nothing."""
+    store = FakeStore(status_after_child="running", ours=False)
+    t0 = time.monotonic()
+    supervise(
+        store,  # type: ignore[arg-type]
+        _settings(heartbeat_s=1),
+        {**_claimed(timeout_s=0), "claimed_by": "runner-a"},
+        child_argv=lambda _jid: [sys.executable, "-c", "import time; time.sleep(300)"],
+    )
+    assert time.monotonic() - t0 < 30, "the superseded child was not stopped"
+    assert store.requeued == [] and store.finished == [] and store.cancelled == []
+
+
 def test_supervise_trusts_child_terminal_state() -> None:
     store = FakeStore(status_after_child="done")  # child reported done itself
     supervise(
@@ -142,7 +170,9 @@ def e2e_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
         store = JobStore(settings.jobstore.database_url)
         store.ensure_schema()
         store.close()
-    except Exception as exc:
+    except Exception as exc:  # skip, unless a Postgres was promised via the env (CI)
+        if os.environ.get("AUTOPSY_JOBSTORE__DATABASE_URL"):
+            raise
         pytest.skip(f"no Postgres reachable: {exc}")
     return settings
 
@@ -208,11 +238,15 @@ class SweepStore:
         self.fail_times = fail_times
         self.closed = False
         self.schema_ensured = False
+        self.seen: list[str] = []
 
-    def ensure_schema(self) -> None:
+    def open(self) -> None:
         # The real store creates its pool lazily here; the sweeper must call it or every tick
-        # fails with "the pool is not open yet".
+        # fails with "the pool is not open yet". (open, never ensure_schema: no DDL on a hot path)
         self.schema_ensured = True
+
+    def runner_seen(self, runner_id: str) -> None:
+        self.seen.append(runner_id)
 
     def requeue_stale(self, *, stale_after_s: int, staging_stale_after_s: int) -> list[str]:
         self.sweeps += 1
@@ -241,7 +275,7 @@ def test_stale_sweeper_keeps_requeueing_until_stopped() -> None:
     t = threading.Thread(
         target=run_stale_sweeper,
         args=(_sweep_settings(), stop),
-        kwargs={"store_factory": lambda: store},
+        kwargs={"store_factory": lambda: store, "runner_id": "runner-x"},
         daemon=True,
     )
     t.start()
@@ -253,6 +287,9 @@ def test_stale_sweeper_keeps_requeueing_until_stopped() -> None:
     assert store.sweeps >= 3, "the sweep must keep running, not fire once"
     assert store.schema_ensured, "the sweep must open its own pool before using it"
     assert store.closed, "its own connection must be closed on stop"
+    assert store.seen and set(store.seen) == {"runner-x"}, (
+        "the sweeper stamps its runner's liveness"
+    )
 
 
 def test_stale_sweeper_survives_store_errors() -> None:
@@ -276,3 +313,40 @@ def test_stale_sweeper_survives_store_errors() -> None:
     stop.set()
     t.join(timeout=5)
     assert store.sweeps >= 4, "the sweep must resume after the failures"
+
+
+def test_supervise_asks_for_a_partial_when_the_runner_is_told_to_stop() -> None:
+    """A deploy used to throw away an in-flight analysis: the runner died on SIGTERM's default
+    action (no handler, so no finally either), the child went down with the container, and a job
+    that had been reading an artwork for an hour left nothing behind. A stop now takes the SAME
+    path the timeout takes — ask the child to compose what it has."""
+    from autopsy.jobs import runner as runner_mod
+
+    store = FakeStore()
+    runner_mod._STOPPING.set()
+    try:
+        supervise(
+            store,  # type: ignore[arg-type] — structural fake
+            _settings(heartbeat_s=1, graceful_stop_s=2),
+            _claimed(timeout_s=0),  # no timeout at all: the stop is the only trigger
+            child_argv=lambda _jid: [sys.executable, "-c", "import time; time.sleep(300)"],
+        )
+    finally:
+        runner_mod._STOPPING.clear()
+
+    assert store.cancelled, "the child was never asked to compose a partial"
+
+
+def test_supervise_leaves_a_job_alone_while_the_runner_is_running() -> None:
+    """The control: without a stop request and without a timeout, nothing is cancelled."""
+    from autopsy.jobs import runner as runner_mod
+
+    assert not runner_mod._STOPPING.is_set()
+    store = FakeStore()
+    supervise(
+        store,  # type: ignore[arg-type] — structural fake
+        _settings(heartbeat_s=1),
+        _claimed(timeout_s=0),
+        child_argv=lambda _jid: [sys.executable, "-c", "pass"],
+    )
+    assert not store.cancelled

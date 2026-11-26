@@ -23,6 +23,15 @@ from autopsy.config import get_settings
 from autopsy.domain.model import Finding, IntakeReport, Layer
 from autopsy.static.registry import register_tool
 from autopsy.static.tools import _sidecar_http
+from autopsy.static.tools._capped_read import read_capped
+
+#: Upload ceiling for the Tika PUT. This tool registers ``handles_ext=()``, and an empty ``handles``
+#: means "applies to everything" (``domain/phases/static._tool_applies``) — so EVERY sampled member
+#: of an untrusted bundle passes through here, disk images and video masters included. Reading one
+#: whole into RAM to post it at a JVM side-car is how the (mem_limit-less) runner OOMs the host.
+#: A file past the ceiling is REFUSED with a note, never truncated: half a file is not a document,
+#: and Tika's answer on a prefix would be a plausible-looking lie.
+_MAX_UPLOAD_BYTES = 64 * 1024 * 1024  # 64 MiB
 
 #: Tika recursive-metadata endpoint: rich metadata + container introspection + extracted text.
 _RMETA_PATH = "/rmeta/text"
@@ -42,6 +51,27 @@ _MAX_META_VALUE_CHARS = 2_000
 #: the firehose that saturates the finding cap. Keep the root + a bounded sample; roll the rest into one
 #: note. Generous: enough to characterise a real multi-part archive, far below the per-jar blow-up.
 _META_PER_TARGET_CAP = 24
+
+#: Keys Tika sets on EVERY block, whether or not a parser understood the bytes: its own bookkeeping
+#: plus the sniffed type/length. A block holding nothing else (and no extracted text) is Tika's
+#: EmptyParser answer — "unknown bytes, N long" — which the format identifiers already state. On an
+#: unpacked classic-Mac disc that is nearly every data fork and AppleDouble sidecar, thousands of
+#: findings that say nothing; they are not emitted. Any key outside this set counts as information.
+_BOOKKEEPING_KEYS = frozenset(
+    {
+        "Content-Type",
+        "Content-Length",
+        "Content-Encoding",
+        "resourceName",
+        "X-TIKA:Parsed-By",
+        "X-TIKA:Parsed-By-Full-Set",
+        "X-TIKA:parse_time_millis",
+        "X-TIKA:embedded_depth",
+        "X-TIKA:embedded_resource_path",
+        "X-TIKA:content_handler",
+        "X-TIKA:content",
+    }
+)
 
 
 def _trim_block(block: dict[str, object]) -> dict[str, object]:
@@ -82,6 +112,32 @@ def _request_rmeta(base_url: str, data: bytes) -> list[dict[str, object]] | None
     return [block for block in payload if isinstance(block, dict)]
 
 
+def _oversized_note(target: str, name: str, size: int) -> Finding:
+    """A ``note`` recording that ``target`` was too large to hand to Tika — visible, not silent."""
+    return Finding(
+        kind="note",
+        layer=Layer.GUEST,
+        summary=f"tika: {name} not analysed — {size} bytes exceeds the "
+        f"{_MAX_UPLOAD_BYTES}-byte side-car upload cap",
+        detail={
+            "skipped_tool": "extract_meta",
+            "size_bytes": size,
+            "cap_bytes": _MAX_UPLOAD_BYTES,
+            "reason": "file larger than the Tika upload cap; not read, not truncated",
+        },
+        evidence=f"extract_meta upload cap ({_MAX_UPLOAD_BYTES} bytes)",
+        source_tool=_SOURCE_TOOL,
+        target_path=target,
+    )
+
+
+def _is_empty_block(block: dict[str, object]) -> bool:
+    """True when ``block`` carries only Tika bookkeeping and no extracted text (see ``_BOOKKEEPING_KEYS``)."""
+    if not set(block) <= _BOOKKEEPING_KEYS:
+        return False
+    return not str(block.get("X-TIKA:content") or "").strip()
+
+
 def _summary(block: dict[str, object], embedded_path: str) -> str:
     content_type = block.get("Content-Type") or block.get("Content-Type-Override") or "unknown"
     where = embedded_path or "(root)"
@@ -100,7 +156,8 @@ def extract_meta(target: str, context: IntakeReport) -> list[Finding]:
 
     Returns one ``metadata`` ``Finding`` per document Tika reports (the root file plus every
     embedded/container member it introspects). DEGRADES to ``[]`` when the side-car URL is not
-    configured, the file is unreadable, or the service is unreachable.
+    configured, the file is unreadable, or the service is unreachable, and to a single flagged
+    ``note`` when the file is larger than ``_MAX_UPLOAD_BYTES`` (not analysed, and said so).
     """
     base_url = _tika_base_url()
     if not base_url:
@@ -108,12 +165,18 @@ def extract_meta(target: str, context: IntakeReport) -> list[Finding]:
 
     path = Path(target)
     try:
-        data = path.read_bytes()
+        size = path.stat().st_size
+    except OSError:
+        return []
+    if size > _MAX_UPLOAD_BYTES:
+        return [_oversized_note(target, path.name, size)]
+    try:
+        data = read_capped(path, _MAX_UPLOAD_BYTES)
     except OSError:
         return []
 
-    blocks = _request_rmeta(base_url, data)
-    if not blocks:  # None (unreachable) or [] (no metadata) -> degraded/empty.
+    blocks = [b for b in _request_rmeta(base_url, data) or [] if not _is_empty_block(b)]
+    if not blocks:  # unreachable, no metadata, or only bookkeeping -> degraded/empty.
         return []
 
     # Bound the firehose at the source: Tika introspects EVERY embedded member of a container (a jar

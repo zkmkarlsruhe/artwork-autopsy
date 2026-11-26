@@ -25,6 +25,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from autopsy.domain.media_payload import media_container_of
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
 from autopsy.readers import net_probe
 
@@ -42,6 +43,7 @@ _NET_RUNTIME_BY_HINT: dict[str, str] = {
     "native_pe": "native",
     "quicktime": "native",
     "hypercard": "native",
+    "hyperstudio": "native",
 }
 
 #: Bounded whole-file read + string caps — an unknown blob can be large or hostile.
@@ -95,7 +97,6 @@ _FINGERPRINTS: tuple[_Fp, ...] = (
             "shockwave",
             "lingo",
             " xtra",
-            "xtra:",
             "projectorrays",
         ),
         runtime_id="director",
@@ -146,15 +147,26 @@ _FINGERPRINTS: tuple[_Fp, ...] = (
         kind="runtime",
         tool="MP4Box/GPAC + ffprobe (codec 4cc); QTJava needs native QuickTime 32-bit in the VM",
     ),
+    # Finder type+creator run together in a FinderInfo / MacBinary header ("STAKWILD", "StakHSTU")
+    # — case-folded here, so the two creators keep HyperCard and HyperStudio apart. A bare "wild"
+    # matched any English text and claimed HyperStudio stacks for HyperCard.
     _Fp(
-        ("hypercard", "\x00stak", "wild"),
+        ("hyperstudio", "stakhstu"),
+        runtime_id="hyperstudio",
+        label="HyperStudio stack",
+        kind="runtime",
+        tool="hyperstudio deep-reader (readers/hyperstudio.py)",
+    ),
+    _Fp(
+        ("hypercard", "stakwild"),
         runtime_id="hypercard",
         label="HyperCard / HyperTalk",
         kind="runtime",
         tool="HyperCardPreview",
     ),
     _Fp(
-        ("unity", "monobleedingedge", "il2cpp"),
+        # NOT a bare "unity": it is a substring of "community"/"opportunity" in any binary's strings.
+        ("unityengine", "unityplayer", "monobleedingedge", "il2cpp"),
         runtime_id="unity",
         label="Unity",
         kind="runtime",
@@ -279,6 +291,18 @@ class ContentScanDeepReader:
             return [_note(target, f"content-scan could not read {name}: {exc}")]
         if not data:
             return []
+        # A media container's payload is compressed samples: chance bytes spell hostnames and
+        # filenames there. Its references come from its structural fields (qt_behavior, the
+        # metadata tools), never from a strings pass over the payload.
+        media = media_container_of(target)
+        if media:
+            return [
+                _note(
+                    target,
+                    f"content-scan skipped {name}: {media} media payload is not "
+                    "string-scanned (structural refs come from the media/metadata tools)",
+                )
+            ]
         try:
             return _scan(target, name, data)
         except Exception as exc:  # charter guard — a scan must never crash the pipeline

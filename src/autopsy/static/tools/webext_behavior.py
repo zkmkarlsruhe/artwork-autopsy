@@ -1,14 +1,14 @@
 """Static tool: ``webext_behavior`` — PARSE-ONLY read of what a browser-EXTENSION work is allowed to
 DO, straight from its MANIFEST.
 
-Browser-extension net.art (AdNauseam-class WebExtensions, legacy Firefox XUL overlays) is a real
+Browser-extension net.art (ad-obfuscator WebExtensions, legacy Firefox XUL overlays) is a real
 corpus category: the WORK is not a page you visit, it is a thing the browser installs that then reaches
 into every page you visit. ``firefox_ext`` already handles the ``.xpi`` CONTAINER (era, permissions
 count, NPAPI deps) and ``web_behavior`` already reads the extension's bundled SCRIPTS (their fetch/DOM
 mechanics). This tool reads the MANIFEST itself — the extension-specific behaviour the scripts alone
 don't reveal: what hosts it is PERMITTED to reach, which pages it INJECTS code into, whether it runs a
 persistent BACKGROUND context, and whether it INTERCEPTS/BLOCKS network traffic (the defining move of an
-ad-clicker / tracker-jammer like AdNauseam).
+ad-clicker / tracker-jammer).
 
 It fires on a loose, already-unpacked manifest (``manifest.json`` / ``install.rdf``) — the members
 ``firefox_ext`` reads from inside the zip, but seen here on disk after unpack. The findings are
@@ -58,7 +58,7 @@ _CAPABILITY_PERMS: dict[str, str] = {
     "management": "enumerate/disable other installed extensions",
     "proxy": "reroute all traffic through a proxy it controls",
 }
-#: Permissions that mean the extension INTERCEPTS/BLOCKS network traffic (the AdNauseam-class behaviour).
+#: Permissions that mean the extension INTERCEPTS/BLOCKS network traffic (the ad-obfuscator behaviour).
 _INTERCEPT_PERMS: dict[str, str] = {
     "webRequest": "observes every network request the browser makes",
     "webRequestBlocking": "BLOCKS/rewrites network requests synchronously before they go out",
@@ -236,7 +236,7 @@ def _webext_findings(member: str, target: str, obj: dict[str, object]) -> list[F
             )
         )
 
-    # 4) Interception — the AdNauseam-class move: watch/block/rewrite the browser's own traffic.
+    # 4) Interception — the ad-obfuscator move: watch/block/rewrite the browser's own traffic.
     intercept = [p for p in api_perms if p in _INTERCEPT_PERMS]
     if intercept:
         gloss = "; ".join(f"{p} — {_INTERCEPT_PERMS[p]}" for p in intercept)
@@ -356,7 +356,7 @@ def webext_behavior(target: str, context: IntakeReport) -> list[Finding]:
     ``install.rdf`` (em-rdf namespace). A plain config/data ``.json`` or unrelated ``.rdf`` yields [].
     """
     p = Path(target)
-    member = p.name
+    member = target  # the member path: same-named manifests in two folders stay two facts
     try:
         raw = p.read_text("utf-8", "replace")[:_CAP]
     except OSError:

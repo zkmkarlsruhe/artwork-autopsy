@@ -22,6 +22,15 @@ from autopsy.config import get_settings
 from autopsy.domain.model import Finding, IntakeReport, Layer
 from autopsy.static.registry import register_tool
 from autopsy.static.tools import _sidecar_http
+from autopsy.static.tools._capped_read import read_capped
+
+#: Upload ceiling for the JHOVE POST — same reasoning as ``extract_meta``: this tool also registers
+#: ``handles_ext=()``, which ``domain/phases/static._tool_applies`` reads as "applies to everything",
+#: so every sampled member of an untrusted bundle would otherwise be slurped whole into the
+#: (mem_limit-less) runner to be posted at a JVM side-car. Past the ceiling the file is REFUSED with
+#: a note rather than truncated — JHOVE's whole job is well-formedness, and a prefix of a file is
+#: never well-formed, so a truncated upload would manufacture a false "not valid" verdict.
+_MAX_UPLOAD_BYTES = 64 * 1024 * 1024  # 64 MiB
 
 #: Short timeout — the side-car is optional and often down locally; fail fast, degrade to empty.
 _TIMEOUT_S = 10.0
@@ -34,19 +43,15 @@ def _jhove_base_url() -> str | None:
     return get_settings().sidecars.jhove_url
 
 
-def _request_validation(base_url: str, path: Path) -> dict[str, object] | None:
-    """POST the file to the JHOVE side-car (with a GET-by-path fallback); return parsed JSON.
+def _request_validation(base_url: str, path: Path, data: bytes) -> dict[str, object] | None:
+    """POST ``data`` to the JHOVE side-car (with a GET-by-path fallback); return parsed JSON.
 
     Degrades to ``None`` on any connection/timeout/HTTP/JSON error — the side-car will often not
     be running locally. The exact REST shape is service-defined; we POST the bytes as multipart
     and, if that is rejected, GET with a ``?file=`` query so either common side-car wiring works.
+    The caller owns reading (and size-capping) ``data``.
     """
     url = base_url.rstrip("/") + "/validate"
-    try:
-        data = path.read_bytes()
-    except OSError:
-        return None
-
     resp = _sidecar_http.post(
         url,
         files={"file": (path.name, data)},
@@ -67,6 +72,25 @@ def _request_validation(base_url: str, path: Path) -> dict[str, object] | None:
     if not isinstance(payload, dict):
         return None
     return payload
+
+
+def _oversized_note(target: str, name: str, size: int) -> Finding:
+    """A ``note`` recording that ``target`` was too large to hand to JHOVE — visible, not silent."""
+    return Finding(
+        kind="note",
+        layer=Layer.GUEST,
+        summary=f"jhove: {name} not validated — {size} bytes exceeds the "
+        f"{_MAX_UPLOAD_BYTES}-byte side-car upload cap",
+        detail={
+            "skipped_tool": "validate",
+            "size_bytes": size,
+            "cap_bytes": _MAX_UPLOAD_BYTES,
+            "reason": "file larger than the JHOVE upload cap; not read, not truncated",
+        },
+        evidence=f"validate upload cap ({_MAX_UPLOAD_BYTES} bytes)",
+        source_tool=_SOURCE_TOOL,
+        target_path=target,
+    )
 
 
 def _first_repinfo(payload: dict[str, object]) -> dict[str, object]:
@@ -96,14 +120,26 @@ def validate(target: str, context: IntakeReport) -> list[Finding]:
 
     Returns a single ``validity`` ``Finding`` carrying JHOVE's ``status`` (well-formed / valid),
     detected format/version, profiles, and messages. DEGRADES to ``[]`` when the side-car URL is
-    not configured, the file is unreadable, or the service is unreachable.
+    not configured, the file is unreadable, or the service is unreachable, and to a single flagged
+    ``note`` when the file is larger than ``_MAX_UPLOAD_BYTES`` (not validated, and said so).
     """
     base_url = _jhove_base_url()
     if not base_url:
         return []
 
     path = Path(target)
-    payload = _request_validation(base_url, path)
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return []
+    if size > _MAX_UPLOAD_BYTES:
+        return [_oversized_note(target, path.name, size)]
+    try:
+        data = read_capped(path, _MAX_UPLOAD_BYTES)
+    except OSError:
+        return []
+
+    payload = _request_validation(base_url, path, data)
     if payload is None:
         return []
 

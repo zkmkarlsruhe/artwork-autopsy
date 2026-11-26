@@ -5,6 +5,10 @@ description = "Tear into a born-digital artwork, work out what it is, and figure
 authors = [{ name = "Marc Schütze", email = "mschuetze@zkm.de" }]
 license = "MIT"
 readme = "README.md"
+# Floor stays 3.13: the bench (autopsy's dev + e2e machine, and the only host with the
+# corpus and the RE sidecars) ships python3.13 and nothing newer. CI builds on 3.14, so
+# forward breakage still surfaces there — raising the floor would just make `poetry install`
+# fail on the one machine the analysis actually runs on.
 requires-python = ">=3.13,<4.0"
 dynamic = ["dependencies"]  # deps stay in [tool.poetry.dependencies] (caret constraints)
 
@@ -32,22 +36,19 @@ fastapi = "^0.139.0"
 "uvicorn" = { version = "^0.51.0", extras = ["standard"] }
 jinja2 = "^3.1"
 python-multipart = "^0.0.32"
-# --- queue (taskiq: async-native, tracks modern redis-py; seam is a thin function pair in queue.py) ---
-redis = "^8.0"  # taskiq-redis 1.2 requires redis>=8; matches the redis:8.x server in compose
 # --- LLM / agent loop (imported ONLY inside ai/) ---
-pydantic-ai = "^2.0"
+pydantic-ai = "^2.42"
 httpx = "^0.28"
 # --- deterministic analysis libs (pip-installable subset; heavy/JVM tools are side-cars) ---
 magika = "^1.0.0"
 python-magic = "^0.4.27"
-boto3 = "^1.43.36"
 # --- runtime-module catalog loader (the catalog is DATA in src/autopsy/runtime/runtime-catalog.yaml) ---
 pyyaml = "^6.0"
 psycopg = {extras = ["binary"], version = "^3.3.4"}
 psycopg-pool = "^3.3.1"
 lief = "^1.0.0"
 # --- vmctl family: the shared artwork-drive schema. Needed ONLY for storage.backend='drive'
-#     (the analysis→workbench handoff); imported lazily so standalone local/s3 runs never require
+#     (the analysis→workbench handoff); imported lazily so standalone local runs never require
 #     it. Sibling checkout in the vmctl superproject. ---
 vmctl-core = { path = "../vmctl-core", develop = true, optional = true }
 tree-sitter = "^0.26"
@@ -55,6 +56,10 @@ tree-sitter-language-pack = "^1.13.7"
 tldextract = "^5.3.1"
 tree-sitter-lingo = {path = "vendor/tree-sitter-lingo"}
 amitools = "^0.8.1"
+# --- 68k disassembler for classic-Mac code resources (imported ONLY in static/tools/mac_code.py) ---
+capstone = "^5.0.7"
+# --- report.pdf layout engine (HTML+CSS -> PDF, inline SVG as vector; imported ONLY in report/pdf.py) ---
+weasyprint = "^70.0"
 
 [tool.poetry.extras]
 drive = ["vmctl-core"]
@@ -67,9 +72,11 @@ pytest-asyncio = "^1.0"
 pre-commit = "^4.0"
 types-pyyaml = "^6.0"
 pytest-xdist = "^3.8.0"
+machfs = "^1.3"
+pypdf = "^6.19.0"
 
 [build-system]
-requires = ["poetry-core>=2.0"]
+requires = ["poetry-core>=2.5.0"]
 build-backend = "poetry.core.masonry.api"
 
 # ---------------------------------------------------------------------------
@@ -96,18 +103,19 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-# Tests exercise the adapters directly (TestClient, httpx doubles, botocore) — the seam rule is about
+# Tests exercise the adapters directly (TestClient, httpx doubles) — the seam rule is about
 # src/ isolation, so tests are exempt from the banned-api (TID251). The authoritative import-ban gate
 # (scripts/check_import_ban.py) never scans tests either.
 "tests/*" = ["B", "TID251"]
 # Seam owners: each adapter is the ONE place its concrete lib may be imported (TID251 = the
 # banned-api above; the per-library-precise gate is scripts/check_import_ban.py). reason/ uses
 # per-line `# noqa: TID251` instead, so it is NOT listed here.
-"src/autopsy/queue.py" = ["TID251"]
 "src/autopsy/storage/*" = ["TID251"]
 "src/autopsy/static/tools/_sidecar_http.py" = ["TID251"]
 "src/autopsy/api/*" = ["TID251"]
 "src/autopsy/web/*" = ["TID251"]
+"src/autopsy/report/pdf.py" = ["TID251"]
+"src/autopsy/static/tools/mac_code.py" = ["TID251"]
 # The deep-read side-car server ships INSIDE each side-car image, not the autopsy package — fastapi
 # is its whole point (it fronts a decompiler over HTTP). Not subject to the app's fastapi seam.
 "docker/sidecar_server.py" = ["TID251"]
@@ -121,14 +129,10 @@ ignore = [
 # (the exemplar); the other owners are exempted via per-file-ignores below. The per-LIBRARY-precise
 # gate is scripts/check_import_ban.py (SEAMS table) — this ruff ban is the fast-feedback half.
 "pydantic_ai".msg = "pydantic_ai may be imported ONLY inside autopsy.ai/. Domain + adapters must stay framework-free (charter rule #1)."
-"taskiq".msg = "the queue engine is import-confined to autopsy.queue (the deployment seam)."
-"taskiq_redis".msg = "the queue engine is import-confined to autopsy.queue (the deployment seam)."
-"arq".msg = "arq is the retired queue engine — do not reintroduce it (queue lives in autopsy.queue)."
-"redis".msg = "the redis driver belongs to the queue engine (autopsy.queue), nowhere else."
-"boto3".msg = "boto3 may be imported ONLY inside autopsy.storage (behind the Storage port)."
-"botocore".msg = "botocore may be imported ONLY inside autopsy.storage (behind the Storage port)."
 "httpx".msg = "side-car HTTP lives in autopsy.static.tools._sidecar_http (one client, one place)."
 "fastapi".msg = "fastapi may be imported ONLY inside autopsy.api / autopsy.web (the web adapters)."
+"weasyprint".msg = "weasyprint may be imported ONLY inside autopsy.report.pdf (the PDF adapter)."
+"capstone".msg = "capstone may be imported ONLY inside autopsy.static.tools.mac_code (the 68k disassembler seam)."
 
 [tool.ruff.format]
 docstring-code-format = true

@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from autopsy.domain.model import Finding, IntakeReport
+from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
+from autopsy.domain.orchestration.context import cancel_requested
 from autopsy.domain.phases._shared import _member_target
 from autopsy.domain.phases.findings import _add_findings_priority
 from autopsy.domain.ports import DeepReader, Limits
@@ -85,7 +86,9 @@ def _routes_to_deep_reader(node_id: str, role: NodeRole) -> bool:
         return False
     if role in _OWN_BINARY_ROLES:
         return True
-    return Path(node_id).suffix.lower() in _DECOMPILE_EXTS
+    # An AppleDouble ``._name.dir`` sidecar carries its data fork's extension, not a movie.
+    p = Path(node_id)
+    return p.suffix.lower() in _DECOMPILE_EXTS and not p.name.startswith("._")
 
 
 async def _code_semantics_phase(
@@ -107,6 +110,12 @@ async def _code_semantics_phase(
     Routed through the injected ``deep_reader`` (RoutingDeepReader → SourceCodeDeepReader) so the
     domain core imports no reason-layer code."""
     limits = limits or Limits()
+    gaps = _analysis_gap_findings(kb, members)
+    if gaps:
+        _add_findings_priority(kb, gaps)
+        kb.phase_trace.append(
+            f"code-semantics: {len(gaps)} analysis-gap(s) — code-identified member(s) NO reader parses"
+        )
     if deep_reader is None:
         return 0
     src = [m for m in members if Path(m).suffix.lower() in _SOURCE_EXTS]
@@ -115,6 +124,8 @@ async def _code_semantics_phase(
     read = 0
     collected: list[Finding] = []
     for m in sorted(src)[: limits.code_semantics_cap]:
+        if cancel_requested():
+            break
         abspath = _member_target(workspace, m)
         try:
             collected.extend(await deep_reader.deep_read_binary(abspath, kb))
@@ -126,3 +137,57 @@ async def _code_semantics_phase(
     added = _add_findings_priority(kb, collected)
     kb.phase_trace.append(f"code-semantics: {read} source member(s), {added} new finding(s)")
     return added
+
+
+def _analysis_gap_findings(kb: IntakeReport, members: list[str]) -> list[Finding]:
+    """A real lost-behaviour case made deterministic: a member whose CONTENT-ID says code but that
+    NO code path reads (not codesem, not causal, not a decompile route, not a language-aware tool)
+    is a silent total loss of work semantics — the narrator then invents a role from the filename
+    ("font asset"). Surface the mismatch as an ``analysis-gap`` finding so the report carries an
+    honest UNKNOWN instead. Extension routing stays; this only flags what fell through."""
+    read_exts = _SOURCE_EXTS | _DECOMPILE_EXTS
+    claimed: set[str] = set()  # members a language-aware tool parsed (detail["language"])
+    code_labelled: dict[str, str] = {}  # target_path -> content-ID label, group == "code"
+    for f in kb.findings:
+        if f.kind != "content-type" or not f.target_path:
+            continue
+        if f.detail.get("language"):
+            claimed.add(f.target_path)
+        elif f.detail.get("group") == "code":
+            code_labelled[f.target_path] = str(f.detail.get("label") or "code")
+
+    def _for_member(m: str, paths: set[str] | dict[str, str]) -> str | None:
+        for t in paths:
+            if t == m or t.endswith("/" + m):
+                return t
+        return None
+
+    out: list[Finding] = []
+    for m in members:
+        if Path(m).suffix.lower() in read_exts:
+            continue
+        t = _for_member(m, code_labelled)
+        if t is None or _for_member(m, claimed) is not None:
+            continue
+        name = Path(m).name
+        out.append(
+            Finding(
+                kind="analysis-gap",
+                layer=Layer.GUEST,
+                summary=f"{name}: content-ID says '{code_labelled[t]}' source but NO code reader "
+                "parses this language — the file's behavior is UNKNOWN, not an asset",
+                detail={
+                    "from": name,
+                    "member": m,
+                    "content_label": code_labelled[t],
+                    "needs_llm_opinion": True,
+                    "via": "codesem-gap",
+                },
+                evidence=f"content-ID labelled {name} '{code_labelled[t]}' (group=code); no "
+                "codesem/causal/decompile route or language-aware tool covered it",
+                source_tool="codesem-gap (python)",
+                confidence=Confidence.HIGH,
+                target_path=t,
+            )
+        )
+    return out

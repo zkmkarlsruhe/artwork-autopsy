@@ -25,9 +25,11 @@
 # └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 #
 # The 1.3.x binary is Native AOT (self-contained, no .NET runtime needed) with InvariantGlobalization
-# (no ICU) — runtime-deps carries just the native prerequisites (glibc/libstdc++/zlib/openssl).
+# (no ICU) — runtime-deps carries just the native prerequisites (glibc/libstdc++/zlib/openssl). The tag
+# tracks the .NET LTS major (10.0) purely for a maintained base: nothing here runs on the .NET runtime,
+# but a base whose security updates have stopped is still a base whose security updates have stopped.
 
-FROM mcr.microsoft.com/dotnet/runtime-deps:9.0 AS unity-deep-read
+FROM mcr.microsoft.com/dotnet/runtime-deps:10.0@sha256:e6702e45635272155c2aa35568bcbdb975595c0afa73e2656a973d0a87703282 AS unity-deep-read
 
 # Pinned AssetRipper release. Bump deliberately; verify on the box.
 ARG ASSETRIPPER_VERSION=1.3.14
@@ -36,6 +38,17 @@ ARG ASSETRIPPER_VERSION=1.3.14
 # (non-root) uid can run it without a writable home of its own.
 ENV HOME=/tmp
 
+# Outbound port 80 is blocked on this network, and every Debian/Ubuntu base ships apt sources
+# pointing at http://. The build then dies on "Could not connect to archive.ubuntu.com:80 …
+# connection timed out", and because apt ends up with no package lists it reports the
+# package as having "no installation candidate" — which reads like the package was removed
+# upstream and sends you looking in entirely the wrong place. Port 443 works fine: verified
+# on the same host, same image, https sources, python3 installs in seconds.
+# Only Ubuntu's sources: Debian's CDN answers on 80 today, and debian:*-slim ships without
+# ca-certificates, so forcing https there would break a build that currently works.
+RUN [ -f /etc/apt/sources.list.d/ubuntu.sources ] \
+    && sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources || true \
+    ; printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/99-retries
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip \
     # --- AssetRipper (linux-x64 Native-AOT build) → /opt/assetripper ---
     && curl -fsSL "https://github.com/AssetRipper/AssetRipper/releases/download/${ASSETRIPPER_VERSION}/AssetRipper_linux_x64.zip" -o /tmp/assetripper.zip \

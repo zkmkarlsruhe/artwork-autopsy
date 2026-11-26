@@ -12,7 +12,7 @@ from autopsy.domain.scoping import BundlePortrait, BundleVerdict
 
 
 def _kb() -> IntakeReport:
-    return IntakeReport(job_id="j", source=SourceInfo(key="local", filename="roaming.zip"))
+    return IntakeReport(job_id="j", source=SourceInfo(key="local", filename="unity-work.zip"))
 
 
 @pytest.mark.asyncio

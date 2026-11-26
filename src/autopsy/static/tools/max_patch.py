@@ -32,11 +32,22 @@ from __future__ import annotations
 import json
 import logging
 import re
+import struct
 from pathlib import Path
 
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
 from autopsy.domain.url_hygiene import clean_url
 from autopsy.static.registry import register_tool
+from autopsy.static.tools.hardware_bus import bus_finding, catalog
+from autopsy.static.tools.max_semantics import (
+    build_tree,
+    channel_values,
+    coll_names,
+    midi_out,
+    mxt_statements,
+    parse_coll,
+    summary,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -243,7 +254,11 @@ def _walk(patcher: dict, budget: _Budget, state: dict, depth: int) -> None:
 #                        NUL-terminated name (optionally behind a 0x01 flag byte), every later use
 #                        is the bare id. Ids past 0x7f escape as 0x31/0x32/0x33 + (id - 0x70) & 0xff.
 #   0x50..0x6f           inline small int (value = byte - 0x50)
-#   0x11/0x12/0x14/0x16  int with a 1- or 2-byte little-endian payload
+#   0x11 <b>             int, 1 byte;  0x16 <b> font id, 1 byte
+#   0x12 <b b>           int, 2 bytes little-endian, SIGNED (`limit -200 200` is 12 38 ff 11 c8)
+#   0x14 <b b b b>       int, 4 bytes little-endian, signed (a box's font/size word, number ranges)
+#   0x24 <b b b b>       float, 4-byte little-endian IEEE 754 (`* 63.661976`)
+#   0xc0..0xc9           abstraction argument `#0`..`#9`
 #
 # Ids start ABOVE the inline-int range on purpose — that is what makes the stream unambiguous.
 # ---------------------------------------------------------------------------
@@ -252,7 +267,11 @@ def _walk(patcher: dict, budget: _Budget, state: dict, depth: int) -> None:
 _PMAX_MAGIC = b"\x02\x00\x00\x00pmax"
 _PMAX_FIRST_ID = 0x71
 _PMAX_END = 0xA0
-_PMAX_INT_TAGS = {0x11: 1, 0x12: 2, 0x14: 2, 0x16: 1}
+#: tag -> (payload bytes, signed). 0x12 and 0x14 are signed: a negative limit read unsigned (65336
+#: for -200) silently turns a clamp into a different machine.
+_PMAX_INT_TAGS = {0x11: (1, False), 0x12: (2, True), 0x14: (4, True), 0x16: (1, False)}
+_PMAX_FLOAT = 0x24
+_PMAX_ARG_FIRST, _PMAX_ARG_LAST = 0xC0, 0xC9
 _PMAX_ESC = (0x31, 0x32, 0x33)
 #: Statement heads seen across the corpus; anything else means the walk lost sync.
 _PMAX_HEADS = ("#N", "#P", "#K", "#X", "#T", "#B")
@@ -297,9 +316,17 @@ def _pmax_statements(raw: bytes) -> tuple[list[list], int]:
             i += 1
             continue
         if b in _PMAX_INT_TAGS:
-            w = _PMAX_INT_TAGS[b]
-            cur.append(int.from_bytes(raw[i + 1 : i + 1 + w], "little"))
+            w, signed = _PMAX_INT_TAGS[b]
+            cur.append(int.from_bytes(raw[i + 1 : i + 1 + w], "little", signed=signed))
             i += 1 + w
+            continue
+        if b == _PMAX_FLOAT and i + 5 <= n:
+            cur.append(round(struct.unpack_from("<f", raw, i + 1)[0], 6))
+            i += 5
+            continue
+        if _PMAX_ARG_FIRST <= b <= _PMAX_ARG_LAST:
+            cur.append(f"#{b - _PMAX_ARG_FIRST}")
+            i += 1
             continue
         if 0x50 <= b <= 0x6F:
             cur.append(b - 0x50)
@@ -338,8 +365,7 @@ def _pmax_to_text(statements: list[list]) -> str:
 
     Faithful, but NOT byte-identical to what Max would save. Every statement, symbol and number of
     the stream is reproduced in order — the binary form is the text form tokenised, so nothing is
-    summarised away. Two deliberate differences: numbers are written as the stream encodes them
-    (a font field may read ``9`` where Max's own writer packs a composite ``196617``), and lines end
+    summarised away. One deliberate difference: lines end
     with ``\n`` rather than the classic-Mac ``\r`` so every downstream text tool reads it as lines
     instead of one 32 KB row. Treat the output as source to ANALYSE, not as a file to load back into
     Max 3.
@@ -597,6 +623,7 @@ def max_patch(target: str, context: IntakeReport) -> list[Finding]:
 
     findings: list[Finding] = [_container_finding(target, name, state)]
     findings.extend(_capability_findings(target, name, state))
+    findings.extend(_hardware_findings(target, name, state))
     findings.extend(_endpoint_findings(target, name, state))
     ext = _externals_finding(target, name, state)
     if ext:
@@ -673,6 +700,47 @@ def _capability_findings(target: str, name: str, state: dict) -> list[Finding]:
                 target_path=target,
             )
         )
+    return out
+
+
+def _hardware_findings(target: str, name: str, state: dict) -> list[Finding]:
+    """One ``hardware`` finding per catalogued device or bus the patch's objects drive.
+
+    ``notein``/``noteout`` mean a MIDI interface on the serial port; an artist's own object named in
+    the catalog (``pantilt``, ``VNSII``) names its device directly.
+    """
+    classes = {str(c).lower() for c in state["classes"]}
+    cat = catalog()
+    out: list[Finding] = []
+    named: set[str] = set()
+    for d in cat["devices"]:
+        hits = sorted(o for o in d.get("max_objects", []) if o.lower() in classes)
+        if hits:
+            named.add(d["bus"])
+            out.append(
+                bus_finding(
+                    target,
+                    name,
+                    d["bus"],
+                    "max",
+                    f"Max object(s) {', '.join(hits)} in patch",
+                    Confidence.HIGH,
+                    devices=[d["id"]],
+                )
+            )
+    for bus, spec in cat["buses"].items():
+        hits = sorted(o for o in spec.get("max_objects", []) if o.lower() in classes)
+        if hits and bus not in named:
+            out.append(
+                bus_finding(
+                    target,
+                    name,
+                    bus,
+                    "max",
+                    f"Max object(s) {', '.join(hits)} in patch",
+                    Confidence.HIGH,
+                )
+            )
     return out
 
 
@@ -770,12 +838,17 @@ def _analyze_pmax(target: str, name: str, raw: bytes, context: IntakeReport) -> 
         return [_note(target, name, "binary max patch carries no readable objects", Confidence.LOW)]
     findings: list[Finding] = [_pmax_container_finding(target, name, state)]
     findings.extend(_capability_findings(target, name, state))
+    findings.extend(_hardware_findings(target, name, state))
     findings.extend(_endpoint_findings(target, name, state))
     ext = _externals_finding(target, name, state)
     if ext:
         findings.append(ext)
     # Write the recovered text form so the patch enters the SOURCE inventory, not just the findings
     # list. Without this the analyst never reads the work — it only ever sees fragments about it.
+    struct_f = _structure_finding(target, name, state.get("_statements") or [])
+    if struct_f:
+        findings.append(struct_f)
+    findings.extend(_flow_findings(target, name, state.get("_statements") or []))
     written = _write_pmax_source(target, state.get("_statements") or [])
     if written:
         outdir, path = written
@@ -796,11 +869,90 @@ def _analyze_text_patch(target: str, name: str, raw: bytes) -> list[Finding]:
         return [_note(target, name, "text max patch carries no readable objects", Confidence.LOW)]
     findings: list[Finding] = [_pmax_container_finding(target, name, state)]
     findings.extend(_capability_findings(target, name, state))
+    findings.extend(_hardware_findings(target, name, state))
     findings.extend(_endpoint_findings(target, name, state))
     ext = _externals_finding(target, name, state)
     if ext:
         findings.append(ext)
+    stmts = mxt_statements(raw.decode("mac-roman", "replace"))
+    struct_f = _structure_finding(target, name, stmts)
+    if struct_f:
+        findings.append(struct_f)
+    findings.extend(_flow_findings(target, name, stmts))
     return findings
+
+
+def _sibling_colls(target: str, root) -> dict[str, dict[str, list[str]]]:
+    """``coll NAME`` without embedded data reads the file NAME beside the patch: parse those files."""
+    out = {}
+    for n in coll_names(root):
+        f = Path(target).with_name(n)
+        try:
+            if f.is_file() and f.stat().st_size < 1_000_000:
+                out[n] = parse_coll(f.read_bytes().decode("mac-roman", "replace"))
+        except OSError:
+            continue
+    return out
+
+
+def _midi_emit_finding(target: str, name: str, root, colls: dict) -> Finding | None:
+    outs = midi_out(root, colls)
+    if not outs:
+        return None
+    for o in outs:
+        o["channels"] = channel_values(o["channel_from"]) or (
+            [o["default_channel"]] if o["default_channel"] else []
+        )
+        # the channels the work's own settings set (a value read from a coll file), vs constants
+        o["configured_channels"] = channel_values([c for c in o["channel_from"] if "value" in c])
+    chans = sorted({c for o in outs for c in o["channels"]})
+    return Finding(
+        kind="midi-emit",
+        layer=Layer.GUEST,
+        summary=f"{name}: sends MIDI from {len(outs)} output object(s) on channel(s) "
+        f"{', '.join(map(str, chans)) or 'set at run time'}",
+        detail={"from": name, "module_id": "max_msp", "channels": chans, "outputs": outs},
+        evidence="noteout/ctlout/pgmout channel inlets traced through the patcher tree"
+        + (f"; settings read from {', '.join(colls)}" if colls else ""),
+        source_tool=_SRC,
+        confidence=Confidence.HIGH,
+        target_path=target,
+    )
+
+
+def _structure_finding(target: str, name: str, statements: list[list]) -> Finding | None:
+    """Patcher tree, menus, tables, presets and the labelled parameter table (``max_semantics``)."""
+    try:
+        s = summary(build_tree(statements))
+    except Exception as exc:  # a malformed stream must not cost the other findings
+        _log.warning("max_patch: structure of %s not built (%s)", target, exc)
+        return None
+    if len(s["patchers"]) <= 1 and not (s["menus"] or s["tables"] or s["parameters"]):
+        return None
+    named = [p for p in s["parameters"] if p["label"]]
+    return Finding(
+        kind="patch-structure",
+        layer=Layer.GUEST,
+        summary=f"{name}: {len(s['patchers'])} patcher(s), {len(named)} labelled parameter(s), "
+        f"{len(s['menus'])} menu(s), {len(s['tables'])} table(s)",
+        detail={"from": name, "module_id": "max_msp", **s},
+        evidence="patcher tree rebuilt from the decoded statements; parameter names = adjacent comments",
+        source_tool=_SRC,
+        confidence=Confidence.HIGH,
+        target_path=target,
+    )
+
+
+def _flow_findings(target: str, name: str, statements: list[list]) -> list[Finding]:
+    """Data-flow findings: MIDI outputs with their channels, settings resolved from sibling colls."""
+    try:
+        root = build_tree(statements)
+        colls = _sibling_colls(target, root)
+        f = _midi_emit_finding(target, name, root, colls)
+    except Exception as exc:  # never cost the other findings
+        _log.warning("max_patch: data flow of %s not traced (%s)", target, exc)
+        return []
+    return [f] if f else []
 
 
 def _flavour(state: dict) -> str:

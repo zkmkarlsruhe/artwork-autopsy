@@ -8,7 +8,7 @@ minted its OWN id for the same file:
     behavior    →  ``file:{member}``        (already resolved via MemberIndex)
     causal      →  ``file:{basename}``      (folder dropped, bypassed MemberIndex)
 
-so one file (``NETARIUM_[mac].director-cast-0.dcr``) became THREE disconnected nodes and the graphs
+so one file (``WORK_[mac].director-cast-0.dcr``) became THREE disconnected nodes and the graphs
 fell into islands. This module is the single join where all three meet: it builds ONE
 :class:`~autopsy.domain.member_id.MemberIndex` from the run-graph and routes EVERY file-role id, from
 any source, through :func:`_canon` → ``file:{MemberId}`` (the id space the behavior-map already
@@ -111,7 +111,8 @@ def _member_index(report: Any) -> MemberIndex:
             if n.role is NodeRole.NETWORK or str(n.id).startswith("__"):
                 continue
             ids.append(str(n.id))
-    return MemberIndex(ids)
+    aliases = getattr(graph, "member_aliases", None)
+    return MemberIndex(ids, aliases=aliases() if aliases is not None else None)
 
 
 def _run_graph_part(
@@ -308,6 +309,28 @@ def _causal_part(
         )
 
 
+def _copies_part(report: Any, midx: MemberIndex, edges: list[dict[str, Any]]) -> None:
+    """Byte-identical copies deep-read ONCE (``content_copies``): an ``identical-to`` edge from each
+    copy to the read member. A copy in the read's own directory resolves every relative seam the
+    same way, so the causal pass keeps no findings of its own for it — this alias is how the graph
+    reaches the read's causal edges from the copy, at one edge per copy instead of re-stating them."""
+    for cc in getattr(report, "content_copies", None) or []:
+        dst = _canon(cc.read_as, midx)
+        for copy in cc.copies[1:]:
+            edges.append(
+                {
+                    "src": _canon(copy, midx),
+                    "dst": dst,
+                    "label": "identical-to",
+                    "mechanism": "identical-to",
+                    "trigger": "",
+                    "kind": "structural",
+                    "tier": 3,
+                    "detail": {"sha256": cc.sha256},
+                }
+            )
+
+
 def unified_graph(report: Any) -> dict[str, Any]:
     """Merge the report's three graphs into ONE node-id-consistent ``{nodes, edges}`` — every file, in
     whichever graph it appears, is a single ``file:{MemberId}`` node. Degrades gracefully: an empty /
@@ -319,6 +342,7 @@ def unified_graph(report: Any) -> dict[str, Any]:
     _run_graph_part(report, midx, nodes, edges, idmap)
     _behavior_part(report, midx, nodes, edges, idmap)
     _causal_part(report, midx, nodes, edges, idmap)
+    _copies_part(report, midx, edges)
     node_ids = set(nodes)
     edges = [
         e for e in edges if e["src"] in node_ids and e["dst"] in node_ids and e["src"] != e["dst"]

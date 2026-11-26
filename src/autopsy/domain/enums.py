@@ -35,24 +35,29 @@ class Confidence(StrEnum):
 class Authority(StrEnum):
     """Who owns a fact (DESIGN §3 + §9.1 human Variable-Media intent capture).
 
-    Precedence DETERMINISTIC > HUMAN > LLM_FALLBACK:
+    Precedence DETERMINISTIC > HUMAN > PUBLISHER > LLM_FALLBACK:
       * DETERMINISTIC (parsed from bytes — a header/manifest) owns byte-derivable ground truth and
         HARD-OVERRIDES everything (a PE header beats a conservator's hint about the entry point);
       * HUMAN (a conservator's intake context) owns what bytes CAN'T reveal — artist intent,
         hardware/CRT/peripherals, a dead-server address — and is a STRONG PRIOR elsewhere, beaten
         only by a contradicting deterministic fact;
+      * PUBLISHER (documentation the publisher/author shipped with the work — a Read Me naming the
+        icon to double-click, the OS it was made for) is a period primary source: above any LLM
+        hypothesis, below a conservator who knows this copy and below the bytes themselves;
       * LLM_FALLBACK (an LLM hypothesis) is lowest — used only when nothing better exists.
     """
 
     DETERMINISTIC = "deterministic"  # parsed from bytes (header/manifest) — owns ground truth
     HUMAN = "human"  # a conservator's intake context — owns what bytes can't reveal (DESIGN §9.1)
+    PUBLISHER = "publisher"  # shipped documentation (Read Me, manual) — a period primary source
     LLM_FALLBACK = "llm-fallback"  # an LLM hypothesis — only when deterministic/human found nothing
 
 
-#: Authority precedence (higher wins). DETERMINISTIC > HUMAN > LLM_FALLBACK (DESIGN §3 / §9.1).
+#: Authority precedence (higher wins). DETERMINISTIC > HUMAN > PUBLISHER > LLM_FALLBACK.
 _AUTHORITY_RANK: dict[Authority, int] = {
-    Authority.DETERMINISTIC: 2,
-    Authority.HUMAN: 1,
+    Authority.DETERMINISTIC: 3,
+    Authority.HUMAN: 2,
+    Authority.PUBLISHER: 1,
     Authority.LLM_FALLBACK: 0,
 }
 
@@ -83,3 +88,18 @@ class CopyRole(StrEnum):
 
     ACCESS_COPY = "access-copy"
     PRESERVATION_MASTER = "preservation-master"
+
+
+class AnswerStatus(StrEnum):
+    """How well a synthesis answer is actually backed.
+
+    Three states, not two. A report that only says answered/unanswered pushes its author toward
+    plausible prose, because "answered" is the good-looking box; a report that can say "answered,
+    but on this assumption" lets the honest middle case be recorded instead of dressed up. An OPEN
+    question with the researcher question attached is more use to a conservator than a confident
+    paragraph — a 1994 installation's run asserted internet behaviour for an offline work rather than
+    admit it did not know."""
+
+    EVIDENCED = "answered-evidenced"  # backed by cited findings / behavior-map nodes
+    ASSUMED = "answered-assumed"  # answered, but resting on a stated assumption
+    OPEN = "open"  # not answerable from what is known; carries the question to ask

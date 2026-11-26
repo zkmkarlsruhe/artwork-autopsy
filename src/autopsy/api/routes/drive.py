@@ -61,6 +61,7 @@ async def create_drive_job(
             payload.get("network_notes"),
             payload.get("intended_behaviour"),
         ),
+        offline_identity=payload.get("offline_identity") in (True, "true", "1", "on"),
         llm_api_key=str(payload.get("llm_api_key") or "") or None,  # BYO-AI: caller's LiteLLM key
     )
     # Accept as STAGING (duplicate-blocking, not claimable), stage the bundle, then release

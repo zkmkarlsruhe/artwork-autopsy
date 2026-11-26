@@ -7,13 +7,64 @@ registration time (see :mod:`autopsy.ai.investigate.tools`)."""
 from __future__ import annotations
 
 import asyncio
+import re
+from difflib import SequenceMatcher
 from typing import TYPE_CHECKING
 
 from autopsy.ai.investigate.deps import _MAX_NOTES, InvestigationDeps, _scrub_text
-from autopsy.ai.investigate.tools.accumulator import _attach_guidance, _checkpoint
+from autopsy.ai.investigate.tools.accumulator import (
+    _attach_guidance,
+    _checkpoint,
+    _merge_findings,
+)
+from autopsy.domain.model import Authority, Confidence, Finding, Layer, blank_text
 
 if TYPE_CHECKING:  # bound at registration time; only the annotations need it
     from pydantic_ai import RunContext  # noqa: TID251
+
+
+#: The analyst handing its own job back ("are there any other URLs I should record?", "before I
+#: finalize, is there anything else …"): the inventory is the analyst's to make from the files.
+_HAND_BACK = re.compile(
+    r"\bany (?:other|more|additional|further)\b[^?]{0,120}?\b(?:should|need to|ought to|must)\s+"
+    r"(?:record|add|include|capture|check|consider|look at)\b|\bbefore i finali[sz]e\b"
+    r"|\b(?:have i|did i) (?:missed|miss|captured|capture|overlooked)\b",
+    re.IGNORECASE,
+)
+_WORD = re.compile(r"[a-z0-9]{3,}")
+#: What a question is ABOUT: file names, hosts, dotted identifiers, numbers ("START.DIR",
+#: "a.example", "4.6") — two questions about different subjects are different questions.
+_SUBJECT = re.compile(r"[\w-]+(?:\.[\w-]+)+|\b\d+\b")
+
+
+def _same_question(a: str, b: str) -> bool:
+    """Near-identical questions: the same text give or take a few words."""
+    x, y = a.casefold(), b.casefold()
+    if set(_SUBJECT.findall(x)) != set(_SUBJECT.findall(y)):
+        return False
+    wa, wb = set(_WORD.findall(x)), set(_WORD.findall(y))
+    jaccard = len(wa & wb) / len(wa | wb) if wa | wb else 0.0
+    return jaccard >= 0.6 or SequenceMatcher(None, x[:600], y[:600]).ratio() >= 0.75
+
+
+def _asked_before(deps: InvestigationDeps, q: str) -> tuple[bool, str | None]:
+    """Whether this job already put (nearly) ``q`` to the researcher, and the answer it got (``None``
+    when it went unanswered). Answers survive across sessions as ``researcher-answer`` findings;
+    this session's unanswered questions as notes."""
+    for f in deps.kb.findings:
+        d = f.detail if isinstance(f.detail, dict) else {}
+        if f.kind == "researcher-answer" and _same_question(str(d.get("question") or ""), q):
+            return True, str(d.get("answer") or "")
+    for n in deps.notes:
+        if n.get("kind") == "question" and _same_question(str(n.get("summary") or ""), q):
+            return True, None
+    return False, None
+
+
+_DECIDE = (
+    "decide it yourself from the files; what the files cannot settle, record as 'undetermined' "
+    "with the evidence for each side — do not ask again"
+)
 
 
 async def ask_researcher(
@@ -26,9 +77,17 @@ async def ask_researcher(
     The researcher is a conservator who may know this work; treat their answer as
     high-authority. Returns {"answer": <text>} or, if no researcher is reachable / they skip,
     {"answer": null} — then decide on your best judgment and FLAG it as an unknown."""
+    if blank_text(question):  # a null question (str(None) == "None") is never put to a human
+        return {"error": "empty question — ask something concrete, or proceed without asking"}
     q = str(question).strip()
-    if not q:
-        return {"error": "empty question"}
+    if _HAND_BACK.search(q):
+        return {
+            "error": "the inventory is yours: the researcher knows provenance, not what the files "
+            "hold — " + _DECIDE
+        }
+    asked, prior = _asked_before(ctx.deps, q)
+    if asked:  # answered (even "unknown") or unanswered: asking again yields nothing new
+        return {"answer": prior or None, "note": "already asked in this job — " + _DECIDE}
     _checkpoint(ctx.deps, f"ask_researcher: {q[:80]}")
     # Record the question immediately — a death mid-wait must not lose that we asked.
     if len(ctx.deps.notes) < _MAX_NOTES:
@@ -59,6 +118,26 @@ async def ask_researcher(
                 "citation": "researcher",
             }
         )
+    # A note is a session artefact; this answer is EVIDENCE. The tool's own contract tells the
+    # model to "treat their answer as high-authority", and until this fold that promise had no
+    # backing in the data model — the answer never became a Finding, so it carried no authority,
+    # entered no precedence comparison, and reached neither the narrator nor the report. Same
+    # break as the intake context had (see domain.context).
+    _merge_findings(
+        ctx.deps.kb,
+        [
+            Finding(
+                kind="researcher-answer",
+                layer=Layer.GUEST,
+                summary=f"researcher on '{q[:120]}': {answer[:400]}",
+                detail={"question": q, "answer": answer},
+                evidence="answered by the researcher in the job chat",
+                source_tool="ask_researcher (human-in-the-loop)",
+                confidence=Confidence.MEDIUM,
+                authority=Authority.HUMAN,
+            )
+        ],
+    )
     return _attach_guidance(ctx.deps, {"answer": answer})
 
 

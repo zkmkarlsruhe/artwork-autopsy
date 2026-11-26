@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from autopsy.ai.investigate.deps import _MAX_NOTES, InvestigationDeps
-from autopsy.ai.investigate.tools.accumulator import _attach_guidance, _checkpoint
+from autopsy.ai.investigate.tools.accumulator import _attach_guidance, _checkpoint, _untrusted
 
 if TYPE_CHECKING:  # bound at registration time; only the annotations need it
     from pydantic_ai import RunContext  # noqa: TID251
@@ -36,8 +36,8 @@ async def check_archive(
     best_timestamp, best_variant, why}``. Then call ``resolve_archive`` ONLY on the ``high``/
     ``medium`` ones; ``none`` was never archived (skip it — infer the response from the code).
     It is cheap (~1s) — prefer it over guessing which URLs are worth resolving."""
-    _checkpoint(ctx.deps, "check_archive")
     eps = [str(u).strip() for u in (urls or []) if str(u).strip()]
+    _checkpoint(ctx.deps, f"check_archive: {', '.join(eps[:3])[:120]}")
     if not eps:
         return {"ok": False, "error": "no urls given"}
     if ctx.deps.prognose_archives is None:
@@ -46,7 +46,7 @@ async def check_archive(
             "note": "no archive backend — infer expected responses from the code",
         }
     out = await ctx.deps.prognose_archives(eps, str(era))
-    return _attach_guidance(ctx.deps, out if isinstance(out, dict) else {"ok": False})
+    return _untrusted(_attach_guidance(ctx.deps, out if isinstance(out, dict) else {"ok": False}))
 
 
 async def resolve_archive(
@@ -101,6 +101,8 @@ async def resolve_archive(
                 "citation": str(verdict.get("snapshot_url", "") or "wayback"),
             }
         )
-    return _attach_guidance(
-        ctx.deps, dict(verdict) if isinstance(verdict, dict) else {"archived": False}
+    return _untrusted(
+        _attach_guidance(
+            ctx.deps, dict(verdict) if isinstance(verdict, dict) else {"archived": False}
+        )
     )

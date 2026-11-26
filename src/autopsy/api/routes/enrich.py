@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -37,10 +38,25 @@ async def enrich_tool(
 
     job_id = f"enrich-{uuid.uuid4().hex[:12]}"
     if file is not None:
-        data = await file.read()
+        from autopsy.atomicio import UploadTooLarge, stream_bytes_atomic
+
         # Sanitize to a basename — the tool_id must never act as a path (traversal guard).
         safe_name = Path(tool_id).name or "tool.bin"
-        await storage.put(f"jobs/{job_id}/{safe_name}", data)
+
+        async def _chunks() -> AsyncIterator[bytes]:
+            while chunk := await file.read(1024 * 1024):
+                yield chunk
+
+        # Streamed in bounded chunks with the same byte ceiling as ``POST /jobs`` — a whole-body
+        # read of a large binary would take the API container past its memory limit.
+        try:
+            await stream_bytes_atomic(
+                Path(storage.workspace_path(job_id)) / safe_name,
+                _chunks(),
+                max_bytes=settings.storage.max_upload_bytes,
+            )
+        except UploadTooLarge as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
         key = "local"
     elif source_uri is not None:
         key = source_uri

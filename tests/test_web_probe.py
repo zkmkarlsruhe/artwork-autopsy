@@ -152,3 +152,17 @@ def test_web_probe_via_registry_spec(tmp_path: Path, empty_kb: IntakeReport) -> 
     spec = REGISTRY.get("web_probe")
     findings = spec(str(p), empty_kb)
     assert any(f.kind == "dependency" for f in findings)
+
+
+def test_applet_named_as_subject_matter_is_no_java_dependency(
+    tmp_path: Path, empty_kb: IntakeReport
+) -> None:
+    """A page that SEARCHES other pages for "<APPLET" tags, or prose describing how the work
+    depicts applets, embeds no applet: Java needs positive evidence (an applet naming its code)."""
+    p = tmp_path / "about.html"
+    p.write_text(
+        '<html><script>tags = new Array("<SCRIPT", "<APPLET", "<EMBED ");</script>'
+        "<p>A Java <APPLET> shows up as an animal</APPLET>, every <LI> as a bird.</p></html>"
+    )
+    deps = [f for f in web_probe(str(p), empty_kb) if f.detail.get("embedded_runtime") == "java"]
+    assert deps == []

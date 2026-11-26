@@ -12,6 +12,8 @@ import inspect
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
+from autopsy.domain.orchestration.context import _CANCEL_PROBE
+
 if TYPE_CHECKING:
     from autopsy.domain.model import IntakeReport
     from autopsy.domain.orchestration.context import PhaseCtx
@@ -49,9 +51,18 @@ async def run_plan(plan: Iterable[Phase], ctx: PhaseCtx) -> IntakeReport:
     :class:`~autopsy.domain.orchestration.context.PipelineCancelled` for the caller to turn into a
     PARTIAL — the engine does not swallow it.
     """
-    for phase in plan:
+    token = _CANCEL_PROBE.set(ctx.host.cancelled)  # per-item loops inside a phase poll this
+    try:
+        for phase in plan:
+            ctx.check_cancel()
+            result = phase.run(ctx)
+            if inspect.isawaitable(result):
+                await result
+            # flush the record so far — a wall-clock kill between phases keeps everything up to here
+            ctx.checkpoint()
+        # a per-item loop in the LAST phase (or a resume-truncated re-run) breaks on a stop and
+        # returns normally — with no next boundary, this check is what marks the run cancelled
         ctx.check_cancel()
-        result = phase.run(ctx)
-        if inspect.isawaitable(result):
-            await result
+    finally:
+        _CANCEL_PROBE.reset(token)
     return ctx.kb

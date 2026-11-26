@@ -43,6 +43,8 @@ def _unpacked_members(workspace: Path) -> list[str]:
 #: Sidecar suffixes an HFS extraction writes beside a classic-Mac file whose content lives in the
 #: RESOURCE fork. Order matters only for determinism; a member carries at most one of them.
 _FORK_SIDECARS = (".rsrc", ".bin", ".as")
+#: ...and the AppleDouble form (``._name``) that ``unpack``'s HFS reader / unar / a macOS zip write.
+_APPLEDOUBLE_PREFIX = "._"
 
 
 def deep_read_carrier(abspath: str) -> str:
@@ -52,7 +54,7 @@ def deep_read_carrier(abspath: str) -> str:
     fork as a ZERO-byte file with the whole program in a ``.rsrc`` sidecar beside it. The deep-read
     seam resolved the member path literally and handed a decompiler an empty file: every routing
     decision was correct, the content scan found nothing in nothing, and the reader returned an
-    empty list. Observed on Border Patrol, where that empty file is the ENTRY POINT
+    empty list. Observed on a 1994 Max installation, where that empty file is the ENTRY POINT
     (``MAXplay 3.0`` = 0 bytes, ``MAXplay 3.0.rsrc`` = 589 KB) — the report named the entry point
     and then deep-read nothing at all, silently, until the coverage guard called it out.
 
@@ -65,8 +67,8 @@ def deep_read_carrier(abspath: str) -> str:
             return abspath
     except OSError:
         return abspath
-    for suffix in _FORK_SIDECARS:
-        fork = p.with_name(p.name + suffix)
+    candidates = [p.with_name(p.name + s) for s in _FORK_SIDECARS]
+    for fork in [*candidates, p.with_name(_APPLEDOUBLE_PREFIX + p.name)]:
         try:
             if fork.is_file() and fork.stat().st_size > 0:
                 return str(fork)

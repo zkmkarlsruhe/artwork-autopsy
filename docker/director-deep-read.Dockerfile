@@ -12,9 +12,20 @@
 # yields a container-structure fact even when THIS side-car is absent — then the ProjectorRays
 # decompile degrades to a flagged note (the graceful-degradation contract).
 
-FROM debian:13-slim AS director-deep-read
+FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS director-deep-read
 
 ARG PRAYS_REF=master
+# Outbound port 80 is blocked on this network, and every Debian/Ubuntu base ships apt sources
+# pointing at http://. The build then dies on "Could not connect to archive.ubuntu.com:80 …
+# connection timed out", and because apt ends up with no package lists it reports the
+# package as having "no installation candidate" — which reads like the package was removed
+# upstream and sends you looking in entirely the wrong place. Port 443 works fine: verified
+# on the same host, same image, https sources, python3 installs in seconds.
+# Only Ubuntu's sources: Debian's CDN answers on 80 today, and debian:*-slim ships without
+# ca-certificates, so forcing https there would break a build that currently works.
+RUN [ -f /etc/apt/sources.list.d/ubuntu.sources ] \
+    && sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources || true \
+    ; printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/99-retries
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates git make g++ xxd \
         python3 python3-venv \

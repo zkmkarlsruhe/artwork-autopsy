@@ -40,7 +40,7 @@ characterization that hands a human a runbook.
   (detection + analysis plan + env recipe + re-runner + fidelity notes + endpoints), with the
   declared/detected dispatcher and multi-module composition. Single source of truth:
   [`src/autopsy/runtime/runtime-catalog.yaml`](src/autopsy/runtime/runtime-catalog.yaml)
-  (**21 modules**, per-family `investigation_hints`).
+  (**26 modules** plus a `_fallback`, per-family `investigation_hints`).
 - **Per-runtime deep readers** — decompiled sources persisted onto the drive for the analyst:
   Director/**Lingo** (ProjectorRays deep read), .NET (ilspycmd source tree), Flash (FFDec
   export), Unity (AssetRipper export), Java (JADX/CFR), HyperCard (full HyperTalk scripts),
@@ -89,7 +89,7 @@ truth for what's implemented is
 2. **Director / Java** — Director/Shockwave/Lingo (ProjectorRays, 3 works) and Java + QuickTime
    (JADX/CFR + QuickTime atom dump, the Java/QuickTime-for-Java work archaeology).
 3. **Classifier + fingerprint** — strengthen the layered detector + format/runtime fingerprinting for
-   the undocumented binaries (ZNC, Wrong Browser, Browser Gestures) where no runtime is declared.
+   the undocumented binaries (three net-art browser works ship one) where no runtime is declared.
 4. **Ensemble AI** — multi-lens AI (code/vision/judge) and the SOTA-model ensemble over the
    decompiled output, for the open-world tail.
 

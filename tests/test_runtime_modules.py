@@ -41,9 +41,9 @@ def _members(root: Path) -> list[tuple[str, str]]:
 # ---------------------------------------------------------------------------
 
 
-def test_catalog_loads_23_modules_plus_fallback() -> None:
+def test_catalog_loads_26_modules_plus_fallback() -> None:
     modules, fallback = load_catalog()
-    assert len(modules) == 23, "the catalog must define exactly the 23 runtime modules"
+    assert len(modules) == 26, "the catalog must define exactly the 26 runtime modules"
     ids = {m.id for m in modules}
     for expected in (
         "director",
@@ -56,7 +56,9 @@ def test_catalog_loads_23_modules_plus_fallback() -> None:
         "native_pe",
         "dotnet",
         "classic_mac",
+        "macosx_native",
         "hypercard",
+        "hyperstudio",
         "web_html",
         "dos",
         "console_rom",
@@ -68,6 +70,7 @@ def test_catalog_loads_23_modules_plus_fallback() -> None:
         "safari_extension",
         "unity",
         "max_msp",
+        "anyflo",
     ):
         assert expected in ids
     assert fallback.id == "_fallback"
@@ -88,6 +91,7 @@ def test_catalog_parses_investigation_hints() -> None:
         "flash",
         "unity",
         "classic_mac",
+        "macosx_native",
         "hypercard",
         "native_pe",
         "quicktime",
@@ -494,6 +498,56 @@ def test_script_interpreter_shebang(kb: IntakeReport, tmp_path: Path) -> None:
     comp = dispatch(_members(tmp_path), kb)
     assert "script_interpreter" in comp.module_ids
     assert comp.base_vm == "linux-debian"
+
+
+def test_word_markers_count_only_in_the_runtimes_own_files(
+    kb: IntakeReport, tmp_path: Path
+) -> None:
+    """Corpus regression 2026-10-07: browser extensions dispatched a 3-D art language because
+    their JavaScript held ``'interaction '`` / ``'vol('``. Word markers count inside the
+    runtime's own file types only; a quoted shebang and one stray JSON key are no runtime."""
+    ext = tmp_path / "ext"
+    ext.mkdir()
+    (ext / "content.js").write_text("// user interaction tracking\nfunction setvol(v){vol(v)}\n")
+    (ext / "README.txt").write_text("Run it with:\n  #!/bin/sh ./start\n")
+    (ext / "config.json").write_text('{"appversion": "2.1", "name": "x"}')
+    ids = set(dispatch(_members(ext), kb).module_ids)
+    assert not {"anyflo", "script_interpreter", "max_msp"} & ids, ids
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "werk.fon").write_text("interaction fonc(F2)\nvol(1)\n")
+    assert "anyflo" in dispatch(_members(src), kb).module_ids
+
+
+def test_a_corrupt_jar_manifest_never_sinks_dispatch(kb: IntakeReport, tmp_path: Path) -> None:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\n" * 50)
+    raw = bytearray(buf.getvalue())
+    at = raw.index(b"META-INF/MANIFEST.MF") + len("META-INF/MANIFEST.MF")
+    raw[at : at + 8] = b"\xff" * 8  # the deflate stream: zlib.error on read
+    (tmp_path / "broken.jar").write_bytes(bytes(raw))
+    (tmp_path / "index.html").write_text("<html><body>hi</body></html>")
+    assert "web_html" in dispatch(_members(tmp_path), kb).module_ids
+
+
+def test_a_jar_of_browser_chrome_is_not_java(kb: IntakeReport, tmp_path: Path) -> None:
+    """A legacy browser extension's ``.jar`` is a (signed) zip of chrome files — a manifest, no
+    class files, no Main-Class: not Java, at any layer. A real jar still is."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\nName: content/x.js\r\n")
+        zf.writestr("META-INF/zigbert.rsa", b"sig")
+        zf.writestr("content/overlay.xul", "<overlay/>")
+        zf.writestr("content/x.js", "var a = 1;")
+    chrome = tmp_path / "chrome"
+    chrome.mkdir()
+    (chrome / "hammer.jar").write_bytes(buf.getvalue())
+    assert "java" not in dispatch(_members(chrome), kb).module_ids
+    real = tmp_path / "real"
+    real.mkdir()
+    _make_jar(real / "app.jar")
+    assert "java" in dispatch(_members(real), kb).module_ids
 
 
 def test_script_interpreter_by_extension(kb: IntakeReport, tmp_path: Path) -> None:

@@ -1,0 +1,43 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "description": [
+    "Auto-merge for patch+minor (stable, >=1.0.0, 3-day age) is enabled fleet-wide from the global config; gitops/* repos are auto-patch only (minor stays a reviewed MR). No per-repo preset needed."
+  ],
+  "registryAliases": {
+    "docker.io": "harbor.zkm.de/dockerhub-cache"
+  },
+  "packageRules": [
+    {
+      "description": "Do not raise the Python floor. It tracks the interpreter on the bench — the machine holding the artwork corpus and the RE sidecars, and so the only host where autopsy is developed and end-to-end tested. CI builds on the newest python image regardless, which is where a real incompatibility should surface; moving requires-python forward only breaks `poetry install` where the work happens.",
+      "matchManagers": [
+        "poetry",
+        "pep621"
+      ],
+      "matchDepNames": [
+        "python"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "No major bumps of the Microsoft .NET base images. Microsoft's `11.0` tags currently serve .NET 11 RC builds (verified 2026-09-09: sdk:11.0 reports 11.0.100-rc.1), and these are analysis side-cars whose findings go into conservation reports — an RC toolchain is not a base to decompile artworks on. The .NET readers pin to the LTS major deliberately; revisit when 11 reaches GA and bump the base together with ilspycmd, as the Dockerfile header describes.",
+      "matchPackageNames": [
+        "mcr.microsoft.com/dotnet/**"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Keep the DEPLOYED compose (docker/fleet-compose.yml) and the local dev compose on the same image versions. They drifted once: a postgres 17->18 bump landed in docker-compose.yml (dev only) while the fleet file — the one CI copies into the gitops repo and Portainer actually runs — stayed on 17, so the 'upgrade' never reached a running database. Grouping them means one MR moves both or neither.",
+      "matchFileNames": [
+        "docker-compose.yml",
+        "docker/fleet-compose.yml"
+      ],
+      "groupName": "compose images (dev + deployed fleet)"
+    }
+  ]
+}

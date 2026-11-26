@@ -1,11 +1,11 @@
 """Detection tests for the three browser-runtime module additions (feat/browser-runtime-modules).
 
 Each case is grounded in a real corpus fixture from the net.art canary set:
-  * ``safari_extension`` — a legacy Safari build (Olwimpics ``safari.safariextension/``): the xar!
+  * ``safari_extension`` — a legacy Safari build (``safari.safariextension/``): the xar!
     magic of a packaged ``.safariextz`` AND the Safari-only ``Info.plist`` keys of an unpacked bundle.
-  * ``modern_web`` (Electron) — an Electron desktop app (L3-37): ``electron-builder`` /
+  * ``modern_web`` (Electron) — an Electron desktop app: ``electron-builder`` /
     ``require("electron")`` markers in ``package.json`` / ``main.js``.
-  * ``firefox_extension`` (Jetpack) — an Add-on SDK source tree (Add-Art): ``require("sdk/…")`` +
+  * ``firefox_extension`` (Jetpack) — an Add-on SDK source tree: ``require("sdk/…")`` +
     the ``jpm`` build hook, with NO ``install.rdf`` / ``manifest.json`` (both generated at build).
 """
 
@@ -38,20 +38,20 @@ def _members(root: Path) -> list[tuple[str, str]]:
 # safari_extension
 # ---------------------------------------------------------------------------
 
-# Trimmed from the real Olwimpics safari.safariextension/Info.plist — the Safari-only keys are what
+# Shaped like a real safari.safariextension/Info.plist — the Safari-only keys are what
 # disambiguate it from a Chrome/.crx or Firefox/.xpi manifest (or a plain macOS app Info.plist).
 _SAFARI_INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>Author</key><string>Greg Leuch</string>
+  <key>Author</key><string>A. Artist</string>
   <key>Builder Version</key><string>6534.57.2</string>
-  <key>CFBundleIdentifier</key><string>org.ffffat.olwimpics</string>
+  <key>CFBundleIdentifier</key><string>org.example.adblock</string>
   <key>Chrome</key><dict><key>Global Page</key><string>background.html</string></dict>
   <key>ExtensionInfoDictionaryVersion</key><string>1.0</string>
   <key>Permissions</key><dict><key>Website Access</key><dict>
     <key>Level</key><string>All</string></dict></dict>
   <key>Update Manifest URL</key>
-  <string>http://addons.foryoutomake.com/olwimpics/safari/update.plist</string>
+  <string>http://addons.example.org/adblock/safari/update.plist</string>
 </dict></plist>
 """
 
@@ -68,7 +68,7 @@ def test_safari_extension_from_info_plist(tmp_path: Path, kb: IntakeReport) -> N
 
 def test_safari_extension_from_safariextz_xar_magic(tmp_path: Path, kb: IntakeReport) -> None:
     """A packaged ``.safariextz`` is a signed xar — the ``xar!`` magic fires the module."""
-    (tmp_path / "olwimpics.safariextz").write_bytes(b"xar!" + b"\x00" * 60)
+    (tmp_path / "adblock.safariextz").write_bytes(b"xar!" + b"\x00" * 60)
     ids = dispatch(_members(tmp_path), kb).module_ids
     assert "safari_extension" in ids
 
@@ -87,7 +87,7 @@ def test_modern_web_detects_electron_app(tmp_path: Path, kb: IntakeReport) -> No
         "const { app, BrowserWindow } = require('electron')\n", encoding="utf-8"
     )
     (tmp_path / "package.json").write_text(
-        '{"name":"l337","main":"src/main.js",'
+        '{"name":"electron-work","main":"src/main.js",'
         '"devDependencies":{"electron":"5.0.0","electron-builder":"20.0.0"}}',
         encoding="utf-8",
     )
@@ -107,7 +107,7 @@ def test_firefox_extension_detects_jetpack_source(tmp_path: Path, kb: IntakeRepo
         "var self = require(\"sdk/self\");\nvar tabs = require('sdk/tabs');\n", encoding="utf-8"
     )
     (tmp_path / "package.json").write_text(
-        '{"title":"Addendum","name":"addendum","id":"development@add-art.org",'
+        '{"title":"Addendum","name":"addendum","id":"development@example.org",'
         '"main":"index.js","engines":{"firefox":">=35.0a1"},'
         '"scripts":{"jpm":"npm run build; jpm run -b nightly"}}',
         encoding="utf-8",
@@ -122,7 +122,7 @@ def test_firefox_extension_detects_jetpack_source(tmp_path: Path, kb: IntakeRepo
 
 
 def test_base_vm_modern_web_beats_web_html_hub() -> None:
-    """L3-37 shape: a modern-web / Electron work also parses as HTML, so the web_html hub co-fires
+    """Electron-work shape: a modern-web / Electron work also parses as HTML, so the web_html hub co-fires
     with its period windows-xp default. The modern runtime must win — NOT be dragged to XP — and the
     hub default must not fabricate a base_vm conflict."""
     base, conflict = _pick_base_vm(_mods("web_html", "modern_web"))
@@ -145,7 +145,7 @@ def test_base_vm_period_plugin_under_hub_stays_windows_xp() -> None:
 
 
 def test_base_vm_multiplatform_extension_flags_conflict() -> None:
-    """Olwimpics shape: chrome(modern-browser) + firefox XUL(windows-xp) + safari(osx-legacy) — a
+    """Multi-browser ad-blocker shape: chrome(modern-browser) + firefox XUL(windows-xp) + safari(osx-legacy) — a
     genuine multi-platform work → pick the modern primary AND flag the conflict for the conservator.
     Crucially osx-legacy must NOT be read as classic Mac (mac-os-9)."""
     base, conflict = _pick_base_vm(

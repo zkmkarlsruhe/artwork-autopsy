@@ -10,8 +10,8 @@ Published here so other collections can reuse it; contributions of corrections a
 
 ## Why it matters for conservation
 
-The patch IS the artwork: object graph, state machine, the names the artist chose. In Paul Garrin's
-*Border Patrol* (1994) the state vocabulary — `idle`, `scanning`, `choosing`, `target`, `locked`,
+The patch IS the artwork: object graph, state machine, the names the artist chose. In a 1994
+surveillance installation the state vocabulary — `idle`, `scanning`, `choosing`, `target`, `locked`,
 `firing`, `verifying`, `hit`, `lost`, `zeroing` — is readable directly from the token stream, as are
 the authored externals (`VNSII`, `headtracker`, `pantilt`, `limit`) the piece cannot run without.
 
@@ -36,9 +36,11 @@ a0                   statement terminator ('#N …' / '#P …' lines)
 id >= 0x71           SYMBOL — see below
 0x50..0x6f           inline small int, value = byte - 0x50
 0x11 <b>             int, 1-byte payload
-0x12 <b> <b>         int, 2-byte payload, little-endian
-0x14 <b> <b>         int, 2-byte payload (font size)
+0x12 <b> <b>         int, 2-byte payload, little-endian, SIGNED
+0x14 <b> <b> <b> <b> int, 4-byte payload, little-endian, signed (e.g. a box's font word)
 0x16 <b>             int, 1-byte payload (font id)
+0x24 <b> <b> <b> <b> float, 4-byte little-endian IEEE 754
+0xc0..0xc9           abstraction argument #0..#9
 0x00                 padding, skip
 ```
 
@@ -65,15 +67,33 @@ The Max tutorial patch `1. Saying "Hello!"`, 120 bytes, decodes exactly to its k
 a0 72 "#N\0" 73 "vpatcher\0" 11 6d 11 4f 12 fe 01 11 d3
                                                → #N vpatcher 109 79 510 211;
 a0 74 "#P\0" 75 "newex\0" 11 27 11 51 11 31 14 0a 00 16 00 76 "print\0"
-                                               → #P newex 39 81 49 10 0 print;
+                                               → #P newex 39 81 49 1441802 print;
 a0 74 77 "message\0" 11 27 11 25 11 32 14 0a 00 16 00 78 "Hello!\0"
-                                               → #P message 39 37 50 10 0 Hello!;
+                                               → #P message 39 37 50 1441802 Hello!;
 a0 74 79 "connect\0" 50 50 51 50                → #P connect 0 0 1 0;
 a0 74 7a "pop\0" a0                             → #P pop;
 ```
 
 Note `74` standing in for `#P` from its second use onward, and `50 50 51 50` decoding to
-`0 0 1 0` — the inline-int offset.
+`0 0 1 0` — the inline-int offset. `14 0a 00 16 00` is ONE 4-byte value, the box's font word
+`0x0016000a` (font 22, size 10), which Max's own text writer prints as the composite `1441802`
+(`196617` = `0x00030009`, font 3 size 9, is the common one).
+
+### Corrections (October 2026)
+
+The first version of this description read `0x12` unsigned, `0x14` as two bytes, and did not know
+`0x24` or `0xc0..0xc9`. Effects found on a real artwork: `limit -200 200` decoded as `limit 65336 200`,
+`limit -800 500` as `limit 64736 500`, `* 63.661976` as `*`, and an abstraction's `#1` as nothing. Each
+correction was checked against the bytes of real patches; the tokenizer now walks a 1195-statement
+artwork patch with zero uninterpreted bytes.
+
+### Connection indices
+
+In `#P connect a b c d` (from box `a` outlet `b` to box `c` inlet `d`), boxes are numbered **per
+patcher in reverse order of appearance**: the last box before the `connect` lines is index 0. A nested
+`#N vpatcher … #P pop` block counts as one box (the `#P newobj … p name` after the `pop`); comments are
+boxes; `#N comlet`, `#X add`, `#N coll`/`#T`, `#N vpreset`/`#X append` annotate the neighbouring box and
+are not boxes.
 
 ## Statement grammar
 
@@ -99,7 +119,7 @@ the artwork itself):
 
 The remaining files resynchronise late; a walker should report that honestly (we mark such a walk
 `partial` with the count of uninterpreted bytes) rather than present a truncated inventory as
-complete. Numeric tags beyond the four listed above may exist in patches we have not seen.
+complete. Tags beyond those listed above may exist in patches we have not seen.
 
 ## Reference implementation
 

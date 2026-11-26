@@ -108,7 +108,8 @@ strategies:
       Record as a `fidelity_risk` (§6) tagged by layer (timing → guest, display → host, live-service
       → network). Static analysis FLAGS it; the runbook tells the rvmc operator what to watch when
       running. If reproduced wrong, it is a DIFFERENT work — never claim it resolved from static
-      analysis alone (cf. Flanagan [phage] ran too fast; jodi flat on LCD vs CRT).
+      analysis alone (documented cases: a Director piece that ran too fast to read on later hardware;
+      a net-art CD-ROM that looked flat on an LCD instead of a CRT).
 
   - id: patch_the_art_last_resort
     layer: guest

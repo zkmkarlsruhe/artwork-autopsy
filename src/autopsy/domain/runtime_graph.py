@@ -153,21 +153,39 @@ class RunGraph(BaseModel):
     edges: list[GraphEdge] = Field(default_factory=list)
     #: Set by the cartographer pass (``reason.graph_refine``) — the overlay-vs-skeleton reflexion diff.
     reconciliation: GraphReconciliation | None = None
+    #: Members left OUT of the graph by the node budget, counted by file extension (no silent
+    #: truncation — the coverage ledger reports it). Empty when everything was graphed.
+    ungraphed: dict[str, int] = Field(default_factory=dict)
 
     #: Lazily-built canonical member-id index over the graph's member-backed nodes (the ONE structural
     #: resolver — see ``domain.member_id`` / ``behavior._member_index``). PrivateAttr: NOT serialized,
     #: NOT in the fingerprint; rebuilt on node-count drift so it never goes stale.
     _member_index_cache: MemberIndex | None = PrivateAttr(default=None)
     _member_index_len: int = PrivateAttr(default=-1)
+    #: id -> node and (src, dst, relation) lookups for get/upsert/link. Without them every upsert
+    #: and link scanned the whole list: quadratic, ~12 min per build on a work with ~1,400 nodes and
+    #: ~7,600 edges, run once per round and per analyst session. Rebuilt whenever the list object
+    #: was replaced or changed length outside these methods.
+    _node_idx: dict[str, GraphNode] = PrivateAttr(default_factory=dict)
+    _node_idx_of: tuple[object, int] | None = PrivateAttr(default=None)
+    _edge_keys: set[tuple[str, str, str]] = PrivateAttr(default_factory=set)
+    _edge_keys_of: tuple[object, int] | None = PrivateAttr(default=None)
 
     # -- node access / mutation (kept dumb; no framework) -------------------
 
     def get(self, node_id: str) -> GraphNode | None:
         """Return the node with ``node_id``, or ``None``."""
-        for n in self.nodes:
-            if n.id == node_id:
-                return n
-        return None
+        of = self._node_idx_of
+        if of is None or of[0] is not self.nodes or of[1] != len(self.nodes):
+            self._node_idx = {}
+            for node in self.nodes:
+                self._node_idx.setdefault(node.id, node)  # first wins, as the old scan did
+            self._node_idx_of = (self.nodes, len(self.nodes))
+        hit = self._node_idx.get(node_id)
+        if hit is not None and hit.id != node_id:  # a node renamed in place: rescan once
+            self._node_idx_of = None
+            return next((m for m in self.nodes if m.id == node_id), None)
+        return hit
 
     def upsert(
         self,
@@ -194,6 +212,8 @@ class RunGraph(BaseModel):
             id=node_id, role=role, label=label or node_id.rsplit("/", 1)[-1], detail=detail or {}
         )
         self.nodes.append(node)
+        self._node_idx[node_id] = node
+        self._node_idx_of = (self.nodes, len(self.nodes))
         return node
 
     def link(
@@ -208,10 +228,23 @@ class RunGraph(BaseModel):
         """Add a typed edge if an identical one is not already present (idempotent / dedup).
 
         ``confidence_tier``: 1 declared/formal (a parsed ``src=``/``href=`` / a PE import), 2
-        algorithmic, 3 heuristic string-match (the default, e.g. a basename cross-reference)."""
-        for e in self.edges:
-            if e.src == src and e.dst == dst and e.relation == relation:
+        algorithmic, 3 heuristic string-match (the default, e.g. a basename cross-reference).
+
+        ``connects`` ends at a NETWORK node only. A member of the work as its target (a Mac patch
+        "connecting" to the Amiga program at the other end of a MIDI cable) is a hardware link, not
+        an internet endpoint: it is refused here, where every caller routes through, instead of
+        surfacing as ``endpoint:<member path>`` in the behaviour map."""
+        if relation is EdgeRelation.CONNECTS:
+            target = self.get(dst)
+            if target is not None and target.role is not NodeRole.NETWORK:
                 return
+        of = self._edge_keys_of
+        if of is None or of[0] is not self.edges or of[1] != len(self.edges):
+            self._edge_keys = {(e.src, e.dst, str(e.relation)) for e in self.edges}
+        key = (src, dst, str(relation))
+        if key in self._edge_keys:
+            return
+        self._edge_keys.add(key)
         self.edges.append(
             GraphEdge(
                 src=src,
@@ -221,6 +254,7 @@ class RunGraph(BaseModel):
                 confidence_tier=confidence_tier,
             )
         )
+        self._edge_keys_of = (self.edges, len(self.edges))
 
     def edges_from(self, src: str) -> list[GraphEdge]:
         """All edges leaving ``src``."""
@@ -233,6 +267,17 @@ class RunGraph(BaseModel):
     def important_nodes(self) -> list[GraphNode]:
         """Nodes ranked important (the deep-read read-list)."""
         return [n for n in self.nodes if n.important]
+
+    def member_aliases(self) -> dict[str, str]:
+        """Every member path folded into another member's node (``detail["folded"]`` — an AppleDouble
+        ``._name`` sidecar is folded into its data fork) -> the node id that stands for it. Feed it to
+        :class:`MemberIndex` so a finding naming a folded member still lands on its node."""
+        out: dict[str, str] = {}
+        for n in self.nodes:
+            folded = n.detail.get("folded")
+            if isinstance(folded, list):
+                out.update((str(alias), n.id) for alias in folded)
+        return out
 
 
 #: Role precedence for ``upsert`` (a node discovered as ``entry`` must not be demoted to ``data``).

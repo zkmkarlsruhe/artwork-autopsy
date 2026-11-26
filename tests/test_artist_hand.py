@@ -31,7 +31,8 @@ def test_harvest_comments_provenance_and_excludes_opaque(tmp_path: Path) -> None
     assert "comment" in kinds
     assert "mac-work main handler" in texts and "TODO: fix the timing hack" in texts
     assert "copyright" in kinds  # "(c) 2001..." / "all rights reserved"
-    assert any("me@artist.org" in n.detail["text"] for n in notes)  # contact
+    # contact: a personal address is reported as present, masked (test_privacy_masking)
+    assert any(n.detail["text"] == "contact address present (m…@artist.org)" for n in notes)
     assert "sun microsystems runtime" not in texts  # opaque subtree excluded
 
 

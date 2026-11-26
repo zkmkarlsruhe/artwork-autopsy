@@ -122,7 +122,7 @@ def _printable_runs(body: bytes, *, min_len: int = 4, cap: int = 24) -> list[str
     description="Parse an NES/Famicom iNES/NES-2.0 ROM header into work-specific behaviour findings.",
 )
 def nes_rom(target: str, context: IntakeReport) -> list[Finding]:
-    member = Path(target).name
+    member = target  # the member path, not its basename (same-named members stay apart)
     try:
         raw = Path(target).read_bytes()
     except OSError:

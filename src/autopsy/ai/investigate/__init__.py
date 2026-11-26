@@ -83,17 +83,14 @@ from autopsy.ai.investigate.report import (
     _to_report,
 )
 from autopsy.ai.investigate.tools.accumulator import (
-    _SELF_EVAL_EVERY,
-    _SELF_EVAL_MIN_NEW,
-    _STALL_FORCE_WINDOWS,
     _attach_guidance,
     _auto_capture_endpoints,
     _checkpoint,
     _merge_findings,
-    _route_stalled_plan,
-    _self_eval_notice,
     note_finding,
     record_endpoint,
+    record_unknown,
+    resolve_unknown,
     think,
 )
 from autopsy.ai.investigate.tools.archive import (
@@ -115,6 +112,7 @@ from autopsy.ai.investigate.tools.graph import (
     top_by_rank,
 )
 from autopsy.ai.investigate.tools.hitl import ask_researcher, check_messages
+from autopsy.ai.investigate.tools.identity import research_identity
 from autopsy.ai.investigate.tools.navigation import (
     _MAX_GREP_FILE_BYTES,
     _MAX_GREP_HITS,
@@ -143,9 +141,6 @@ __all__ = [
     "_MAX_TOOL_RESULT",
     "_MAX_TREE_ENTRIES",
     "_MAX_TREE_PROMPT_LINES",
-    "_SELF_EVAL_EVERY",
-    "_SELF_EVAL_MIN_NEW",
-    "_STALL_FORCE_WINDOWS",
     "_STUB_PREFIX",
     "InvestigationAborted",
     # deps / context
@@ -183,9 +178,7 @@ __all__ = [
     "_repair_tool_names",
     "_resolve_jailed",
     "_resolved_roots",
-    "_route_stalled_plan",
     "_scrub_text",
-    "_self_eval_notice",
     "_system_prompt",
     "_to_report",
     "_tree_summary",
@@ -209,7 +202,10 @@ __all__ = [
     "note_finding",
     "read_slice",
     "record_endpoint",
+    "record_unknown",
+    "research_identity",
     "resolve_archive",
+    "resolve_unknown",
     # public entry
     "run_investigation",
     # accumulator + checkpoint plumbing

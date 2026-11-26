@@ -184,9 +184,143 @@ def test_parity_vs_head_dotnet_behavior() -> None:
 
 
 # ── doctrine guard: no regex predicate anywhere in the C# query files ────────────────────────────
+def test_namespace_constants_are_identifiers_not_fetches() -> None:
+    """A URL a namespace-named field holds is an XML/JSON namespace identifier (a library compares
+    element names against it); a URL a call hands to the network stays a fetch. The classifier
+    also drops the same identifier where another variable copies it."""
+    from autopsy.domain.model import Finding, IntakeReport, Layer, SourceInfo
+    from autopsy.domain.network_profile import classify_network_use
+
+    src = """
+namespace Lib
+{
+    public class Reader
+    {
+        private const string JsonNamespaceUri = "http://ns.lib-example.org/projects/json";
+        private const string XsdNs = "http://schemas.lib-example.net/2004/07/";
+        private void Boot()
+        {
+            string elementPrefix = "http://ns.lib-example.org/projects/json";
+            string page = new WebClient().DownloadString("http://api.work-example.org/feed");
+        }
+    }
+}
+"""
+    out = codesem.causal_source(
+        f"{MEMBER}::Lib.cs", src.encode(), source_kind="decompiled", decompiled_from=MEMBER
+    )
+    fetched = {f.detail["host"] for f in out if f.kind == "fetch-mechanism"}
+    assert "schemas.lib-example.net" not in fetched
+    assert {
+        f.detail["host"] for f in out if f.detail.get("behavior_kind") == "namespace-identifier"
+    } == {"ns.lib-example.org", "schemas.lib-example.net"}
+    kb = IntakeReport(job_id="n", source=SourceInfo(key="local", filename="w.zip"))
+    kb.findings.extend(
+        Finding(
+            kind=f.kind,
+            layer=Layer.NETWORK,
+            summary=f.summary,
+            detail=f.detail,
+            evidence="t",
+            source_tool="codesem",
+            target_path=MEMBER,
+        )
+        for f in out
+    )
+    assert classify_network_use(kb).fetched == ["api.work-example.org"]
+    # the same fetch read out of a version-named vendored library is the library's, not the work's
+    from autopsy.domain.runtime_graph import NodeRole, RunGraph
+
+    lib = "Data/Managed/Lib.Json-13.0.2.dll"
+    kb.run_graph = RunGraph()
+    kb.run_graph.upsert(lib, NodeRole.ASSET, label="Lib.Json-13.0.2.dll")
+    kb.findings = [
+        f.model_copy(update={"target_path": lib, "detail": {**f.detail, "decompiled_from": lib}})
+        for f in kb.findings
+    ]
+    from autopsy.domain.url_hygiene import names_namespace
+
+    assert names_namespace("XsdNs =") and not names_namespace("fetchNamespace")  # a call may fetch
+    use = classify_network_use(kb)
+    assert use.fetched == [] and use.components == {"Lib.Json-13.0.2.dll": ["api.work-example.org"]}
+
+
+def test_compared_namespaces_broken_parse_constants_and_doc_links_are_no_fetches() -> None:
+    """A bundled runtime's decompiled C# holds XSLT namespaces and help links (regression: a .NET XML
+    library and engine packages turned a work into one that "fetches" exslt.org, a collation base and
+    a documentation site). A literal compared against a value is an identifier; a constant whose
+    holder the grammar lost in error recovery is read off its own line; a documentation link — by
+    its holder name, its URL, or as the base of the doc pages beside it — is a mention."""
+    from autopsy.domain.model import Finding, IntakeReport, Layer, SourceInfo
+    from autopsy.domain.network_profile import classify_network_use
+
+    src = """
+namespace Lib
+{
+    public class Xslt
+    {
+        int num = Build(x => { ; ; ) )
+        internal const string NsExsltCommon = "http://ns.xslt-example.org/common";
+        private bool Known(string text) { return text == "http://ns.xslt-example.org/sets"; }
+        internal const string kDocUrl = "https://help.engine-example.com/pkg@1.7";
+        public const string BaseURL = "https://docs.engine-example.com/pkg@2.9/";
+        private const string Page = "https://docs.engine-example.com/pkg@2.9/manual/Camera.html";
+        private void Boot()
+        {
+            string page = new WebClient().DownloadString("http://api.work-example.org/feed");
+            string data = new WebClient().DownloadString("https://data.work-example.org/docs/a.json");
+        }
+    }
+}
+"""
+    out = codesem.causal_source(
+        f"{MEMBER}::Xslt.cs", src.encode(), source_kind="decompiled", decompiled_from=MEMBER
+    )
+    seams = {f.detail["seam"]: f for f in out if f.detail.get("via") == "seam-causal"}
+    assert "http://ns.xslt-example.org/sets" not in seams  # compared, never reached
+    common = seams["http://ns.xslt-example.org/common"]
+    assert common.detail["behavior_kind"] == "namespace-identifier"
+    assert common.detail["mechanism"] == "NsExsltCommon ="
+    kb = IntakeReport(job_id="n", source=SourceInfo(key="local", filename="w.zip"))
+    kb.findings.extend(
+        Finding(
+            kind=f.kind,
+            layer=Layer.NETWORK,
+            summary=f.summary,
+            detail=f.detail,
+            evidence="t",
+            source_tool="codesem",
+            target_path=MEMBER,
+        )
+        for f in out
+    )
+    use = classify_network_use(kb)
+    # a CALL handed a doc-shaped URL still fetches it; only held doc links are mentions
+    assert sorted(use.fetched) == ["api.work-example.org", "data.work-example.org"]
+    assert {"help.engine-example.com", "docs.engine-example.com"} <= set(use.mentioned)
+
+
 def test_no_match_predicate_in_csharp_queries() -> None:
     """STRUCTURAL PREDICATES ONLY — ``#match?`` (a regex) is banned from every C# .scm query file."""
     scm_files = list((_QUERIES_DIR / "c_sharp").rglob("*.scm"))
     assert scm_files, "no c_sharp .scm query files found"
     offenders = [p for p in scm_files if "#match?" in p.read_text(encoding="utf-8")]
     assert not offenders, f"#match? (regex) found in: {[str(p) for p in offenders]}"
+
+
+def test_a_constructor_keeps_its_holder() -> None:
+    """``NsUri = new Uri("http://…")`` is a held namespace identifier, not a constructor call."""
+    src = """
+namespace Lib
+{
+    public class R
+    {
+        private static readonly Uri JsonNamespaceUri = new Uri("http://ns.lib-example.org/v1");
+    }
+}
+"""
+    out = codesem.causal_source(
+        f"{MEMBER}::R.cs", src.encode(), source_kind="decompiled", decompiled_from=MEMBER
+    )
+    seam = next(f for f in out if f.detail.get("seam") == "http://ns.lib-example.org/v1")
+    assert seam.detail["behavior_kind"] == "namespace-identifier"

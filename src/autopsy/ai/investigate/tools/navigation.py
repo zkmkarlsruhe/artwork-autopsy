@@ -7,8 +7,11 @@ at import."""
 
 from __future__ import annotations
 
+import difflib
+import json
 import logging
 import re
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -25,7 +28,11 @@ from autopsy.ai.investigate.tools.accumulator import (
     _attach_guidance,
     _auto_capture_endpoints,
     _checkpoint,
+    _untrusted,
 )
+from autopsy.domain.model import Finding
+from autopsy.domain.own_records import is_own_record
+from autopsy.textutil import mask_personal_contacts
 
 if TYPE_CHECKING:  # bound at registration time; only the annotations need it
     from pydantic_ai import RunContext  # noqa: TID251
@@ -33,6 +40,8 @@ if TYPE_CHECKING:  # bound at registration time; only the annotations need it
 _log = logging.getLogger("autopsy.ai.investigate")
 
 _MAX_READ_BYTES = 8000  # hard ceiling on one read_slice
+_MAX_BINARY_SCAN = 4_000_000  # bytes of a binary scanned for strings (paged by read_slice)
+_MAX_BINARY_STRINGS = 80  # strings per binary page
 _MAX_GREP_HITS = 30
 _MAX_GREP_FILE_BYTES = 512_000  # per-file read cap while grepping
 _MAX_TREE_ENTRIES = 200
@@ -122,11 +131,86 @@ def _record_read(deps: InvestigationDeps, resolved: Path | None, start: int, end
     deps.reads_seen.setdefault(str(resolved), []).append((start, end))
 
 
+#: A fact word: a run of word characters, kept whole across ``.`` and ``=`` so a VALUE stays one
+#: token (``linker=5.0``, ``dotnet=false``, ``opengl32.dll``) and cannot be matched piecewise.
+_WORD_RE = re.compile(r"\w+(?:[.=]\w+)*")
+#: A word and the value right after it (up to 4 separator characters: ``": "``, ``=``, `` = ``).
+_PAIR_RE = re.compile(r"(\w+)(?=\W{1,4}(\w+(?:\.\w+)*))")
+#: The framing words an analyst wraps around a quoted finding ("finding: …", "deterministic leads
+#: JSON: …", "KB digest: …", "capability findings: …") — they name WHERE it read the fact, not the fact.
+_CITE_FRAME_WORDS = frozenset(
+    {
+        "finding",
+        "findings",
+        "capability",
+        "capabilities",
+        "deterministic",
+        "leads",
+        "lead",
+        "json",
+        "kb",
+        "digest",
+        "identity",
+        "clues",
+        "clue",
+        "fact",
+        "facts",
+        "manifest",
+        "report",
+        "the",
+        "a",
+        "an",
+        "of",
+        "in",
+        "from",
+        "and",
+        "for",
+        "on",
+        "per",
+        "see",
+    }
+)
+#: A citation grounds in a finding when this share of its fact words occurs in ONE finding's text,
+#: and it has at least this many distinct fact words (a two-word pointer names nothing checkable).
+_FINDING_MATCH_SHARE = 0.85
+_FINDING_MATCH_MIN_WORDS = 3
+_FINDING_TEXT_CAP = 100_000
+
+
+def finding_word_sets(findings: Iterable[Finding]) -> list[frozenset[str]]:
+    """Per finding, the lowercased words of its kind, summary, evidence, target and detail — what an
+    analyst citing autopsy's OWN findings (a decompiled member, a carved movie, a resource fork's
+    type/creator, an Info.plist key, a shipped-document requirement line) quotes from."""
+    out: list[frozenset[str]] = []
+    for f in findings:
+        detail = json.dumps(f.detail, ensure_ascii=False, default=str)[:_FINDING_TEXT_CAP]
+        blob = " ".join((f.kind, f.summary, f.evidence, f.target_path or "", detail)).lower()
+        # a key next to its value ("Title": "Installation …" in the detail JSON) also reads as the
+        # ``title=installation`` an analyst writes — the pair, never the key with any other value
+        pairs = (f"{k}={v}" for k, v in _PAIR_RE.findall(blob))
+        out.append(frozenset((*_WORD_RE.findall(blob), *pairs)))
+    return out
+
+
+def _cites_finding(citation: str, finding_words: list[frozenset[str]]) -> bool:
+    """True when the citation quotes a finding: nearly all its fact words — and EVERY number and
+    ``key=value`` in it — occur in ONE finding. An invented claim ("streams video from a camera
+    server"), a wrong count ("all 6 applications" where the finding says 12) or an altered value
+    (``dotnet=True`` for ``dotnet=False``) still fails."""
+    need = {w for w in _WORD_RE.findall(citation.lower()) if w not in _CITE_FRAME_WORDS}
+    if len(need) < _FINDING_MATCH_MIN_WORDS:
+        return False
+    numbers = {w for w in need if "=" in w or any(ch.isdigit() for ch in w)}
+    floor = _FINDING_MATCH_SHARE * len(need)
+    return any(numbers <= words and len(need & words) >= floor for words in finding_words)
+
+
 def _citation_valid(
     deps: InvestigationDeps,
     citation: str,
     node_ids: set[str],
     codesem_names: set[str] | None = None,
+    finding_words: list[frozenset[str]] | None = None,
 ) -> bool:
     """A citation is REAL when it anchors to a run-graph node (tolerant match), resolves to a file
     inside the workspace jail (an optional ``:line[-range]`` suffix is stripped first), OR names a
@@ -139,7 +223,11 @@ def _citation_valid(
     ``:line[-range]`` AND we have positive read evidence for the resolved file (it was read_slice'd or
     grep-hit), the cited range must overlap something actually read; a range outside every read window
     is a fabricated locator into a real file. Files never read (or anchor-only cites) are unaffected —
-    backward-compatible with every existing citation shape."""
+    backward-compatible with every existing citation shape.
+
+    ``finding_words`` (:func:`finding_word_sets`): a citation that quotes one of autopsy's OWN
+    findings — its summary, evidence or detail — is grounded too; true deterministic facts were
+    otherwise dropped as "possible hallucination" because they are neither a path nor a node id."""
     c = str(citation).strip()
     if not c:
         return False
@@ -150,13 +238,31 @@ def _citation_valid(
     if resolved is not None:
         anchored = True
     if not anchored:
-        return False
+        return bool(finding_words) and _cites_finding(c, finding_words or [])
     rng = _cite_range(c)
     if rng is not None and resolved is not None:
         seen = deps.reads_seen.get(str(resolved))
         if seen and not _ranges_overlap(rng, seen):
             return False
     return True
+
+
+def _answers_unknown(
+    deps: InvestigationDeps,
+    citation: str,
+    node_ids: set[str],
+    codesem_names: set[str] | None = None,
+    finding_words: list[frozenset[str]] | None = None,
+) -> bool:
+    """The citation shape that may set an unknown ``answered``: ``label:path:line[-range]`` naming a
+    real file in the jail AND passing :func:`_citation_valid` (the components' check). A quote, a
+    path without a line, a node id or a finding paraphrase can support it, never settle it."""
+    c = str(citation).strip()
+    return (
+        _cite_range(c) is not None
+        and _resolve_jailed(deps, _CITE_LINE_RE.sub("", c)) is not None
+        and _citation_valid(deps, c, node_ids, codesem_names, finding_words)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -183,7 +289,7 @@ def list_tree(ctx: RunContext[InvestigationDeps], path: str = "", max_entries: i
             if len(entries) >= cap:
                 truncated = True
                 break
-            if p.is_file():
+            if p.is_file() and not is_own_record(p):
                 entries.append(f"{_rel_label(ctx.deps, p)} ({p.stat().st_size}B)")
         if truncated:
             break
@@ -209,7 +315,7 @@ def grep_sources(ctx: RunContext[InvestigationDeps], pattern: str, max_hits: int
             if len(hits) >= cap:
                 truncated = True
                 break
-            if not p.is_file() or p.stat().st_size > _MAX_GREP_FILE_BYTES:
+            if not p.is_file() or p.stat().st_size > _MAX_GREP_FILE_BYTES or is_own_record(p):
                 continue
             try:
                 head = p.open("rb").read(2048)
@@ -221,7 +327,7 @@ def grep_sources(ctx: RunContext[InvestigationDeps], pattern: str, max_hits: int
                 continue
             for i, line in enumerate(text.splitlines(), 1):
                 if rx.search(line):
-                    hit = f"{_rel_label(ctx.deps, p)}:{i}: {line.strip()[:200]}"
+                    hit = f"{_rel_label(ctx.deps, p)}:{i}: {mask_personal_contacts(line.strip()[:200])}"
                     hits.append(hit)
                     files_hit.add(_rel_label(ctx.deps, p))
                     _record_read(ctx.deps, p.resolve(), i, i)
@@ -234,19 +340,24 @@ def grep_sources(ctx: RunContext[InvestigationDeps], pattern: str, max_hits: int
         ctx.deps,
         f"→ {len(hits)} match(es) in {len(files_hit)} file(s){' (capped)' if truncated else ''}",
     )
-    return _attach_guidance(ctx.deps, {"hits": hits, "truncated": truncated})
+    return _untrusted(_attach_guidance(ctx.deps, {"hits": hits, "truncated": truncated}))
 
 
 def read_slice(
     ctx: RunContext[InvestigationDeps], path: str, start_line: int = 1, max_bytes: int = 4000
 ) -> dict:
     """Read a bounded slice of one workspace file: text for text files, printable strings
-    for binaries. The ONLY way to see file content."""
+    for binaries. The ONLY way to see file content. ``start_line`` is the first line (text) or the
+    first string (binary); a binary page names ``next_start_line`` (null: no more strings)."""
     _checkpoint(ctx.deps, f"reading {path}")
     f = _resolve_jailed(ctx.deps, path)
     if f is None or not f.is_file():
         _activity(ctx.deps, f"→ no such workspace file: {path}")
-        return {"error": f"no such workspace file: {path}"}
+        near = _near_names(ctx.deps, path)
+        return {
+            "error": f"no such workspace file: {path}",
+            **({"did_you_mean": near} if near else {}),
+        }
     cap = min(int(max_bytes or 4000), _MAX_READ_BYTES)
     label = _rel_label(ctx.deps, f)
     try:
@@ -271,13 +382,24 @@ def read_slice(
                 ctx.deps,
                 f"→ {label}: {len(out_lines)} line(s){f'; saw {urls} URL(s)' if urls else ''}",
             )
-            return _attach_guidance(ctx.deps, {"path": label, "text": body})
-        raw = f.open("rb").read(cap)
+            return _untrusted(_attach_guidance(ctx.deps, {"path": label, "text": body}))
+        raw = f.open("rb").read(_MAX_BINARY_SCAN)
     except OSError as exc:
         _log.warning("investigate read_slice: could not read %s (%s)", path, exc)
         _activity(ctx.deps, f"→ could not read {label}: {exc}")
         return {"error": str(exc)}
-    strings = [s.decode("latin-1") for s in re.findall(rb"[\x20-\x7e]{5,}", raw)[:80]]
+    # A binary pages by STRING: start_line = the first string to return. Ignoring it returned the
+    # same first strings for every page, and the analyst paged one cast 18 times (2026-11-03).
+    found = re.findall(rb"[\x20-\x7e]{5,}", raw)
+    first = max(1, int(start_line or 1))
+    strings: list[str] = []
+    size = 0
+    for s in found[first - 1 :]:
+        size += len(s) + 1
+        if size > cap or len(strings) >= _MAX_BINARY_STRINGS:
+            break
+        strings.append(s.decode("latin-1"))
+    nxt = first + len(strings)
     joined = "\n".join(strings)
     _auto_capture_endpoints(ctx.deps, joined, label)
     urls = len(set(_SCHEME_URL.findall(joined)))
@@ -286,4 +408,20 @@ def read_slice(
         f"→ {label}: binary, {len(strings)} printable string(s)"
         f"{f'; saw {urls} URL(s)' if urls else ''}",
     )
-    return _attach_guidance(ctx.deps, {"path": label, "strings": strings})
+    page: dict[str, object] = {"path": label, "strings": strings}
+    page["next_start_line"] = nxt if nxt <= len(found) else None  # None = no more strings
+    return _untrusted(_attach_guidance(ctx.deps, page))
+
+
+def _near_names(deps: InvestigationDeps, path: str) -> list[str]:
+    """Up to 3 existing names in the requested file's folder that are close to the one asked for
+    (a miscounted run of bullets in a Mac name: ``•• ••••`` for ``•• •••••``)."""
+    parent, _, name = path.rstrip("/").rpartition("/")
+    folder = _resolve_jailed(deps, parent) if parent else None
+    if folder is None or not folder.is_dir() or not name:
+        return []
+    try:
+        names = [c.name for c in folder.iterdir()]
+    except OSError:
+        return []
+    return [f"{parent}/{n}" for n in difflib.get_close_matches(name, names, n=3, cutoff=0.6)]

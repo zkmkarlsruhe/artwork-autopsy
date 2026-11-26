@@ -14,6 +14,8 @@ import contextlib
 import time
 from typing import TYPE_CHECKING, Any
 
+from autopsy.domain.model import blank_text
+
 if TYPE_CHECKING:
     from autopsy.domain.ports import Progress
     from autopsy.jobs import JobStore
@@ -60,15 +62,28 @@ class StoreSessionHost:
     def cancelled(self) -> bool:
         # Cooperative cancel: the UI's POST /jobs/{id}/cancel sets the flag; the analyst polls it
         # between turns and composes a graceful partial — no signal needed for a UI-driven stop.
+        # The claim identity makes a lost claim (requeued + re-claimed elsewhere) a cancel too.
         try:
-            return self._store.is_cancel_requested(self._job_id)
+            return self._store.is_cancel_requested(
+                self._job_id, owner=self._owner, attempt=self._attempt
+            )
         except Exception:
             return False
 
     def ask(self, question: str) -> str | None:
         """Post the analyst's question, then poll the store for the researcher's answer — off the event
         loop (the tool wraps this in ``to_thread``), honouring cancel and keeping the heartbeat alive so
-        a thinking researcher doesn't trip the stale sweep."""
+        a thinking researcher doesn't trip the stale sweep.
+
+        A question whose first paragraph (callers append context / ``(for: …)`` after a blank
+        line) is empty or a spelled-out null is refused, not posted: an empty "None" in the chat
+        asks the researcher nothing and blocks the run on their reply."""
+        if blank_text(question.lstrip().partition("\n\n")[0]):
+            with contextlib.suppress(Exception):
+                self._store.emit_event(
+                    self._job_id, "investigate", "refused an empty researcher question — not asked"
+                )
+            return None
         try:
             qid = self._store.post_message(self._job_id, "analyst", "question", question[:4000])
         except Exception:  # no channel → let the agent proceed and flag an unknown
@@ -81,7 +96,9 @@ class StoreSessionHost:
         last_beat = time.monotonic()
         while time.monotonic() < deadline:
             with contextlib.suppress(Exception):
-                if self._store.is_cancel_requested(self._job_id):
+                if self._store.is_cancel_requested(
+                    self._job_id, owner=self._owner, attempt=self._attempt
+                ):
                     return None
                 ans = self._store.answer_for(self._job_id, qid)
                 if ans is not None:
@@ -101,7 +118,7 @@ class StoreSessionHost:
             now = time.monotonic()
             if now - last_beat >= _ASK_BEAT_S:
                 with contextlib.suppress(Exception):
-                    self._store.heartbeat(self._job_id)
+                    self._store.heartbeat(self._job_id, owner=self._owner, attempt=self._attempt)
                 last_beat = now
             time.sleep(_ASK_POLL_S)
         with contextlib.suppress(Exception):
@@ -134,11 +151,22 @@ class StoreSessionHost:
             write_preflight(self._reports_path, report)
 
     def on_terminal(self, summary: dict[str, Any]) -> None:
-        """Early-commit a TERMINAL result to the store BEFORE the slow narration/artifact write, so a
-        SIGKILL during those keeps the done-partial (``fail_if_active`` won't touch a terminal row)."""
+        """Commit a TERMINAL result once the deterministic record is on disk, BEFORE the slow LLM
+        narration, so a SIGKILL during it keeps the done-partial (``fail_if_active`` won't touch a
+        terminal row) along with a complete provisional record."""
         st = str(summary.get("status", ""))
         if st in ("done", "done-partial", "failed"):
             with contextlib.suppress(Exception):
                 self._store.finish(
                     self._job_id, st, result=summary, owner=self._owner, attempt=self._attempt
                 )
+
+    def member_prevalence(self, work: str, keys: set[str]) -> dict[str, int]:
+        try:
+            return self._store.member_prevalence(work, keys)
+        except Exception:  # the index is a signal, never a reason to fail the analysis
+            return {}
+
+    def record_members(self, work: str, rows: list[tuple[str, str]]) -> None:
+        with contextlib.suppress(Exception):
+            self._store.record_members(work, rows)

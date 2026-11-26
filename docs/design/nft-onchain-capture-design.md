@@ -106,7 +106,7 @@ A `token-identity` finding bundle + a set of revival contracts covering Layers A
 
 ## 4. wbc backend — decentralized-asset + chain-RPC replay
 
-`wbc` today is a MITM proxy: `cache(redis) → wayback(web.archive.org)` at a target date, injected into the guest as the browser's HTTP(S) proxy with a trusted MITM root CA (netarium runs on exactly this). The generalization is **additional backends selected per-request by scheme**, all served from the local pinned store — no code path reaches the live internet at exhibition time.
+`wbc` today is a MITM proxy: `cache(redis) → wayback(web.archive.org)` at a target date, injected into the guest as the browser's HTTP(S) proxy with a trusted MITM root CA (a Japanese Director net-art work runs on exactly this). The generalization is **additional backends selected per-request by scheme**, all served from the local pinned store — no code path reaches the live internet at exhibition time.
 
 ```
                          ┌─ https://…        → wayback backend        (existing)
@@ -174,5 +174,5 @@ Slice 1 is a few deterministic tools (`identify`, `tokenURI resolve`, `ipfs_reso
 - **Chain read transport for capture-time.** Public RPC (rate-limited, can vanish) vs a run-through an indexer (Reservoir/Alchemy/TzKT) vs a local archive node. Capture is one-time and off-box, so a pinned indexer response is acceptable — but which, and how is *its* answer attested?
 - **CID/txid drift.** IPFS `image` can be a directory or carry a path; Arweave has manifests. The pinner must capture the *exact* resolved bytes the metadata points at, path and all, and hash-verify — define the canonicalization.
 - **Multi-chain reach.** Slice 1 is EVM. Tezos (FA2/TZIP-12, common in the art world) and Solana/Metaplex are second — the `standard` abstraction in §3.1 must not bake in EVM assumptions.
-- **Ownership of the `wbc` chain-replay backend.** `wbc` build source is not yet git-committed (per netarium work); committing it is a prerequisite to adding backends. Coordinate.
+- **Ownership of the `wbc` chain-replay backend.** `wbc` build source is not yet git-committed (per the Director net-art revival); committing it is a prerequisite to adding backends. Coordinate.
 - **Coordination with Daniel Heiss.** The dossier layer is his repo. The handoff contract (what findings shape his commands expect) should be agreed before slice 4, ideally co-designed.

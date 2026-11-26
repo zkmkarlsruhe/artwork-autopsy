@@ -289,3 +289,32 @@ def test_eval_surfaces_a_correction_in_the_finding(tmp_path) -> None:
     assert d["verdict"] == "sound" and d["original_verdict"] == "wrong"
     assert d["corrected"] is True
     assert d["corrected_contract"]["purpose"] == "corrected purpose"
+
+
+def test_grader_sees_only_the_contract_its_real_call_site_and_writes_the_verdict_last(
+    tmp_path,
+) -> None:
+    # net-art regression: every page credits the artists' host in a comment, so a host-only
+    # match handed the grader a page without the endpoint; the finding's bookkeeping (liveness,
+    # origin class) was graded as claims; and a verdict-first shape had it judge before reconciling.
+    (tmp_path / "index.html").write_text("<!-- designed for http://studio.example -->")
+    nested = tmp_path / "site"
+    nested.mkdir()
+    (nested / "location.html").write_text('goodUrls[2] = "studio.example/lab/list.html";')
+    ws = Workspace(roots=[WorkspaceRoot(label="unpacked", path=str(tmp_path))])
+    captured: dict = {}
+
+    class _Cap(_FakeClient):
+        def _create(self, **kwargs):
+            captured["prompt"] = kwargs["messages"][1]["content"]
+            return super()._create(**kwargs)
+
+    url = "http://studio.example/lab/list.html"
+    kb = _kb(_contract_finding(url, purpose="sample URL fed to the parser", status="likely-dead"))
+    reflexion.eval_recorded_contracts(kb, ws, Settings(), client=_Cap(_reply(**_SOUND)))
+    prompt = captured["prompt"]
+    assert "site/location.html" in prompt and "goodUrls" in prompt  # the member that holds it
+    assert "sample URL fed to the parser" in prompt
+    assert "likely-dead" not in prompt  # pipeline bookkeeping is not a claim to grade
+    shape = prompt.rsplit("\n", 1)[-1]
+    assert shape.index('"divergences"') < shape.index('"verdict"')  # reconcile first, then judge

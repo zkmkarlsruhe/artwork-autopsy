@@ -20,7 +20,14 @@ import re
 from pathlib import Path
 
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
-from autopsy.domain.url_hygiene import clean_host, clean_url, is_version_dotted
+from autopsy.domain.url_hygiene import (
+    BARE_IPV4_RE,
+    HOST_RE,
+    clean_bare_ip,
+    clean_host,
+    clean_url,
+    reference_kind,
+)
 from autopsy.static.registry import register_tool
 
 #: Read the WHOLE member (deep read), capped only to stay sane on a pathological file.
@@ -46,36 +53,8 @@ _TEXT_EXTS = (
 )
 
 _URL_RE = re.compile(r"\b[a-z][a-z0-9+.\-]*://[^\s\"'<>)\]]+", re.IGNORECASE)
-_HOST_RE = re.compile(
-    r"\b(?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+"
-    r"(?:com|net|org|edu|gov|io|de|info|biz|tv|fm|co|me|app|xyz)\b",
-    re.IGNORECASE,
-)
-_IPV4_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?:/[^\s\"'<>)\]]*)?")
 #: A referenced filename inside the text (e.g. another member it points at).
 _FILENAME_RE = re.compile(r"\b[\w\-]+\.[A-Za-z0-9]{1,5}\b")
-
-
-def _looks_like_endpoint_ip(token: str) -> bool:
-    """Keep dotted-quads that look like a real endpoint (port/path, or routable octets).
-
-    Rejects dotted-numeric VERSION tokens (``5.12.01.701``) via the shared hygiene (FIX 3).
-    """
-    if is_version_dotted(token):
-        return False
-    if "/" in token or ":" in token:
-        return True
-    parts = token.split(".")
-    if len(parts) != 4:
-        return False
-    try:
-        octets = [int(p) for p in parts]
-    except ValueError:
-        return False
-    if any(o > 255 for o in octets):
-        return False
-    # Drop tiny dotted versions like 1.2.3.4; keep anything with a non-trivial octet (e.g. 192…).
-    return any(o > 9 for o in octets)
 
 
 def _is_text(path: Path) -> bool:
@@ -124,10 +103,11 @@ def deep_text(target: str, context: IntakeReport) -> list[Finding]:
     endpoints: list[str] = [
         c for c in (clean_url(u) for u in _URL_RE.findall(text)) if c is not None
     ]
-    for ip in _IPV4_RE.findall(text):
-        if _looks_like_endpoint_ip(ip) and not any(ip in u for u in endpoints):
+    for raw_ip in BARE_IPV4_RE.findall(text):
+        ip = clean_bare_ip(raw_ip)
+        if ip is not None and not any(ip in u for u in endpoints):
             endpoints.append(ip)
-    for raw_host in _HOST_RE.findall(text):
+    for raw_host in HOST_RE.findall(text):
         host = clean_host(raw_host)
         if host is not None and not any(host in u for u in endpoints):
             endpoints.append(host)
@@ -141,7 +121,13 @@ def deep_text(target: str, context: IntakeReport) -> list[Finding]:
                 kind="dead-link",
                 layer=Layer.NETWORK,
                 summary=f"endpoint in {rel}: {ep}",
-                detail={"url": ep, "status": "likely-dead", "handling": "proxy/serve-from-archive"},
+                detail={
+                    "url": ep,
+                    "status": "likely-dead",
+                    "handling": "proxy/serve-from-archive",
+                    # load / link / "" — loaded by the page, a hyperlink, or only written there
+                    "reference": reference_kind(text, ep, path.suffix.lower()),
+                },
                 evidence=f"deep full-content read of {rel}",
                 source_tool="deep_text (python)",
                 confidence=Confidence.HIGH,

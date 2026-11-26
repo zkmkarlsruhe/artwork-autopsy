@@ -47,8 +47,17 @@ def _phase1_over_binary(kb: IntakeReport, target: str, workspace: Path) -> None:
     to ONE member: the known catalog binary we are enriching. Failures are isolated so one bad tool
     never aborts the proposal (graceful degradation, DESIGN §3.3).
     """
+    # `target` is job.source.filename — the caller-supplied tool_id, straight off the /enrich
+    # form. The route already sanitises it to a basename before writing the upload ("the tool_id
+    # must never act as a path"), but the value kept on the Job stayed raw, and here an absolute
+    # one was used verbatim: `tool_id=/state/jobs/<other>/bundle.zip` pointed every Phase-1 tool
+    # at another job's artifact and folded what they found into a report handed back to the
+    # caller. Confine it to this job's workspace, the same way the route confines the upload.
     tpath = Path(target)
-    resolved = target if tpath.is_absolute() else str(workspace / target)
+    name = tpath.name
+    if not name or name in (".", ".."):
+        raise ValueError(f"enrich target must be a file name, got {target!r}")
+    resolved = str(workspace / name)
     for spec in REGISTRY.for_phase(1):
         if spec.handles_ext and tpath.suffix.lower() not in spec.handles_ext:
             continue

@@ -31,6 +31,13 @@ import httpx  # noqa: TID251
 
 _log = logging.getLogger(__name__)
 
+# Ceiling for one transfer in EITHER direction (upload artifact / returned tar). The seam
+# buffers whole bodies in RAM (inline transport by design — see module docstring), so without
+# a ceiling a huge artifact or a runaway side-car response OOMs the worker. Oversize raises
+# ValueError, which every reader's existing degrade-to-flagged-note guard absorbs. Generous:
+# real decompile targets are tens of MB; the S3 backend is the path for anything bigger.
+_MAX_XFER_BYTES = int(os.environ.get("AUTOPSY_SIDECAR_MAX_BYTES", str(512 * 1024 * 1024)))
+
 
 @dataclass(frozen=True)
 class SidecarResult:
@@ -93,26 +100,57 @@ async def decompile(
     # A DIRECTORY target (unity's bundle root) is uploaded as a tar the server expands; a single file
     # is uploaded as-is. Same endpoint — the server knows which runtimes take a directory input.
     if tp.is_dir():
+        tree_bytes = sum(f.stat().st_size for f in tp.rglob("*") if f.is_file())
+        if tree_bytes > _MAX_XFER_BYTES:
+            raise ValueError(
+                f"side-car upload of {tp.name} refused: directory tree is {tree_bytes} bytes "
+                f"(cap {_MAX_XFER_BYTES}; raise AUTOPSY_SIDECAR_MAX_BYTES or use the S3 backend)"
+            )
         body = io.BytesIO()
         with tarfile.open(fileobj=body, mode="w") as tar:
             tar.add(str(tp), arcname=".")
         upload = body.getvalue()
+        # The pre-check counts file DATA only; tar adds ~512B header+padding per member, so a
+        # tree of very many tiny/empty files can pass the pre-check yet serialize far past the
+        # ceiling. Check what was actually built.
+        if len(upload) > _MAX_XFER_BYTES:
+            raise ValueError(
+                f"side-car upload of {tp.name} refused: serialized tar is {len(upload)} bytes "
+                f"(cap {_MAX_XFER_BYTES}; raise AUTOPSY_SIDECAR_MAX_BYTES or use the S3 backend)"
+            )
     else:
+        file_bytes = tp.stat().st_size
+        if file_bytes > _MAX_XFER_BYTES:
+            raise ValueError(
+                f"side-car upload of {tp.name} refused: artifact is {file_bytes} bytes "
+                f"(cap {_MAX_XFER_BYTES}; raise AUTOPSY_SIDECAR_MAX_BYTES or use the S3 backend)"
+            )
         upload = tp.read_bytes()
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        resp = await client.post(
+    async with (
+        httpx.AsyncClient(timeout=timeout) as client,
+        client.stream(
+            "POST",
             url.rstrip("/") + "/decompile",
             files={"file": (tp.name, upload, "application/octet-stream")},
             data={"filename": tp.name, "options": json.dumps(options or {})},
-        )
-    if resp.status_code == 422:  # the side-car says this artifact isn't its format — not an error
-        return SidecarResult(outdir, status="unsupported")
-    resp.raise_for_status()
-    version = resp.headers.get("X-Sidecar-Version", "")
-    status = resp.headers.get("X-Sidecar-Status", "")
+        ) as resp,
+    ):
+        if resp.status_code == 422:  # not this side-car's format — not an error
+            return SidecarResult(outdir, status="unsupported")
+        resp.raise_for_status()
+        resp_headers = resp.headers
+        buf = bytearray()
+        async for chunk in resp.aiter_bytes():
+            buf += chunk
+            if len(buf) > _MAX_XFER_BYTES:
+                raise ValueError(
+                    f"side-car response for {tp.name} exceeds the {_MAX_XFER_BYTES}-byte cap"
+                )
+    version = resp_headers.get("X-Sidecar-Version", "")
+    status = resp_headers.get("X-Sidecar-Status", "")
     log = ""
     meta: dict = {}
-    with tarfile.open(fileobj=io.BytesIO(resp.content), mode="r") as tar:
+    with tarfile.open(fileobj=io.BytesIO(bytes(buf)), mode="r") as tar:
         for member in tar.getmembers():
             if member.name == "_meta.json" and member.isfile():
                 extracted = tar.extractfile(member)

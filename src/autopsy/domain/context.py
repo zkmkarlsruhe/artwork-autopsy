@@ -34,7 +34,8 @@ def _human_finding(kind: str, layer: Layer, summary: str, detail: dict[str, obje
         kind=kind,
         layer=layer,
         summary=summary,
-        detail={**detail, "authority": Authority.HUMAN.value},
+        detail=dict(detail),
+        authority=Authority.HUMAN,
         evidence="conservator-supplied intake context",
         source_tool=_SOURCE,
         confidence=Confidence.MEDIUM,
@@ -81,12 +82,16 @@ def context_findings(ctx: JobContext) -> list[Finding]:
     if ctx.year:
         out.append(_human_finding("year", Layer.GUEST, f"year: {ctx.year}", {"year": ctx.year}))
     if ctx.artist or ctx.title:
-        label = " / ".join(p for p in (ctx.artist, ctx.title) if p)
+        # Each field named: "work: <artist>" read an artist given without a title as the title.
+        label = "; ".join(
+            f"{k} {v!r}" if v else f"{k} not given"
+            for k, v in (("title", ctx.title), ("artist", ctx.artist))
+        )
         out.append(
             _human_finding(
                 "provenance",
                 Layer.GUEST,
-                f"work: {label}",
+                f"work identity: {label}",
                 {"artist": ctx.artist, "title": ctx.title},
             )
         )

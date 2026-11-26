@@ -35,6 +35,7 @@ class _FakeStore:
         self.events: list[str] = []
         self.beats = 0
         self.guidance_rows: list[str] = []
+        self.claim = ("owner-1", 1)  # the row's claimed_by/attempt — matches _host by default
 
     def post_message(self, job_id, sender, kind, body, *, ref_id=None):
         if self._raise_on_post:
@@ -45,14 +46,14 @@ class _FakeStore:
     def emit_event(self, job_id, phase, message, **_kw):
         self.events.append(message)
 
-    def is_cancel_requested(self, job_id):
-        return self._cancel
+    def is_cancel_requested(self, job_id, *, owner=None, attempt=None):
+        return self._cancel or (owner, attempt) != self.claim
 
     def answer_for(self, job_id, question_id):
         ans, self._answer = self._answer, None  # consumed once, like the real store
         return ans
 
-    def heartbeat(self, job_id):
+    def heartbeat(self, job_id, **_kw):
         self.beats += 1
 
     def drain_guidance(self, job_id):
@@ -87,6 +88,17 @@ def test_ask_consumes_guidance_as_the_answer() -> None:
 def test_ask_short_circuits_on_cancel() -> None:
     store = _FakeStore(cancel=True)  # never an answer → must not hang; cancel returns None fast
     assert _host(store).ask("anything?") is None
+
+
+def test_cancelled_when_the_claim_moved_on() -> None:
+    # a requeued + re-claimed job: the row's claim identity no longer matches the child's own, so
+    # the orphaned child must see a cancel even though nobody set cancel_requested
+    store = _FakeStore()
+    host = _host(store)
+    assert host.cancelled() is False
+    store.claim = ("owner-2", 2)
+    assert host.cancelled() is True
+    assert host.ask("anything?") is None  # a blocked ask exits on the same check
 
 
 def test_ask_degrades_when_the_channel_is_gone() -> None:

@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
+import logging
 import re
 import time
 from collections.abc import Callable
@@ -36,10 +38,19 @@ import autopsy.static.tools  # noqa: F401  (side-effect import: self-registers t
 from autopsy.domain.behavior import build_behavior_map
 from autopsy.domain.graph import deep_read_targets, project, remark_reachability
 from autopsy.domain.model import (
+    SYNTHESIS_QUESTIONS,
+    AnswerStatus,
+    Authority,
+    Confidence,
+    Contradiction,
     Dependency,
+    Finding,
+    IdentityResearchRecord,
     IntakeReport,
     Job,
     JobStatus,
+    Layer,
+    SynthesisDoc,
     Workspace,
     WorkspaceRoot,
 )
@@ -47,9 +58,11 @@ from autopsy.domain.orchestration import (
     Phase,
     PhaseCtx,
     PipelineCancelled,
+    cancel_requested,
     run_plan,
     validate_plan,
 )
+from autopsy.domain.orchestration.context import job_time_left, time_boxed
 from autopsy.domain.phases._shared import (
     _member_target,  # noqa: F401  (re-exported)
     _under_any_root,
@@ -73,7 +86,7 @@ from autopsy.domain.phases.dispatch import (
     _ObservedTrace,
 )
 from autopsy.domain.phases.findings import (
-    _DEFAULT_MAX_FINDINGS,  # noqa: F401  (re-exported; findings resolves the cap through this attr)
+    _DEFAULT_MAX_FINDINGS,
     _IDENTITY_CEIL_MULT,  # noqa: F401  (re-exported)
     _IDENTITY_KINDS,  # noqa: F401  (re-exported)
     _add_findings,
@@ -81,6 +94,7 @@ from autopsy.domain.phases.findings import (
     _finding_index,  # noqa: F401  (re-exported)
     _finding_key,  # noqa: F401  (re-exported)
     _is_identity_finding,  # noqa: F401  (re-exported)
+    dropped_kinds_text,
 )
 from autopsy.domain.phases.gates import (
     _commodity_scope_gate,
@@ -89,6 +103,8 @@ from autopsy.domain.phases.gates import (
     _researcher_stops,
     deterministic_done_gate,
     kb_unchanged,
+    settle_representatives,
+    unrecorded_representatives,
 )
 from autopsy.domain.phases.graph import _build_graph_phase
 from autopsy.domain.phases.orient import _orient_phase, orient_keep_members
@@ -108,6 +124,14 @@ from autopsy.domain.phases.static import (
     _static_workers,
     phase1_static,
 )
+from autopsy.domain.phases.synthesis import (
+    align_answers,
+    bind_claims,
+    bind_internal_labels,
+    bind_local_files,
+    bind_network_answer,
+    report_fact_table,
+)
 from autopsy.domain.phases.urlhints import _commodity_endpoint_phase, _url_hint_phase
 from autopsy.domain.ports import (
     DeepReader,
@@ -118,12 +142,17 @@ from autopsy.domain.ports import (
     Storage,
 )
 from autopsy.domain.preflight import preflight
+from autopsy.domain.runbook import build_runbook
 from autopsy.domain.runtime_graph import NodeRole
 from autopsy.domain.scoping import BundleVerdict
+from autopsy.domain.url_hygiene import endpoint_template
 
 # ---------------------------------------------------------------------------
 # Orchestrator-local knobs (the analyst session loop; see run_pipeline)
 # ---------------------------------------------------------------------------
+
+
+_log = logging.getLogger("autopsy.domain.pipeline")
 
 #: HEADLESS-only convergence (marc): a churning analyst adds a marginal finding every session, so the
 #: exact-zero ``kb_unchanged`` never trips and a run can grind for hours (the runaway-session case: 24 sessions
@@ -136,6 +165,33 @@ from autopsy.domain.scoping import BundleVerdict
 #: same 400 in ~7s each). Detect it in the session's death reason and FAIL FAST — only transient deaths
 #: (429-exhausted, 5xx, timeout) or a genuine incomplete picture are worth another session.
 _PERMANENT_HTTP_RE = re.compile(r"status_code:\s*(400|401|403)\b")
+#: Extra analyst sessions an undecided network scope may add after the analyst declared complete
+#: while representatives still lack a verdict (each must also record a new one, else it stops).
+_SCOPE_EXTRA_SESSIONS = 2
+#: Wall-clock cap on each of those extra sessions. Uncapped they ran ~50 min each (bench, a work
+#: with 212 endpoint clusters) and pushed the job past the 3 h runner cap; the analyst's evidence
+#: so far is kept (the session finalizes from it).
+_SCOPE_SESSION_CAP_S = 900
+
+
+class _SessionCap:
+    """The cooperative-cancel probe for a capped session: the researcher's cancel OR the clock.
+    ``why`` names the stop for the analyst's partial report."""
+
+    def __init__(self, cancel: Callable[[], bool] | None, cap_s: float) -> None:
+        self.inner = cancel  # the researcher's own probe (finalize honours only that one)
+        self._cancel = cancel
+        self._deadline = time.monotonic() + cap_s
+        self.why = ""
+
+    def __call__(self) -> bool:
+        if self._cancel is not None and self._cancel():
+            return True
+        if time.monotonic() >= self._deadline:
+            self.why = "session time cap reached (network-scope continuation)"
+            return True
+        return False
+
 
 #: Default analyst sessions per work (config: ``Settings.investigate.max_sessions``).
 _DEFAULT_MAX_SESSIONS = 3
@@ -144,7 +200,7 @@ _DEFAULT_MAX_SESSIONS = 3
 def _progress_summary(kb: IntakeReport, session: int) -> str:
     """A compact 'are we circling?' snapshot for the researcher circle-check."""
     inv = kb.investigation
-    unknowns = len(inv.unknowns) if inv is not None else 0
+    unknowns = sum(u.status != "answered" for u in inv.unknowns) if inv is not None else 0
     net = sum(1 for n in kb.run_graph.nodes if n.role is NodeRole.NETWORK)
     return (
         f"session {session}: {len(kb.findings)} finding(s), {len(kb.run_graph.nodes)} graph node(s) "
@@ -200,6 +256,15 @@ async def _quick_pass(ctx: PhaseCtx) -> None:
     await _quick_pass_phase(
         ctx.kb, ctx.workspace, ctx.members, reasoner=ctx.reasoner, cap=ctx.limits.quick_pass_cap
     )
+
+
+def _prevalence(ctx: PhaseCtx) -> None:
+    from autopsy.domain.phases.prevalence import prevalence_phase
+
+    try:
+        prevalence_phase(ctx.kb, ctx.workspace, ctx.host, ctx.job.job_id if ctx.job else "")
+    except Exception as exc:  # a signal, never a reason to stop the analysis
+        ctx.emit(f"prevalence: FAILED ({exc}) — no cross-corpus counts this run")
 
 
 def _dispatch(ctx: PhaseCtx) -> None:
@@ -266,6 +331,17 @@ async def _causal(ctx: PhaseCtx) -> None:
     )
 
 
+async def _identity_clues(ctx: PhaseCtx) -> None:
+    """One ``identity-clues`` finding: the names, titles, © lines and dates the carrier holds
+    (deterministic, after the deep reads so their extracted text is in the KB)."""
+    from autopsy.static.tools.identity_clues import identity_clues
+
+    ctx.kb.findings[:] = [f for f in ctx.kb.findings if f.kind != "identity-clues"]
+    clue = await asyncio.to_thread(identity_clues, ctx.kb, _unpacked_root(ctx.workspace))
+    if clue is not None:
+        _add_findings(ctx.kb, [clue], phase="identity-clues")
+
+
 def _project_layers(ctx: PhaseCtx) -> None:
     project(ctx.kb)  # first synthesis so the layers are populated even on a 0-AI fallback
 
@@ -313,6 +389,9 @@ async def _investigate_loop(ctx: PhaseCtx) -> None:
     last_ask = time.monotonic()
     low_yield = 0  # consecutive sessions with < diminishing_min net-new findings (headless stop)
     headless = ask is None  # no ask channel → headless from the start; else set at circle-check
+    scope_rounds = 0  # extra sessions run only because scope representatives stayed pending
+    last_pending: int | None = None  # pending representatives after the last "complete" session
+    asked_state: tuple[int, ...] | None = None  # progress at the last circle-check
     for session in range(1, max(1, limits.max_sessions) + 1):
         if cancel is not None and cancel():
             kb.phase_trace.append(f"investigate: cancelled by researcher before session {session}")
@@ -324,20 +403,23 @@ async def _investigate_loop(ctx: PhaseCtx) -> None:
                 ews,
                 deep_reader=ctx.deep_reader,
                 on_activity=activity,
-                cancel=cancel,
+                # a scope-continuation session is bounded in wall time; a regular one is not
+                cancel=_SessionCap(cancel, _SCOPE_SESSION_CAP_S) if scope_rounds else cancel,
                 ask=ask,
                 guidance=guidance,
             )
         except Exception as exc:  # belt-and-braces — the LLM path must never crash the pipeline
+            # A raise here is an adapter bug (``investigate`` reports failures as partials), so
+            # every further session would repeat it: stop, the evidence so far stands.
             kb.phase_trace.append(
                 f"investigate: session {session} FAILED ({exc}) — degraded "
                 "(deterministic evidence stands)"
             )
-            continue
+            break
         kb.investigation = report
         _apply_entry_point(kb, report)
         _apply_entry_point_finding(kb)
-        added = _add_findings(kb, report.findings)
+        added = _add_findings(kb, report.findings, phase="investigate")
         kb.phase_trace.append(report.note or f"investigate: session {session} — {added} finding(s)")
         # The session's extraction tools (unpack/deep_read) may have grown the tree; re-graph +
         # re-project so its endpoints/components reach the manifest layers + behavior map.
@@ -345,14 +427,41 @@ async def _investigate_loop(ctx: PhaseCtx) -> None:
             kb, workspace, node_budget=limits.node_budget, network_budget=limits.network_budget
         )
         project(kb)
+        # the analyst loop is the only phase that runs for hours — flush after every session
+        ctx.checkpoint()
         # SOLVED — the analyst declared the picture complete.
-        if report.complete and not report.partial:
-            kb.phase_trace.append(f"investigate: complete after {session} session(s)")
-            break
+        # ... unless an undecided network scope left representatives without a verdict: the
+        # analyst's "complete" does not cover them — for at most _SCOPE_EXTRA_SESSIONS more
+        # sessions, and only while each one records a verdict for some of them (endpoint progress,
+        # not the finding count: a session can add notes forever)
+        # Once continuing, every later session is a continuation session, complete or not.
+        pending = unrecorded_representatives(kb)
+        if scope_rounds or (report.complete and not report.partial):
+            if not pending:
+                kb.phase_trace.append(f"investigate: complete after {session} session(s)")
+                break
+            stop = ""
+            if last_pending is not None and len(pending) >= last_pending:
+                stop = "no new endpoint verdict this session"
+            elif scope_rounds >= _SCOPE_EXTRA_SESSIONS:
+                stop = f"{_SCOPE_EXTRA_SESSIONS} extra session(s) spent"
+            if stop:
+                kb.phase_trace.append(
+                    f"investigate: complete after {session} session(s) — {stop}; {len(pending)} "
+                    "network-scope representative(s) left undetermined"
+                )
+                break
+            scope_rounds, last_pending = scope_rounds + 1, len(pending)
+            kb.phase_trace.append(
+                f"investigate: session {session} declared complete with {len(pending)} network-"
+                f"scope representative(s) unrecorded — continuing ({scope_rounds}/"
+                f"{_SCOPE_EXTRA_SESSIONS})"
+            )
         # FAIL FAST — the session died on a PERMANENT error (400/401/403: bad request / auth). Retrying
         # sends the identical request for the identical failure; stop now. Transient deaths fall through.
         died = str((report.grounding or {}).get("died", ""))
-        if report.partial and _PERMANENT_HTTP_RE.search(died):
+        transient = bool((report.grounding or {}).get("died_transient"))  # the adapter's verdict
+        if report.partial and _PERMANENT_HTTP_RE.search(died) and not transient:
             kb.phase_trace.append(
                 f"investigate: session {session} died on a permanent error — model unusable, "
                 f"stopping without retry ({died[:80]})"
@@ -369,13 +478,24 @@ async def _investigate_loop(ctx: PhaseCtx) -> None:
         prev_fp = new_fp
         # Diminishing-returns tracking: a churning session re-finds the same facts → few NET-NEW.
         low_yield = low_yield + 1 if added < limits.diminishing_min else 0
-        # CIRCLE-CHECK — every ask interval, ask the researcher whether to keep going (never kill).
+        # CIRCLE-CHECK — every ask interval, ask the researcher whether to keep going (never kill);
+        # once while the graph and the pending representatives stay as they were at the last ask
+        state = (
+            len(kb.run_graph.nodes),
+            len(kb.run_graph.edges),
+            sum(1 for n in kb.run_graph.nodes if n.role is NodeRole.NETWORK),
+            len(pending),
+        )
+        # Not during the scope continuation: it is bounded (sessions and wall time), so "keep
+        # going?" has nothing to decide there (bench: asked after every extra session).
         if (
             ask is not None
+            and not scope_rounds
             and limits.ask_interval_s
             and (time.monotonic() - last_ask) >= limits.ask_interval_s
+            and state != asked_state
         ):
-            last_ask = time.monotonic()
+            last_ask, asked_state = time.monotonic(), state
             answer = None
             with contextlib.suppress(Exception):
                 # Blocking store-backed ``ask`` — offload so the poll wait doesn't freeze the loop.
@@ -406,6 +526,10 @@ async def _investigate_loop(ctx: PhaseCtx) -> None:
     else:
         kb.phase_trace.append(
             f"investigate: session ceiling ({limits.max_sessions}) reached — stopping (runaway backstop)"
+        )
+    if left := settle_representatives(kb):
+        kb.phase_trace.append(
+            f"investigate: {left} network-scope representative(s) recorded as undetermined"
         )
 
 
@@ -440,11 +564,15 @@ async def _eval_characterizations(ctx: PhaseCtx) -> None:
     kb = ctx.kb
     assert ctx.job is not None
     ews = _evidence_workspace(ctx.workspace, ctx.storage.reports_path(ctx.job.job_id))
+    box = _phase_box(kb, "eval")
+    if box is not None and box <= 0:
+        return
     try:
-        eval_findings = await ctx.reasoner.eval_characterizations(
-            kb, ews, on_activity=_activity_sink(ctx)
-        )
-        graded = _add_findings(kb, eval_findings)
+        with time_boxed(box if box is not None else float("inf")):
+            eval_findings = await ctx.reasoner.eval_characterizations(
+                kb, ews, on_activity=_activity_sink(ctx)
+            )
+        graded = _add_findings(kb, eval_findings, phase="eval")
         if eval_findings:
             wrong = sum(1 for f in eval_findings if f.detail.get("verdict") == "wrong")
             unc = sum(1 for f in eval_findings if f.detail.get("verdict") == "uncertain")
@@ -462,14 +590,42 @@ async def _eval_characterizations(ctx: PhaseCtx) -> None:
         kb.phase_trace.append(f"eval: FAILED ({exc}) — characterisations ungraded")
 
 
+#: Wall time kept free before the runner's cap for synthesis and the report: eval and falsify stop
+#: there (keeping what they finished). Measured: falsify alone ran 76 min on one work and the run
+#: hit the cap before synthesis started.
+_SYNTHESIS_RESERVE_S = 20 * 60
+#: The longest falsify may run, whatever time is left.
+_FALSIFY_BUDGET_S = 10 * 60
+
+
+def _phase_box(kb: IntakeReport, phase: str, cap_s: float | None = None) -> float | None:
+    """Seconds ``phase`` may run: up to the synthesis reserve before the job deadline, and at most
+    ``cap_s``. ``None`` = unbounded (no deadline, no cap); ``<= 0`` = skip the phase (traced)."""
+    left = job_time_left()
+    box = None if left is None else left - _SYNTHESIS_RESERVE_S
+    if cap_s is not None:
+        box = cap_s if box is None else min(box, cap_s)
+    if box is not None and box <= 0:
+        kb.phase_trace.append(
+            f"{phase}: skipped — the time left before the job cap is reserved for synthesis"
+        )
+    return box
+
+
 async def _falsify_contracts(ctx: PhaseCtx) -> None:
     """FALSIFICATION (Tier B1) — test each recorded serve-from-archive recovery against the Internet
     Archive ORACLE: a recovery assuming a capture the archive never took is refuted; a dismissed
-    capture is a revision. Deterministic, guarded."""
+    capture is a revision. Deterministic, guarded, time-boxed (``_phase_box``)."""
     kb = ctx.kb
+    box = _phase_box(kb, "falsify", _FALSIFY_BUDGET_S)
+    if box is not None and box <= 0:
+        return
     try:
-        fals_findings = await ctx.reasoner.falsify_contracts(kb, on_activity=_activity_sink(ctx))
-        recorded = _add_findings(kb, fals_findings)
+        with time_boxed(box if box is not None else float("inf")):
+            fals_findings = await ctx.reasoner.falsify_contracts(
+                kb, on_activity=_activity_sink(ctx)
+            )
+        recorded = _add_findings(kb, fals_findings, phase="falsify")
         if fals_findings:
             refuted = sum(1 for f in fals_findings if f.detail.get("verdict") == "refuted")
             revised = sum(1 for f in fals_findings if f.detail.get("verdict") == "revised")
@@ -479,6 +635,467 @@ async def _falsify_contracts(ctx: PhaseCtx) -> None:
             )
     except Exception as exc:  # the oracle check must never crash the pipeline
         kb.phase_trace.append(f"falsify: FAILED ({exc}) — recovery claims un-falsified")
+
+
+def _dedupe_contradictions(
+    seen: list[Contradiction], new: list[Contradiction]
+) -> list[Contradiction]:
+    """Union contradictions across panel passes.
+
+    Keyed on TOPIC plus the words of the two claims, not on the sentence a model happened to
+    write. Measured on one work with a three-model panel: the same network conflict came back
+    three times in three shapes with three different quotes, and no text-similarity threshold
+    told that apart from three real conflicts. What the models agree on is WHAT is being
+    contradicted; how they say it varies freely.
+    """
+
+    def key(c: Contradiction) -> tuple[str, frozenset[str]]:
+        words = re.findall(r"[a-z][a-z0-9./_&-]{2,}|\d+", f"{c.claim_a} {c.claim_b}".lower())
+        return (c.topic.strip().lower(), frozenset(w for w in words if w not in _STOPWORDS))
+
+    def same(a: tuple[str, frozenset[str]], b: tuple[str, frozenset[str]]) -> bool:
+        if a[0] and b[0]:
+            # The topic IS the discriminator: same topic is one conflict, different topics are two.
+            # Falling back to word overlap when the topics differ undid the whole point — two
+            # conflicts phrased alike got merged despite the models naming them differently.
+            return a[0] == b[0]
+        if not a[1] or not b[1]:
+            return a == b
+        return len(a[1] & b[1]) / len(a[1] | b[1]) >= 0.5  # only when a topic is missing
+
+    kept = [(c, key(c)) for c in seen]
+    for c in new:
+        k = key(c)
+        if not any(same(k, existing) for _, existing in kept):
+            kept.append((c, k))
+    return [c for c, _ in kept]
+
+
+#: Words carrying no discriminating signal when comparing two contradiction statements.
+_STOPWORDS = frozenset(
+    {
+        "that",
+        "this",
+        "with",
+        "from",
+        "which",
+        "these",
+        "there",
+        "their",
+        "cannot",
+        "both",
+        "true",
+        "record",
+        "conservator",
+        "report",
+        "states",
+        "record.",
+        "believe",
+        "believed",
+    }
+)
+
+
+async def _synthesize_passes(
+    ctx: PhaseCtx, table: str, *, prior: SynthesisDoc | None = None
+) -> SynthesisDoc:
+    """Run synthesis several times over the SAME table and union what it finds.
+
+    Measured, four passes of one model over one unchanged fact table: 2-4 contradictions each,
+    the same two every time, six distinct across the set. The misses were not the model failing
+    to understand — the same model found HyperCard once in four tries and the Mac-vs-Amiga video
+    placement once. One pass reports a sample of the truth.
+
+    The ANSWERS come from ONE pass (they are a coherent whole and must not be spliced): the one
+    that said anything at all, then has the most evidence-backed answers, then the most assumed
+    ones; on a tie, the later pass. Panel order alone never decides — measured: a thinking model that omitted
+    ``status`` on every answer defaulted to all-open as the last pass and displaced two passes that
+    had answered all four with evidence. Only the contradictions are unioned, because each is an
+    independent local claim.
+    """
+    panel = _synthesis_aliases(ctx)
+    spare = _synthesis_spares(ctx, panel)
+    doc: SynthesisDoc | None = None
+    found: list[Contradiction] = []
+    used: list[str] = []  # names for the trace; ``None`` means "the configured default"
+    answered = 0
+
+    async def one_pass(alias: str | None) -> SynthesisDoc | None:
+        try:
+            doc = await ctx.reasoner.synthesize(
+                ctx.kb,
+                table,
+                SYNTHESIS_QUESTIONS,
+                prior=prior,
+                alias=alias,
+                on_activity=_activity_sink(ctx),
+            )
+            # one answer per question, in order: the report and the binders read them by position
+            return align_answers(doc, SYNTHESIS_QUESTIONS)
+        except Exception as exc:  # one bad draw must not lose the passes that worked
+            _log.warning("synthesis pass (%s) failed: %s", alias, exc)
+            return None
+
+    # The passes are independent draws over the same table (synthesize only reads the KB), so they
+    # run at once; the results are folded in panel order below, exactly as a sequential run would.
+    # A spare re-run for an empty pass stays sequential, after the panel.
+    firsts: list[SynthesisDoc | None] = []
+    if not cancel_requested():  # keep the passes/answers already in; the engine stops next
+        firsts = list(await asyncio.gather(*(one_pass(a) for a in panel)))
+    for alias, one in zip(panel, firsts, strict=False):
+        label = alias or "default"
+        if (one is None or not _has_substance(one)) and spare and not cancel_requested():
+            # A pass that said nothing (a timeout, a blank reply) is no pass: the slot goes to
+            # the finalize tier's next fallback outside the panel, named in the trace. What it did
+            # find (a contradiction without answers) is kept.
+            # Spares are walked until one answers: an empty spare is no better than the pass.
+            while True:
+                if one is not None:
+                    found = _dedupe_contradictions(found, one.contradictions)
+                sub = spare.pop(0)
+                label += f" (empty) -> {sub}"
+                one = await one_pass(sub)
+                if (one is not None and _has_substance(one)) or not spare or cancel_requested():
+                    break
+        if one is None:
+            used.append(f"{label} failed")
+            continue
+        found = _dedupe_contradictions(found, one.contradictions)
+        rank = _pass_rank(one)
+        answered += rank[0]
+        used.append(f"{label} {rank[1]}E/{rank[2]}A" + ("" if rank[0] else " (empty)"))
+        if doc is None or rank >= _pass_rank(doc):
+            doc = one
+    if (
+        doc is None
+    ):  # no pass answered (all failed, or a stop before the first): keep the last round
+        return prior or SynthesisDoc(job_id=ctx.kb.job_id)
+    doc.contradictions = found
+    if len(panel) > 1:
+        ctx.kb.phase_trace.append(
+            f"synthesis: {answered}/{len(panel)} pass(es) answered [{', '.join(used)}] -> "
+            f"{len(found)} distinct contradiction(s)"
+        )
+    return doc
+
+
+def _pass_rank(doc: SynthesisDoc) -> tuple[bool, int, int]:
+    """(said anything, evidenced, assumed) — how a pass competes for the answers.
+
+    An answered status counts only if the pass SET it (a default is the model saying nothing, not
+    "open") and wrote the answer (an "answered" label over a blank is not an answer).
+    """
+    stated = [a.status for a in doc.answers if "status" in a.model_fields_set and a.answer.strip()]
+    return (
+        _has_substance(doc),
+        stated.count(AnswerStatus.EVIDENCED),
+        stated.count(AnswerStatus.ASSUMED),
+    )
+
+
+def _has_substance(doc: SynthesisDoc) -> bool:
+    """Whether a synthesis pass answered anything or left a question a human could answer."""
+    return any(a.answer.strip() or a.researcher_question.strip() for a in doc.answers)
+
+
+def _synthesis_spares(ctx: PhaseCtx, panel: list[str | None]) -> list[str]:
+    """The finalize tier's fallback aliases outside the panel: each is tried at most once, by the
+    first empty pass that reaches it (an empty pass walks them until one answers)."""
+    getter = getattr(ctx.reasoner, "synthesis_fallbacks", None)
+    spares: list[str] = []
+    if callable(getter):
+        with contextlib.suppress(Exception):
+            spares = [a for a in getter() if a and a not in panel]
+    return list(dict.fromkeys(spares))
+
+
+def _synthesis_aliases(ctx: PhaseCtx) -> list[str | None]:
+    """The aliases for this run's synthesis passes.
+
+    A configured PANEL of different models is preferred over repeating one: measured on one
+    unchanged fact table, four passes of one model found 6 distinct contradictions but only 2 in
+    every run, while four of another found the same 3 every time — and neither family found the
+    other's. Repeating one model samples its blind spots along with its sight.
+
+    Falls back to repeating the configured finalize alias ``synthesis_passes`` times when no panel
+    is set, so an unconfigured deployment still gets the variance benefit.
+    """
+    panel: list[str | None] = []
+    getter = getattr(ctx.reasoner, "synthesis_panel", None)
+    if callable(getter):
+        with contextlib.suppress(Exception):
+            panel = [a for a in getter() if a]
+    if len(panel) > 1:
+        return panel
+    one = panel[0] if panel else None
+    return [one] * max(1, ctx.limits.synthesis_passes)
+
+
+async def _synthesis(ctx: PhaseCtx) -> None:
+    """Answer the four questions over the assembled report — as a CONVERSATION, not a verdict.
+
+    Every earlier phase wrote its slice; nothing read the whole. This phase builds the
+    deterministic fact table (``domain.phases.synthesis``), has the reasoner answer the four
+    questions against it, and then — for every answer that came back OPEN — puts the model's own
+    phrasing of the gap to the researcher. Their replies enter the KB as HUMAN-authority findings,
+    the table is rebuilt with them in it, and the questions are answered again.
+
+    That loop is the point. A single judging call can only rank what is already in the bundle; a
+    conversation can reach what is not. On the run that motivated this phase, everything decisive
+    lay outside the submitted package — the variant that actually ran, the calibration the work
+    cannot start without, the engineer's own set-up note — and no amount of re-reading the bundle
+    would have surfaced any of it. Asking would have.
+
+    Bounded by ``budgets.max_rounds``. Headless, the OPEN answers simply stay open and carry their
+    questions, which is the honest record of a report nobody was available to finish.
+    """
+    kb = ctx.kb
+    try:
+        bundle_runbook = build_runbook(kb)
+    except Exception:  # the repair plan is one input among several — never fail the phase on it
+        bundle_runbook = None
+
+    doc = await _synthesize_passes(ctx, report_fact_table(kb, bundle_runbook))
+
+    ask = ctx.ask
+    rounds = 0
+    unasked = sum(
+        1
+        for a in doc.answers
+        if a.status is AnswerStatus.OPEN and not a.researcher_question.strip()
+    )
+    if ask is not None and unasked:
+        # An open answer with no question is the model's silence, not a question — never posted.
+        kb.phase_trace.append(
+            f"synthesis: {unasked} open answer(s) came back without a researcher question — not asked"
+        )
+    while ask is not None and rounds < kb.budgets.max_rounds:
+        gaps = [
+            a
+            for a in doc.answers
+            if a.status is AnswerStatus.OPEN and a.researcher_question.strip()
+        ]
+        if not gaps:
+            break
+        answered = 0
+        for gap in gaps:
+            if cancel_requested():  # keep the passes/answers already in; the engine stops next
+                break
+            answer = None
+            with contextlib.suppress(Exception):
+                answer = ask(f"{gap.researcher_question}\n\n(for: {gap.question})")
+            text = str(answer or "").strip()
+            if not text:
+                continue
+            _add_findings(
+                kb,
+                [
+                    Finding(
+                        kind="researcher-answer",
+                        layer=Layer.GUEST,
+                        summary=f"researcher on '{gap.question}': {text[:400]}",
+                        detail={"question": gap.researcher_question, "answer": text},
+                        evidence="answered by the researcher in the job chat",
+                        source_tool="synthesis (human-in-the-loop)",
+                        confidence=Confidence.MEDIUM,
+                        authority=Authority.HUMAN,
+                    )
+                ],
+                phase="synthesis",
+            )
+            answered += 1
+        if not answered:  # nobody is replying — further rounds would ask into the void
+            break
+        rounds += 1
+        doc = await _synthesize_passes(
+            ctx,
+            report_fact_table(kb, bundle_runbook),  # rebuilt: the replies are now IN the table
+            prior=doc,
+        )
+
+    doc.rounds = rounds
+    if why := bind_network_answer(doc, kb):
+        kb.phase_trace.append(
+            f"synthesis: internet answer replaced by the network-use classification ({why})"[:400]
+        )
+    if n := bind_internal_labels(doc):
+        kb.phase_trace.append(f"synthesis: {n} answer(s) quoted fact-table labels; dropped")
+    if dropped := bind_local_files(doc, kb):
+        kb.phase_trace.append(
+            f"synthesis: dropped lines that had bundled files fetched from the network ({dropped})"[
+                :400
+            ]
+        )
+    if marked := bind_claims(doc, kb, report_fact_table(kb, bundle_runbook)):
+        kb.phase_trace.append(f"synthesis: claims not in the files marked ({marked})"[:400])
+    kb.synthesis = doc
+    kb.budgets.rounds_used = max(kb.budgets.rounds_used, rounds)
+    open_n = sum(1 for a in doc.answers if a.status is AnswerStatus.OPEN)
+    kb.phase_trace.append(
+        f"synthesis: {len(doc.answers)} question(s) — {open_n} open, "
+        f"{len(doc.contradictions)} contradiction(s), {rounds} researcher round(s)"
+    )
+    # A contradiction is a finding, not a footnote: it has to reach the report and the gate.
+    if doc.contradictions:
+        _add_findings(
+            kb,
+            [
+                Finding(
+                    kind="report-contradiction",
+                    layer=Layer.GUEST,
+                    summary=f"{c.topic or 'report'}: {c.claim_a} — vs — {c.claim_b}"[:400],
+                    detail={
+                        "topic": c.topic,
+                        "claim_a": c.claim_a,
+                        "claim_b": c.claim_b,
+                        "believed": c.believed,
+                    },
+                    evidence="synthesis over the assembled report",
+                    source_tool="synthesis",
+                    confidence=Confidence.MEDIUM,
+                )
+                for c in doc.contradictions
+            ],
+            phase="synthesis",
+        )
+
+
+#: Phases a truncated path may be resumed in. Deliberately the PLAN phases only: ``static-1`` and
+#: ``orient`` run before the plan against a freshly staged workspace, so "run it again" there means
+#: re-unpacking the bundle — a different, much more expensive operation that needs its own decision.
+#: A truncated path in a pre-plan phase is reported, not offered.
+_RESUMABLE_PHASES = frozenset(
+    {
+        "quick-pass",
+        "dispatch",
+        "code-semantics",
+        "deep-read",
+        "causal",
+        "url-hints",
+        "investigate",
+        "refine-graph",
+        "eval",
+        "falsify",
+    }
+)
+
+
+def _truncated_paths(kb: IntakeReport) -> list[Finding]:
+    """Open ``path-truncated`` findings — a path a phase stopped following, not yet resumed."""
+    return [
+        f
+        for f in kb.findings
+        if f.kind == "path-truncated" and not f.detail.get("resumed") and f.detail.get("resumable")
+    ]
+
+
+def _mark_resumed(kb: IntakeReport, finding: Finding, decision: str) -> None:
+    """Close a truncation record with what the researcher decided (frozen model → replace)."""
+    kb.findings.remove(finding)
+    kb.findings.append(
+        finding.model_copy(update={"detail": {**finding.detail, "resumed": decision}})
+    )
+
+
+async def _resume_truncated(ctx: PhaseCtx) -> None:
+    """Offer every truncated path back to the researcher, and re-run the phase they choose.
+
+    The per-phase budget stops one phase following a path forever — which is right by default and
+    wrong whenever the cut path was the interesting one. Only a human can tell those apart, so the
+    decision goes to them: each ``path-truncated`` finding becomes a question naming the phase, how
+    much was left and a sample of what it was.
+
+    "Yes" grants that phase a second budget (``findings_budget_bonus``) and calls the SAME phase
+    body again — a function call, not a new orchestration mechanism. Re-running one phase is safe
+    because every fold is content-deduped: the second pass re-walks what it already has, adds what
+    it had to drop, and cannot double-count.
+
+    Headless (no researcher attached): nothing is resumed and nothing is silently dropped either —
+    the truncations stay OPEN in the report, which is the honest state. ``budgets.max_rounds``
+    bounds how many resumes one run may grant, so a researcher answering "yes" to everything on a
+    pathological bundle still terminates.
+    """
+    kb = ctx.kb
+    open_paths = _truncated_paths(kb)
+    if not open_paths:
+        return
+
+    ask = ctx.ask
+    if ask is None:
+        kb.phase_trace.append(
+            f"resume-truncated: {len(open_paths)} truncated path(s) left OPEN (no researcher attached)"
+        )
+        return
+
+    by_name = {p.name: p for p in _pipeline_plan()}
+    granted = 0
+    for finding in open_paths:
+        phase = str(finding.detail.get("phase", ""))
+        dropped = finding.detail.get("dropped")
+        raw_sample = finding.detail.get("sample")
+        sample: list[str] = [str(x) for x in raw_sample] if isinstance(raw_sample, list) else []
+        if phase not in _RESUMABLE_PHASES or phase not in by_name:
+            _mark_resumed(kb, finding, "not-resumable")
+            continue
+        if granted >= kb.budgets.max_rounds:
+            kb.phase_trace.append(
+                f"resume-truncated: stopped offering after {granted} resume(s) (max_rounds)"
+            )
+            break
+
+        sample_text = "\n".join(f"  - {s}" for s in sample[:5])
+        kinds = dropped_kinds_text(finding.detail.get("dropped_by_kind"))
+        question = (
+            f"The '{phase}' step stopped after its budget: {dropped} more finding(s) were "
+            f"produced and not kept ({kinds}). Examples of where they came from:\n{sample_text}\n\n"
+            "Should I follow that path further? (yes / no)"
+        )
+        answer = None
+        with contextlib.suppress(Exception):
+            answer = ask(question)
+        text = str(answer or "").strip()
+        if not text or not text.lower().startswith(("y", "j", "ok", "wei", "mehr", "more")):
+            _mark_resumed(kb, finding, f"declined: {text[:100]}" if text else "no answer")
+            continue
+
+        # The decision itself is evidence, at the authority of whoever made it.
+        _add_findings(
+            kb,
+            [
+                Finding(
+                    kind="researcher-answer",
+                    layer=Layer.GUEST,
+                    summary=f"researcher asked to follow the truncated '{phase}' path further",
+                    detail={"phase": phase, "answer": text[:400]},
+                    evidence="answered by the researcher in the job chat",
+                    source_tool="resume-truncated (human-in-the-loop)",
+                    confidence=Confidence.MEDIUM,
+                    authority=Authority.HUMAN,
+                )
+            ],
+            phase="resume-truncated",
+        )
+        bonus = _DEFAULT_MAX_FINDINGS
+        kb.findings_budget_bonus[phase] = kb.findings_budget_bonus.get(phase, 0) + bonus
+        _mark_resumed(kb, finding, "resumed")
+        granted += 1
+        kb.budgets.rounds_used = max(kb.budgets.rounds_used, granted)
+        kb.phase_trace.append(
+            f"resume-truncated: researcher granted '{phase}' a further {bonus} finding(s); re-running it"
+        )
+        try:
+            # Same invocation contract as the scheduler: a phase body may be sync or async.
+            result = by_name[phase].run(ctx)
+            if inspect.isawaitable(result):
+                await result
+        except PipelineCancelled:
+            raise
+        except Exception as exc:  # a resume must never take the run down (charter guard)
+            # LOG as well as trace: a guard that only writes a trace line hides a programming
+            # error behind what reads like a runtime hiccup (this one swallowed an AttributeError
+            # until a test caught it).
+            _log.exception("resume-truncated: re-run of %s failed", phase)
+            kb.phase_trace.append(f"resume-truncated: re-run of '{phase}' failed: {exc}")
 
 
 def _pipeline_plan() -> list[Phase]:
@@ -492,6 +1109,7 @@ def _pipeline_plan() -> list[Phase]:
     _F = frozenset
     return [
         Phase("quick-pass", _quick_pass, reads=_F({"findings"}), writes=_F({"findings"})),
+        Phase("prevalence", _prevalence, writes=_F({"member_prevalence"})),
         Phase("dispatch", _dispatch, reads=_F({"findings"}), writes=_F({"findings"})),
         Phase("code-semantics", _code_semantics, reads=_F({"findings"}), writes=_F({"findings"})),
         Phase(
@@ -501,6 +1119,7 @@ def _pipeline_plan() -> list[Phase]:
             writes=_F({"run_graph", "findings"}),
         ),
         Phase("causal", _causal, reads=_F({"findings"}), writes=_F({"findings"})),
+        Phase("identity-clues", _identity_clues, reads=_F({"findings"}), writes=_F({"findings"})),
         Phase(
             "compose", _project_layers, reads=_F({"run_graph", "findings"}), writes=_F({"layers"})
         ),
@@ -519,12 +1138,35 @@ def _pipeline_plan() -> list[Phase]:
         Phase("refine-graph", _refine_graph, reads=_F({"run_graph"}), writes=_F({"run_graph"})),
         Phase("eval", _eval_characterizations, reads=_F({"findings"}), writes=_F({"findings"})),
         Phase("falsify", _falsify_contracts, reads=_F({"findings"}), writes=_F({"findings"})),
+        # LAST: every earlier phase has had its chance to truncate, so this offers them all at once
+        # rather than interrupting the run each time a budget is reached.
+        # Synthesis runs BEFORE resume-truncated: its conversation may itself decide that a cut
+        # path matters, and the researcher is already at the keyboard answering.
+        Phase(
+            "synthesis",
+            _synthesis,
+            reads=_F({"findings", "layers", "run_graph"}),
+            writes=_F({"findings"}),
+        ),
+        Phase(
+            "resume-truncated",
+            _resume_truncated,
+            reads=_F({"findings"}),
+            writes=_F({"findings", "run_graph", "layers"}),
+        ),
     ]
 
 
 # ---------------------------------------------------------------------------
 # The pipeline (agentic-investigation-design.md: static core → run graph → analyst sessions)
 # ---------------------------------------------------------------------------
+
+
+def identity_research_record(job: Job, limits: Limits) -> IdentityResearchRecord:
+    """May the analyst send identity clues to external catalogues? Off by config for every job,
+    or by this job's own ``offline_identity`` option; the record says which."""
+    by = "config" if not limits.identity_research else "job" if job.offline_identity else ""
+    return IdentityResearchRecord(enabled=not by, disabled_by=by)
 
 
 async def run_pipeline(
@@ -537,6 +1179,7 @@ async def run_pipeline(
     limits: Limits | None = None,
     host: SessionHost | None = None,
     confirmed: bool = False,
+    checkpoint: Callable[[IntakeReport], None] | None = None,
 ) -> IntakeReport:
     """Run the pipeline and return the accumulated KB.
 
@@ -566,6 +1209,7 @@ async def run_pipeline(
     progress = host.progress
 
     kb = IntakeReport(job_id=job.job_id, source=job.source, status=JobStatus.RUNNING)
+    kb.identity_research = identity_research_record(job, limits)
     if progress is not None:
         # Every existing phase_trace append becomes a live progress event (zero-diff observation).
         kb.phase_trace = _ObservedTrace(kb.phase_trace, progress)
@@ -582,6 +1226,8 @@ async def run_pipeline(
         storage,
         member_cap=limits.member_cap,
         static_workers=_static_workers(limits.static_workers),
+        unpack_bytes=limits.unpack_bytes,
+        unpack_entries=limits.unpack_entries,
         progress=progress,
     )
     members = _unpacked_members(workspace)
@@ -633,7 +1279,16 @@ async def run_pipeline(
     # call). Fills the entry point at LLM authority; the verdict feeds the anchor-aware collapse below.
     orient_verdict = BundleVerdict()
     if not host.cancelled():
-        orient_verdict = await _orient_phase(kb, workspace, members, reasoner=reasoner)
+        orient_verdict = await _orient_phase(
+            kb,
+            workspace,
+            members,
+            reasoner=reasoner,
+            on_activity=lambda m: host.progress.emit("orient", m),
+            # The researcher gate: only where one can actually answer. A headless/fleet run gets
+            # None per ask and the phase records the open question instead of waiting on nobody.
+            ask=host.ask if host.interactive() else None,
+        )
 
     # SCOPING — resolve OPAQUE dependency subtrees (the scoping specialist judges; the deterministic
     # detector is the fallback) BEFORE the graph is built, so a bundled runtime never explodes it.
@@ -668,15 +1323,18 @@ async def run_pipeline(
         confirmed=confirmed,
         job=job,
         members=members,
+        checkpoint_cb=checkpoint,
     )
     plan = _pipeline_plan()
     # ``inputs`` = the KB fields the pre-plan head (static-1 header + scope) already produced before the
     # first plan phase runs; ``validate_plan`` proves every phase's ``reads`` are met by an input or an
     # earlier phase — a reorder that breaks a data dep (e.g. compose before the graph) raises here.
     validate_plan(plan, inputs={"findings", "entry_point", "opaque_subtrees"})
+    cancelled = False
     try:
         await run_plan(plan, ctx)
     except PipelineCancelled:
+        cancelled = True
         # Cooperative stop mid-plan — the engine propagates rather than swallows. Compose the graceful
         # partial: the always-run tail below (artist-hand + final synthesis) still runs on the best KB
         # so far, exactly as the old hand-wired stop did (the remaining LLM passes are simply skipped).
@@ -690,7 +1348,7 @@ async def run_pipeline(
         from autopsy.domain.artist_hand import harvest_artist_hand
 
         notes = harvest_artist_hand(workspace, [r.root for r in kb.opaque_subtrees if r.opaque])
-        _add_findings(kb, notes)
+        _add_findings(kb, notes, phase="artist-hand")
         if notes:
             kb.phase_trace.append(
                 f"artist-hand: harvested {len(notes)} note(s) (comments / author / contact)"
@@ -700,7 +1358,10 @@ async def run_pipeline(
 
     project(kb)  # final synthesis on the best KB we have
     kb.behavior_map = build_behavior_map(kb)  # final: lift findings+graph -> semantic map
-    if deterministic_done_gate(kb):
+    if cancelled:  # skipped phases — a stopped run is partial whatever the gate would say
+        kb.status = JobStatus.DONE_PARTIAL
+        kb.phase_trace.append("done-partial: cancelled by researcher before the plan finished")
+    elif deterministic_done_gate(kb):
         kb.status = JobStatus.DONE
         kb.phase_trace.append(
             "done: gate PASS (entry resolved, deps closed, important nodes read, network flagged)"
@@ -719,14 +1380,28 @@ async def run_pipeline(
     all_endpoints = len(kb.layers.network.endpoints)
     cap_note = ""
     if all_endpoints > graphed_net:
+        n_clusters = len({endpoint_template(e.url) for e in kb.layers.network.endpoints})
         cap_note = (
             f"; network graph capped to {graphed_net} most-referenced of {all_endpoints} "
-            "endpoint(s) (all kept in the network layer/findings)"
+            f"endpoint(s) in {n_clusters} host+path-pattern cluster(s), one representative per "
+            "cluster first (all kept in the network layer/findings)"
         )
+    folded = len(kb.run_graph.member_aliases())
+    fold_note = (
+        f"; {folded} AppleDouble sidecar(s) folded into their data fork's node" if folded else ""
+    )
+    ungraphed = kb.run_graph.ungraphed
+    budget_note = (
+        f"; node budget left {sum(ungraphed.values())} member(s) not graphed (by kind: "
+        + ", ".join(f"{k} {v}" for k, v in sorted(ungraphed.items(), key=lambda kv: -kv[1])[:10])
+        + ")"
+        if ungraphed
+        else ""
+    )
     kb.phase_trace.append(
         f"coverage: {len(kb.run_graph.nodes)} graph node(s), {len(kb.findings)} finding(s); "
-        f"{len(opaque)} opaque dependency subtree(s) collapsed ({collapsed} member(s) not graphed); "
-        f"status={kb.status.value}{cap_note}"
+        f"{len(opaque)} opaque dependency subtree(s) collapsed ({collapsed} member(s) not graphed)"
+        f"{fold_note}{budget_note}; status={kb.status.value}{cap_note}"
     )
     return kb
 

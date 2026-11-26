@@ -26,6 +26,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
+from autopsy.domain.orchestration.context import cancel_requested
 
 _log = logging.getLogger(__name__)
 
@@ -61,15 +62,18 @@ def _is_network_contract(f: Finding) -> bool:
     return isinstance(d, dict) and bool(str(d.get("url", "")).strip())
 
 
-def _entry_for(prognosis: dict[str, Any], url: str) -> dict[str, Any] | None:
+def _entry_for(
+    prognosis: dict[str, Any], url: str, *, single: bool = True
+) -> dict[str, Any] | None:
     """Pull the per-URL prognosis record out, tolerant of backend shape: ``{"results": [{url,...}]}``,
-    ``{url: {...}}``, or a single unlabelled result. Returns None when the URL has no record."""
+    ``{url: {...}}``, or — when only this URL was asked (``single``) — a single unlabelled result.
+    Returns None when the URL has no record."""
     results = prognosis.get("results")
     if isinstance(results, list):
         for e in results:
             if isinstance(e, dict) and str(e.get("url", "")).strip() == url:
                 return e
-        if len(results) == 1 and isinstance(results[0], dict):
+        if single and len(results) == 1 and isinstance(results[0], dict):
             return results[0]
     inner = prognosis.get(url)
     return inner if isinstance(inner, dict) else None
@@ -133,56 +137,103 @@ async def falsify_recorded_contracts(
             f"falsify: testing {len(contracts)} recovery claim(s) against the archive oracle"
         )
 
-    findings: list[Finding] = []
+    # The most important claims first, at most _MAX_CLAIMS of them: a claimed archive recovery (the
+    # refutable claim) before a dismissed one, the work's own endpoints before observed-unjudged
+    # ones. Then ONE prognosis per (host, era): the oracle sweeps a host once for any number of its
+    # URLs, and asking it per URL repeated the same sweep 547 times for one host (76 min).
+    contracts.sort(key=_importance)
+    skipped = len(contracts) - _MAX_CLAIMS
+    contracts = contracts[:_MAX_CLAIMS]
+    groups: dict[tuple[str, str], list[Finding]] = {}
     for f in contracts:
-        d = f.detail
-        url = str(d.get("url", "")).strip()
-        claimed = bool(d.get("archived"))
-        era = str(d.get("target_date") or "")
+        url = str(f.detail.get("url", "")).strip()
+        groups.setdefault((_host(url), str(f.detail.get("target_date") or "")), []).append(f)
+    if skipped > 0:
+        _log.info("falsify: %d lower-ranked claim(s) beyond %d not tested", skipped, _MAX_CLAIMS)
+
+    findings: list[Finding] = []
+    for (_host_key, era), group in groups.items():
+        if cancel_requested():
+            break
+        urls = list(dict.fromkeys(str(f.detail.get("url", "")).strip() for f in group))
         try:
-            prognosis = await prognose([url], era)
-        except Exception as exc:  # a dead backend on one URL must not sink the pass
-            _log.debug("falsify: prognosis failed for %s (%s)", url, exc)
+            prognosis = await prognose(urls, era)
+        except Exception as exc:  # a dead backend on one host must not sink the pass
+            _log.debug("falsify: prognosis failed for %s (%s)", urls[:3], exc)
             continue
-        entry = _entry_for(prognosis, url) if isinstance(prognosis, dict) else None
-        if entry is None:
-            continue
-        oracle = _oracle_state(entry)
-        verdict = _verdict(claimed, oracle)
-        if verdict is None:
-            continue
-        likelihood = str(
-            entry.get("likelihood", "") or ("archivable" if oracle == "yes" else "none")
-        )
-        best = str(entry.get("best_timestamp", "") or entry.get("best_variant", "") or "")
-        escalate = _ESCALATE.get(verdict, "needs-runtime")
-        if on_activity is not None and verdict in ("refuted", "revised"):
-            on_activity(f"falsify: '{url}' recovery {verdict} (archive likelihood={likelihood})")
-        findings.append(
-            Finding(
-                kind="falsification",
-                layer=Layer.NETWORK,
-                summary=(
-                    f"falsify: '{url}' serve-from-archive {verdict} "
-                    f"(claimed_archived={claimed}, archive likelihood={likelihood})"
-                )[:400],
-                detail={
-                    "verdict": verdict,
-                    "oracle": _ARCHIVE_ORACLE,
-                    "endpoint": url,
-                    "claimed_archived": claimed,
-                    "archive_likelihood": likelihood,
-                    "archive_best": best,
-                    "escalate": escalate,
-                    "experiment": f"wayback prognosis over {url}" + (f" near {era}" if era else ""),
-                },
-                evidence=f"independent archive-oracle prognosis over the recorded revival contract ({url})",
-                source_tool="falsify-archive",
-                confidence=_CONF.get(verdict, Confidence.LOW),
-                target_path=(url or None),
-            )
-        )
+        findings += [
+            r for f in group if (r := _falsification(f, prognosis, len(urls), on_activity))
+        ]
     return findings
+
+
+#: Claims tested per job, most important first (see ``_importance``).
+_MAX_CLAIMS = 100
+#: Endpoint origins in order of importance: the work's own first, runtime noise last.
+_ORIGIN_RANK = {"artwork": 0, "constructed": 1, "unknown": 2, "library": 3}
+
+
+def _importance(f: Finding) -> tuple[int, int]:
+    d = f.detail
+    origin = str(d.get("origin", "")).strip().lower()
+    return (0 if d.get("archived") else 1, _ORIGIN_RANK.get(origin, 4))
+
+
+def _host(url: str) -> str:
+    from urllib.parse import urlsplit
+
+    try:
+        return (urlsplit(url if "://" in url else f"http://{url}").hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _falsification(
+    f: Finding,
+    prognosis: Any,
+    batch: int,
+    on_activity: Callable[[str], None] | None,
+) -> Finding | None:
+    """The verdict on ONE recorded contract from its host's prognosis, or ``None`` when the oracle
+    has no usable record for it."""
+    d = f.detail
+    url = str(d.get("url", "")).strip()
+    claimed = bool(d.get("archived"))
+    era = str(d.get("target_date") or "")
+    entry = _entry_for(prognosis, url, single=batch == 1) if isinstance(prognosis, dict) else None
+    if entry is None:
+        return None
+    oracle = _oracle_state(entry)
+    verdict = _verdict(claimed, oracle)
+    if verdict is None:
+        return None
+    likelihood = str(entry.get("likelihood", "") or ("archivable" if oracle == "yes" else "none"))
+    best = str(entry.get("best_timestamp", "") or entry.get("best_variant", "") or "")
+    escalate = _ESCALATE.get(verdict, "needs-runtime")
+    if on_activity is not None and verdict in ("refuted", "revised"):
+        on_activity(f"falsify: '{url}' recovery {verdict} (archive likelihood={likelihood})")
+    return Finding(
+        kind="falsification",
+        layer=Layer.NETWORK,
+        summary=(
+            f"falsify: '{url}' serve-from-archive {verdict} "
+            f"(claimed_archived={claimed}, archive likelihood={likelihood})"
+        )[:400],
+        detail={
+            "verdict": verdict,
+            "oracle": _ARCHIVE_ORACLE,
+            "endpoint": url,
+            "claimed_archived": claimed,
+            "archive_likelihood": likelihood,
+            "archive_best": best,
+            "escalate": escalate,
+            "experiment": f"wayback prognosis over {url}" + (f" near {era}" if era else ""),
+        },
+        evidence=f"independent archive-oracle prognosis over the recorded revival contract ({url})",
+        source_tool="falsify-archive",
+        confidence=_CONF.get(verdict, Confidence.LOW),
+        target_path=(url or None),
+    )
 
 
 __all__ = ["falsify_recorded_contracts"]

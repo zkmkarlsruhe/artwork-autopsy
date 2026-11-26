@@ -16,13 +16,17 @@ imports NO yaml (the loader does) and NO LLM framework.
 from __future__ import annotations
 
 import re
+import zipfile
 import zlib
-from pathlib import PurePosixPath
+from fnmatch import fnmatchcase
+from pathlib import Path, PurePosixPath
 from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from autopsy.domain.macho import FAT_MAGICS, macho_kind
 from autopsy.domain.model import Confidence, Layer
+from autopsy.domain.scoping import is_vendored_artifact
 
 # ---------------------------------------------------------------------------
 # Detection signals (the catalog's per-module recognition DATA)
@@ -182,6 +186,19 @@ _DEFINITIVE_MARKERS: dict[str, tuple[str, ...]] = {
 }
 
 
+#: Container bytes (lowercased) a module's NON-definitive string markers need beside them inside a
+#: PE: a Director projector carries its movie (RIFX/XFIR); an empty tuple = never from strings in a PE
+#: (a classic-Mac stack or application is no Windows executable; ``STAK``/``WILD`` are its Finder
+#: codes, not text inside a DLL).
+#: Evidence prefix of a match decided by several NON-definitive marker words (not a definitive one).
+CORROBORATED_MARKERS = "projector markers"
+
+_MARKER_STRUCTURE: dict[str, tuple[bytes, ...]] = {
+    "director": (b"rifx", b"xfir"),
+    "classic_mac": (),
+}
+
+
 class CatalogModule(BaseModel):
     """A :class:`RuntimeModule` materialised from one ``runtime-catalog.yaml`` entry.
 
@@ -220,6 +237,15 @@ class CatalogModule(BaseModel):
     #: ``manifest_version``, a kiosk JS). Scanned only on non-binary members — a container/string
     #: detection path consistent with how other modules detect (``runtime-modules-design.md`` §2).
     content_markers: tuple[str, ...] = ()
+    #: Member-name suffixes the content markers are read in (lowercased; empty = any text member).
+    #: A runtime whose marker vocabulary is ordinary words or call shapes (``interaction ``,
+    #: ``vol(``, ``global page``) is only evidenced by them inside ITS OWN file types — the same
+    #: words in a browser extension's JavaScript are no runtime (2026-10-07: four extensions
+    #: dispatched a 3-D art language from ``'interaction '`` / ``'vol('``).
+    content_markers_in: tuple[str, ...] = ()
+    #: How many DISTINCT content markers must co-occur in one member (default 1). For vocabularies
+    #: whose single keys also live in unrelated JSON (``"appversion"``).
+    content_markers_min: int = 1
     #: web_html only: the plugin-embed table (tag → module id) for composition.
     plugin_embeds: list[PluginEmbed] = Field(default_factory=list)
     #: A MAGIC-DEFINED runtime whose extensions collide with common non-runtime files (a console ROM's
@@ -229,6 +255,12 @@ class CatalogModule(BaseModel):
     #: "extension-only is meaningless, confirm via the header" rule (``matches`` LAYER 1). Default off:
     #: most runtimes (Director ``.dcr``, Flash ``.swf``) are legitimately extension-detectable.
     require_magic: bool = False
+    #: Classic-Mac Finder (type, creator) pairs that identify this runtime's files. On an unpacked
+    #: HFS volume the FinderInfo rides in the member's AppleDouble ``._name`` sidecar, so the pair is
+    #: read from there and the match lands on the DATA-fork member. Exact, case-sensitive OSTypes:
+    #: HyperStudio ``Stak``/``HSTU`` and HyperCard ``STAK``/``WILD`` differ only in case. Either code
+    #: may be an ``fnmatch`` pattern (``PJ??`` = every Director projector generation, ``*`` = any).
+    finder_info: tuple[tuple[str, str], ...] = ()
 
     # -- the modern engine for the runbook (re_runner.modern[0] or original[0]) --
 
@@ -271,6 +303,49 @@ class CatalogModule(BaseModel):
                 return mz
             return None  # an MZ that isn't OUR flavour → don't fall through to ext/marker
 
+        # LAYER 2b FINDER METADATA — the type/creator a Mac FS recorded for this exact file.
+        finder = self._finder_layer(member)
+        if finder is not None:
+            return Match(
+                module_id=self.id,
+                layer_fired="magic",
+                confidence=Confidence.HIGH,
+                evidence=finder,
+                target_path=member,
+            )
+
+        # A PowerPC/fat Director projector's data fork starts with a ``PJnn`` tag + an offset to its
+        # RIFX/XFIR container (the PEF code sits between) — no magic at 0, so the director_cast gate
+        # (tag + offset + container codec confirmed) decides it; one gate, shared with the carver.
+        if self.id == "director" and (head[:2] == b"PJ" or head[2:4] == b"JP"):
+            from autopsy.static.tools.director_cast import mac_projector_container
+
+            off = mac_projector_container(Path(member), head)
+            if off is not None:
+                return Match(
+                    module_id=self.id,
+                    layer_fired="container",
+                    confidence=Confidence.HIGH,
+                    evidence=f"Mac projector {head[:4].decode('latin-1')} tag → RIFX/XFIR "
+                    f"container @{off} → director",
+                    target_path=member,
+                )
+
+        # A HyperStudio stack has no fixed magic string — its header is a SHAPE (card count, card
+        # size, a resource-chain pointer that must land on a 4cc inside the file), so it is checked
+        # structurally by the format reader rather than as a byte signature.
+        if self.id == "hyperstudio":
+            from autopsy.readers.hyperstudio import looks_like_hyperstudio_stack, stack_header
+
+            if stack_header(head) is not None and looks_like_hyperstudio_stack(member):
+                return Match(
+                    module_id=self.id,
+                    layer_fired="container",
+                    confidence=Confidence.HIGH,
+                    evidence="HyperStudio stack header + resource-chain pointer → hyperstudio",
+                    target_path=member,
+                )
+
         # LAYER 3 CONTAINER + LAYER 2 MAGIC — strongest, decided from bytes.
         magic = self._magic_layer(member, head)
         if magic is not None:
@@ -289,7 +364,9 @@ class CatalogModule(BaseModel):
         # manifest.json ``manifest_version``, a kiosk JS. Non-binary only (a NUL in the head means a
         # compiled file, not JSON/JS) so a bundled binary never trips it. This is what lets a pure
         # kiosk / package.json+puppeteer bundle (the CYF 11-work fleet) be detected without an .crx.
-        if self.content_markers:
+        if self.content_markers and (
+            not self.content_markers_in or member.lower().endswith(self.content_markers_in)
+        ):
             content = self._content_layer(head)
             if content is not None:
                 return Match(
@@ -303,7 +380,15 @@ class CatalogModule(BaseModel):
         # LAYER 4 EMBEDDED-STRING — a PACKAGED projector/runtime EXE. Gated to actual PE files and
         # to a STRONG marker set (a single generic string like 'Xtras' is not enough), so a Director
         # cast (.dir) or a JVM crash log never trips the projector heuristic.
-        if self.embedded_markers and head[:2] == b"MZ":
+        # A MANAGED (.NET/Mono) assembly is never a packaged projector: a Unity/.NET library's string
+        # table holds words like 'Lingo' / 'STAK' (2026-10-07: a Unity build dispatched Director and
+        # classic_mac from UnityEngine.dll / System.dll). Neither is a version-named vendored library.
+        if (
+            self.embedded_markers
+            and head[:2] == b"MZ"
+            and pe_class(head) != "pe.net"
+            and not is_vendored_artifact(member)
+        ):
             marker = self._marker_layer(member, head)
             if marker is not None:
                 return Match(
@@ -321,7 +406,17 @@ class CatalogModule(BaseModel):
         # rule: a magic-defined runtime with collision-prone extensions (console ROM ``.md``/``.bin``)
         # never fires on the extension alone — the magic/container/string layers above are its only
         # decision. So a Markdown ``RESEARCHER-NOTES.md`` is not a Sega Mega Drive ROM.
-        if ext_hit and self.id not in _MZ_MODULES and not self.require_magic:
+        # An AppleDouble ``._name`` sidecar inherits its data fork's extension but holds only Finder
+        # metadata + the resource fork — it is the carrier module's (magic) member, never evidence
+        # for the runtime the extension names (``._Home.stk`` is not a second HyperStudio stack).
+        sidecar = PurePosixPath(member).name.startswith("._") and head[:4] == b"\x00\x05\x16\x07"
+        if (
+            ext_hit
+            and self.id not in _MZ_MODULES
+            and not self.require_magic
+            and not sidecar
+            and not self._magic_refuted(member, head)
+        ):
             return Match(
                 module_id=self.id,
                 layer_fired="extension",
@@ -361,6 +456,20 @@ class CatalogModule(BaseModel):
         )
 
     # -- layer helpers ------------------------------------------------------
+
+    def _finder_layer(self, member: str) -> str | None:
+        """Evidence when the member's AppleDouble ``._name`` sidecar carries one of ``finder_info``."""
+        if not self.finder_info:
+            return None
+        p = PurePosixPath(member)
+        if p.name.startswith("._"):
+            return None  # the sidecar itself — the match belongs to the data fork beside it
+        codes = _finder_codes(str(p.with_name("._" + p.name)))
+        if codes is None or not any(
+            fnmatchcase(codes[0], t) and fnmatchcase(codes[1], c) for t, c in self.finder_info
+        ):
+            return None
+        return f"Finder type/creator {codes[0]}/{codes[1]} (AppleDouble ._{p.name}) → {self.id}"
 
     def _magic_layer(self, member: str, head: bytes) -> tuple[str, str, tuple[str, ...]] | None:
         """Magic-byte + container match. Returns (layer_fired, evidence, composes) or None."""
@@ -402,6 +511,20 @@ class CatalogModule(BaseModel):
             return ("container", "HTML page (DOCTYPE/<html>)", embeds)
         return None
 
+    def _magic_refuted(self, member: str, head: bytes) -> bool:
+        """The member carries one of this module's GENERIC-container magics but the content check
+        says it is not this runtime (a ``.jar`` that is a zip of browser chrome, no class files):
+        the bytes contradict the extension, so the extension is no evidence either."""
+        for sig in self.magic_bytes:
+            want = sig.as_bytes()
+            if (
+                want is not None
+                and head[sig.offset : sig.offset + len(want)] == want
+                and not self._magic_confirmed(member, head, sig)
+            ):
+                return True
+        return False
+
     def _magic_confirmed(self, member: str, head: bytes, sig: MagicSig) -> bool:
         """Whether a GENERIC-container magic is really THIS runtime (else a bare archive false-fires).
 
@@ -411,10 +534,33 @@ class CatalogModule(BaseModel):
             / ``.xpi`` / ``.crx`` has neither → not java.
           * vrml_x3d, gzip ``1F 8B`` → a ``.wrz`` is gzip-compressed VRML whose plaintext head starts
             ``#VRML`` / ``#X3D``. A random ``.tgz`` / ``.gz`` / gzipped-XML (.dia) does not → not VRML.
+          * classic_mac, AppleDouble/AppleSingle → the header declares a non-empty resource fork.
+          * amiga → a valid HUNK_HEADER / an Amiga IFF FORM type / a DOS boot block flag byte.
         """
         want = sig.as_bytes()
+        if self.id == "amiga":
+            # Four bytes are no Amiga evidence on their own: ``FORM`` opens every IFF (AIFF audio on
+            # a Mac disc), ``00 00 03 F3`` is any big-endian 1011. The HUNK header, the FORM type, the
+            # boot-block flag byte decide.
+            from autopsy.static.tools.amiga import is_amiga_head
+
+            return is_amiga_head(head)
+        if self.id == "classic_mac" and want in (b"\x00\x05\x16\x07", b"\x00\x05\x16\x00"):
+            # An AppleDouble/AppleSingle carrier is classic-Mac evidence only with a REAL resource
+            # fork: FinderInfo alone (type/creator) is written by modern macOS for any file, so an
+            # HFS+ disc of OS X content would otherwise read as a Mac OS 9 work.
+            from autopsy.static.tools.mac_resource import appledouble_rsrc_len
+
+            return bool(appledouble_rsrc_len(head))
+        if want in FAT_MAGICS:
+            # 0xCAFEBABE is BOTH a Java class and a Mach-O FAT header: the BE u32 @4 is the class
+            # version (minor<<16|major, major >= 45) or nfat_arch (a small count). Each side claims
+            # only its own range, so a universal binary is never Java at HIGH (and vice-versa).
+            if self.id == "java":
+                return len(head) >= 8 and int.from_bytes(head[4:8], "big") >= 45
+            return macho_kind(head) == "fat"
         if self.id == "java" and want == b"PK\x03\x04":
-            return b"META-INF/MANIFEST.MF" in head or b".class" in head
+            return _jar_holds_java(member, head)
         if self.id == "vrml_x3d" and want == b"\x1f\x8b":
             if PurePosixPath(member).suffix.lower() == ".wrz":
                 return True
@@ -431,10 +577,18 @@ class CatalogModule(BaseModel):
         if b"\x00" in head[:512]:
             return None
         low = head.lower()
-        for marker in self.content_markers:
-            if marker.encode("latin-1", "replace") in low:
-                return f"content marker {marker!r} → {self.id}"
-        return None
+        # A shebang is an interpreter line only as the file's first bytes (anywhere else it is a
+        # quotation — a README showing how to run a script).
+        hits = []
+        for m in self.content_markers:
+            b = m.encode("latin-1", "replace")
+            if low.startswith(b) if m.startswith("#!") else b in low:
+                hits.append(m)
+        if not hits or len(hits) < self.content_markers_min:
+            return None
+        if len(hits) == 1:
+            return f"content marker {hits[0]!r} → {self.id}"
+        return f"content markers {', '.join(repr(h) for h in hits)} → {self.id}"
 
     def _marker_layer(self, member: str, head: bytes) -> str | None:
         """Embedded-string layer: a PACKAGED projector/runtime EXE (Director/Flash/Authorware).
@@ -451,15 +605,57 @@ class CatalogModule(BaseModel):
         for marker in definitive:
             if marker.lower().encode("latin-1", "replace") in blob:
                 return f"projector marker {marker!r} → {self.id}"
-        hits = [m for m in self.embedded_markers if m.lower().encode("latin-1", "replace") in blob]
+        need = _MARKER_STRUCTURE.get(self.id)
+        if need is not None and not any(s in blob for s in need):
+            return None  # its words alone are no evidence without the container they come with
+        hits = list(
+            {
+                m.lower(): m
+                for m in self.embedded_markers
+                if m.lower().encode("latin-1", "replace") in blob
+            }
+        )  # 'Lingo' and 'lingo' are one marker, not two corroborating ones
         if len(hits) >= 2:
-            return f"projector markers {hits[:3]} → {self.id}"
+            return f"{CORROBORATED_MARKERS} {hits[:3]} → {self.id}"
         return None
 
 
 # ---------------------------------------------------------------------------
 # Free functions (container parsers + HTML embed enumeration)
 # ---------------------------------------------------------------------------
+
+
+def _jar_holds_java(member: str, head: bytes) -> bool:
+    """A ZIP is Java only with Java in it: a ``.class`` member, or a manifest naming a runnable
+    entry (``Main-Class`` / a J2ME ``MIDlet-``). A legacy browser extension's ``.jar`` is a zip of
+    chrome files (often SIGNED, so it does carry ``META-INF/MANIFEST.MF``) — no Java. Falls back to
+    the local-header names in the head when the member cannot be opened as a zip."""
+    try:
+        with zipfile.ZipFile(member) as zf:
+            names = zf.namelist()
+            if any(n.lower().endswith(".class") for n in names):
+                return True
+            mf = next((n for n in names if n.upper() == "META-INF/MANIFEST.MF"), None)
+            if mf is None:
+                return False
+            with zf.open(mf) as fh:
+                text = fh.read(65536).lower()
+            return b"main-class:" in text or b"midlet-" in text
+    except Exception:  # unreadable/corrupt archive (zlib.error, BadZipFile, …): never sink dispatch
+        return b".class" in head
+
+
+def _finder_codes(sidecar: str) -> tuple[str, str] | None:
+    """(type, creator) from an AppleDouble sidecar's FinderInfo — ``mac_resource``'s parser."""
+    if not Path(sidecar).is_file():
+        return None
+    from autopsy.static.tools.mac_resource import carrier_verdict  # static.tools self-registers
+
+    verdict = carrier_verdict(sidecar)
+    if not verdict or verdict.get("carrier") != "appledouble":
+        return None
+    t, c = verdict.get("type_code"), verdict.get("creator_code")
+    return (t, c) if isinstance(t, str) and isinstance(c, str) else None
 
 
 def _read_blob(member: str, cap: int) -> bytes:
@@ -552,6 +748,26 @@ def _looks_like_html(head: bytes) -> bool:
     return b"<html" in low or b"<!doctype html" in low or b"<frameset" in low
 
 
+#: What makes an HTML page DO something in a browser: script, an event handler, a plugin embed, a
+#: frame, a form, a meta-refresh redirect. A page with none of these is a document — text, tables,
+#: images, links.
+_ACTIVE_HTML_RE = re.compile(
+    rb"<(?:script|embed|object|applet|i?frame|form)\b|javascript:|\son[a-z]+\s*="
+    rb"|http-equiv\s*=\s*[\"']?refresh",
+    re.IGNORECASE,
+)
+
+
+def html_is_active(member: str) -> bool:
+    """Whether an HTML member carries active content anywhere in the bounded embed-scan window
+    (not just the detection head — a script below 64 KiB still makes the page active)."""
+    return bool(_ACTIVE_HTML_RE.search(_read_blob(member, _EMBED_SCAN)))
+
+
+#: An ``<applet>`` tag that names the code it runs (``code=`` / ``archive=`` / ``object=``).
+_APPLET_WITH_CODE = re.compile(rb"<applet\b[^<>]*?\b(?:code|archive|object)\s*=")
+
+
 def _enumerate_embeds(head: bytes, embeds: list[PluginEmbed]) -> tuple[str, ...]:
     """Enumerate which plugin/applet embeds a page contains → the module ids to ALSO load.
 
@@ -569,6 +785,13 @@ def _enumerate_embeds(head: bytes, embeds: list[PluginEmbed]) -> tuple[str, ...]
         if not module_id or module_id in out:
             continue
         for token in embed.tokens:
+            if token == "<applet":
+                # an applet only when the tag NAMES its code: a bare "<APPLET" is a string a parser
+                # script matches or prose about applets — subject matter, not an applet that runs
+                if _APPLET_WITH_CODE.search(low):
+                    out.append(module_id)
+                    break
+                continue
             if token.replace("'", '"').encode("latin-1", "replace") in low:
                 out.append(module_id)
                 break
@@ -581,4 +804,5 @@ __all__ = [
     "Match",
     "PluginEmbed",
     "RuntimeModule",
+    "html_is_active",
 ]

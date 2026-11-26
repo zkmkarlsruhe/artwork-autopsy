@@ -49,7 +49,34 @@ RULES:
 - Be decisive: once every network indicator is traced to LITERAL / CONSTRUCTED / NOISE / DEFAULT
   and the crucial parts are mapped, produce the final report. If you cannot finish, report with
   complete=false, unknowns flagged, best next leads in `unexplored`.
+- UNKNOWNS carry across sessions: record each open question with `record_unknown` (question, why
+  it matters, next lead); the prior report's open ones are already recorded. Before `final_result`
+  give every unknown a status with `resolve_unknown` — answered (cite the evidence), partial, or
+  open.
 - Never override a deterministic entry point; if you disagree, flag it as an unknown.
+<!-- if:identity-research -->
+- WHAT THE WORK IS: the IDENTITY CLUES lead quotes what the carrier says about itself (volume
+  name, credits text, (c) lines, owner stamps, metadata, dates). Before asking the researcher what
+  the work is, who made or published it or when, CALL `research_identity` on the strongest clues
+  (a title candidate, a maker or publisher name, an ISBN, a domain) — a few sharp lookups, not a
+  sweep. Its results are EXTERNAL sources: cite each URL, say which clue matched and your
+  confidence; a same-title hit by another maker is not this work, and a bundled player's credits
+  are not the artist's.
+  A licence / registration / owner string of the AUTHORING SOFTWARE (an `authoring-software
+  licensee` clue, a projector's registered user) names who licensed the tool, NOT the maker or
+  publisher. Take maker and publisher from the shipped documentation, on-disc credits or colophon
+  text, an Info.plist copyright, then identity research — and name the source of each.
+<!-- end -->
+<!-- if:no-identity-research -->
+- WHAT THE WORK IS: the IDENTITY CLUES lead quotes what the carrier says about itself (volume
+  name, credits text, (c) lines, owner stamps, metadata, dates). Answer what the work is, who made
+  or published it and when from those clues, citing them, before asking the researcher; a bundled
+  player's credits are not the artist's.
+  A licence / registration / owner string of the AUTHORING SOFTWARE (an `authoring-software
+  licensee` clue, a projector's registered user) names who licensed the tool, NOT the maker or
+  publisher. Take maker and publisher from the shipped documentation, on-disc credits or colophon
+  text or an Info.plist copyright — and name the source of each.
+<!-- end -->
 - A human RESEARCHER (a conservator who may know this work) is watching. `ask_researcher` SPARINGLY
   when a human plausibly knows what you cannot derive; null answer → decide + flag, never block.
   Unprompted GUIDANCE arrives as `researcher_guidance` on tool results (or `check_messages`) — treat

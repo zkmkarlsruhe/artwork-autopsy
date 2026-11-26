@@ -1,8 +1,8 @@
 """Fixture-based test for the pure-Python ``webext_behavior`` static tool (no browser needed).
 
-A synthetic AdNauseam-class WebExtension manifest exercises the four identity-defining behaviours
+A synthetic ad-obfuscator WebExtension manifest exercises the four identity-defining behaviours
 (net-reach / dom-injection / background / net-intercept) + a minimal legacy ``install.rdf``. Real-work
-validation on the blind-24 corpus (AdNauseam et al., on the box) is still pending.
+validation on the blind-24 corpus (on the box) is still pending.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from autopsy.domain.model import IntakeReport, Layer
 from autopsy.static.registry import REGISTRY
 from autopsy.static.tools.webext_behavior import webext_behavior
 
-# A realistic AdNauseam-class WebExtension manifest.
+# A realistic ad-obfuscator WebExtension manifest.
 _MANIFEST = {
     "manifest_version": 3,
     "name": "Ad Jammer",
@@ -64,7 +64,7 @@ def test_webextension_behaviours(empty_kb: IntakeReport, tmp_path: Path) -> None
     bg = next(f for f in findings if f.detail.get("behavior_kind") == "background")
     assert bg.detail["ref"] == "background.js"
 
-    # net-intercept flags the blocking webRequest APIs (AdNauseam-class); tabs/storage are capabilities.
+    # net-intercept flags the blocking webRequest APIs (ad-obfuscator class); tabs/storage are capabilities.
     icept = next(f for f in findings if f.detail.get("behavior_kind") == "net-intercept")
     assert "webRequestBlocking" in icept.detail["apis"]
     assert (

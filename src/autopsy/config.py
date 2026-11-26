@@ -47,15 +47,43 @@ class LLMSettings(BaseModel):
     #: tool-loop AGENT model (the layered-model design: explore on a tool-reliable model, synthesize on
     #: a reasoning model). Set AUTOPSY_LLM__ALIAS_FINALIZE to swap it per deployment / smoke test.
     alias_finalize: str = "analysis/finalize"
+    #: SYNTHESIS PANEL — comma-separated aliases, one per contradiction-hunting pass. Empty falls
+    #: back to ``alias_finalize`` repeated. Measured on one unchanged fact table: four passes of
+    #: gpt found 6 distinct contradictions (only 2 in every run), four passes of opus found 3 — the
+    #: same 3 every time. Neither found the other's. Model FAMILY, not pass count, is what widens
+    #: coverage here, so the panel is a list of aliases rather than a number.
+    alias_synthesis_panel: str = ""
+    #: Per-tier FALLBACK aliases (comma-separated, tried in order) for when the tier's alias keeps
+    #: failing TRANSIENTLY — a gateway 5xx/429 past the SDK's own retries, or a 400 whose body is a
+    #: provider-side "internal server error"/overloaded/timeout (measured: one alias answered that
+    #: 9x in 5 h and each one killed a session). Permanent rejections (schema, tool, auth, context
+    #: length) never fall back. Empty = no fallback (transient 400s are still retried in place).
+    alias_fast_fallbacks: str = ""
+    alias_think_fallbacks: str = ""
+    alias_vision_fallbacks: str = ""
+    alias_code_fallbacks: str = ""
+    alias_agent_fallbacks: str = ""
+    alias_finalize_fallbacks: str = ""
     #: The OpenAI client retries transient failures (HTTP 429 rate-limit / 5xx) with exponential
     #: backoff, honoring ``Retry-After``. The gateway's per-minute TOKEN cap (TPM) resets each minute,
     #: so enough retries RIDE OUT a throttle instead of the investigate session dying on the 429. The
     #: SDK default (2) is too few under a saturated shared key — a long agentic run makes many requests
     #: and a single unretried 429 kills the whole session mid-investigation.
     max_retries: int = 8
+    #: Characterisations the EVAL phase grades at once (each grade + its re-read loop stays
+    #: sequential in one worker). A grade is a thinking-tier call of ~100-130 s, so a sequential
+    #: eval of 19 contracts took ~55 min. Capped at the judge's process-wide sync brake (4 in flight,
+    #: halved on a 429) when the eval starts. 1 = sequential.
+    eval_workers: int = 4
     request_timeout_s: float = (
         120.0  # per-attempt HTTP timeout (generous — long agentic generations)
     )
+    #: Input budget (tokens) for a single-shot prompt built from a whole record (the understand
+    #: narration). Must fit the SMALLEST context window among the tier's alias and its fallbacks,
+    #: output included: an oversized prompt is rejected by the model (ContextWindowExceeded) and the
+    #: gateway's context fallback then routes it to a paid provider. Engine uses aliases only, so the
+    #: window is configuration, not a lookup.
+    prompt_budget_tokens: int = 100_000
 
 
 class StorageSettings(BaseModel):
@@ -76,12 +104,6 @@ class StorageSettings(BaseModel):
     access_key: str | None = None
     secret_key: str | None = None
     region: str | None = None
-
-
-class QueueSettings(BaseModel):
-    """The queue (taskiq/Redis) deployment seam (charter: a thin enqueue(), not a port)."""
-
-    redis_url: str = "redis://localhost:6379"
 
 
 class JobStoreSettings(BaseModel):
@@ -150,7 +172,6 @@ class BudgetSettings(BaseModel):
     """Loop guardrail defaults (DESIGN §3.3)."""
 
     max_rounds: int = 3
-    max_probes_per_round: int = 15
     #: The CIRCLE-CHECK interval (seconds). The analyst runs until the work is SOLVED (complete) or
     #: CONVERGED (a session adds no new knowledge) — there is NO time/cost cap (the goal is to figure
     #: the work out; academic GWDG compute is free). Every ``ask_interval_s`` of runtime we ASK the
@@ -166,7 +187,6 @@ class BudgetSettings(BaseModel):
     #: embarrassingly parallel across members; this pools it. 0 = auto (min(32, cpu*2)); IO-bound
     #: tools (subprocess/HTTP side-cars) benefit from > cpu threads. Give the VM more cores → faster.
     max_static_workers: int = 0
-    token_budget: int | None = None
     #: Cap on members the static-1 all-files pass covers (cost discipline, DESIGN §3.3 / §10).
     #: A pathological huge tree is SAMPLED to this many members and the skip is LOGGED (never
     #: silent truncation). 0 / negative = uncapped.
@@ -174,7 +194,11 @@ class BudgetSettings(BaseModel):
     #: Backstop cap on member nodes the run graph seeds. Vendored-runtime subtrees are collapsed to
     #: one opaque node BEFORE this (autopsy.domain.scoping); this bounds what a missed/ambiguous
     #: large tree (e.g. an un-confirmed web-archive) can still explode to. 0 / negative = uncapped.
-    max_graph_nodes: int = 1200
+    #: Counted AFTER AppleDouble sidecars fold into their data fork. Measured: two classic-Mac CD-ROMs
+    #: need 1,189 and 2,044 nodes after folding (2,363 / 3,767 members) — 1,200 left 828 of the second
+    #: disc's 2,028 files ungraphed. Viewer (drill-down), report SVG (160-node cut) and prompts (bounded
+    #: excerpts) do not scale with this; build time and manifest size grow linearly.
+    max_graph_nodes: int = 4000
     #: Cap on mined NETWORK endpoint nodes in the run graph. The graph is a HUMAN navigation aid, not
     #: an endpoint dump — 200 nodes is unreadable. Keep the most-referenced few; extraction still keeps
     #: every endpoint in the network LAYER/findings. Separate from ``max_graph_nodes`` (that bounds
@@ -186,6 +210,15 @@ class BudgetSettings(BaseModel):
     #: records them all in the network layer, flags "researcher scoping required", and does NOT
     #: auto-resolve (no wall-clock burned). Extraction stays complete either way.
     max_auto_network_endpoints: int = 10
+    #: ONE cumulative unpack allowance for the whole JOB (uncompressed bytes across every extraction).
+    #: The unpack tool's bomb guard is PER ARCHIVE and re-arms on every call, so a bundle holding many
+    #: nested archives could expand to breadth x rounds times that cap with nothing bounding the job.
+    #: Every extraction now draws this allowance down; when it runs out the recursion stops and the
+    #: KB carries a flagged note (degraded, never silently complete). Default = the per-archive cap,
+    #: so a normal single-bundle job behaves exactly as before.
+    max_unpack_bytes: int = 32 * 1024**3
+    #: Same, for extracted ENTRY count (the inode-bomb dimension) across the whole job.
+    max_unpack_entries: int = 500_000
     #: Backstop cap on total findings folded into one KB. A huge decompiled DEPENDENCY tree can emit
     #: tens of thousands (bundled-java-app: 21,674 from 109 members — mostly vendored-jar decompilation);
     #: beyond this, new findings are dropped and the count LOGGED. Vendored subtrees are scoped out
@@ -219,6 +252,16 @@ class InvestigateSettings(BaseModel):
     prompt: str = "investigate-verify"
 
 
+class IdentityResearchSettings(BaseModel):
+    """External identity research (``research_identity``): the analyst sends identity clue strings
+    — names, titles, an ISBN, a domain — to open catalogues (Internet Archive, Wikidata, Open
+    Library). ``enabled = false`` (``AUTOPSY_IDENTITY_RESEARCH__ENABLED=false``) removes the tool
+    for every job; a job can also opt out alone (``offline_identity``). The deterministic
+    identity-clues extraction runs either way."""
+
+    enabled: bool = True
+
+
 class _TomlSource(PydanticBaseSettingsSource):
     """Settings source that overlays values from an optional ``config.toml``."""
 
@@ -247,14 +290,12 @@ class Settings(BaseSettings):
 
     llm: LLMSettings = Field(default_factory=LLMSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
-    queue: QueueSettings = Field(default_factory=QueueSettings)
     jobstore: JobStoreSettings = Field(default_factory=JobStoreSettings)
     web_ui: WebUISettings = Field(default_factory=WebUISettings)
     sidecars: SidecarSettings = Field(default_factory=SidecarSettings)
     budgets: BudgetSettings = Field(default_factory=BudgetSettings)
     investigate: InvestigateSettings = Field(default_factory=InvestigateSettings)
-
-    config_toml: str = Field(default="config.toml", description="Optional TOML overlay path.")
+    identity_research: IdentityResearchSettings = Field(default_factory=IdentityResearchSettings)
 
     @classmethod
     def settings_customise_sources(

@@ -19,6 +19,8 @@ into behaviour-map nodes (same shape as ``web_behavior`` / the Java port):
     (``new(xtra "FileIO")`` / Shell / SystemTools / BuddyAPI).
   * ``media-control`` — ``puppetSprite`` / ``puppetSound`` / ``puppetTransition`` / ``sound playFile`` /
     ``sprite(…).member =`` / ``updateStage`` / ``cursor`` (kept terse — lower priority than the above).
+  * ``fidelity_risk`` (pacing) — ``repeat while`` loops paced by the CPU (sprite moves / ``updateStage``
+    with no clock) or busy-waiting on ``the ticks``/``the timer``.
 
 Doctrine (the js.py / java.py pattern, copied):
   * LOCATION lives in ``codesem/queries/lingo/*.scm`` — tree-sitter queries, STRUCTURAL predicates only
@@ -65,6 +67,8 @@ _NET_VERBS = {
     "getlatestnetid",
     "browsername",
 }
+#: Net verbs that QUERY an operation's state or the browser, taking no address of their own.
+_NET_STATUS_VERBS = {"nettextresult", "netdone", "neterror", "getlatestnetid", "browsername"}
 
 #: Handler names (lowercased) → interaction (user/input) vs lifecycle (movie/frame) — from the scanner.
 _INTERACTION_EVENTS = {
@@ -225,12 +229,16 @@ def net_navigation(parsed: P.ParsedSource, member: str) -> list[CodeFact]:
     Owns the call BEHAVIOUR (the verb + its target) for EVERY net verb — literal, relative or computed.
     ``causal`` owns the URL ENDPOINT (different node kind); a hosted net verb is NOT deduped here."""
     records: list[tuple[int, int, str, str]] = []  # (start_byte, line, verb, url)
+    literal: dict[int, str] = {}  # start_byte -> a non-URL string target (a relative / local file)
     for _, caps in Q.matches(parsed, "commands"):
         node = caps["cmd"][0]
         verb = parsed.text(caps["name"][0]).strip()
         if verb.lower() not in _NET_VERBS:
             continue
         records.append((node.start_byte, parsed.line(node), verb, _first_url(parsed, node)))
+        first = next(iter(_arg_nodes(node)), None)
+        if first is not None and (val := _str_value(parsed, first)):
+            literal[node.start_byte] = val
     for _, caps in Q.matches(parsed, "open"):
         node = caps["open"][0]
         target = node.child_by_field_name("target")
@@ -241,13 +249,17 @@ def net_navigation(parsed: P.ParsedSource, member: str) -> list[CodeFact]:
     facts: list[CodeFact] = []
     seen: set[tuple[str, str]] = set()  # EXACT identity within this analyzer: (verb, url)
     for _byte, line, verb, url in sorted(records):
-        key = (verb.lower(), url)
+        key = (verb.lower(), url or literal.get(_byte, ""))
         if key in seen:
             continue
         seen.add(key)
         host = NH.host_of(url) if url else ""
         if url:
             summary = f"net navigation: {verb} → {url[:80]}"
+        elif verb.lower() in _NET_STATUS_VERBS:
+            summary = f"net navigation: {verb} (status of a net operation)"
+        elif _byte in literal:  # getNetText("data.txt"): a file beside the movie, no address
+            summary = f"net navigation: {verb} → {literal[_byte][:80]} (relative target)"
         else:
             summary = f"net navigation: {verb} (endpoint computed at runtime)"
         facts.append(
@@ -303,8 +315,12 @@ def _resolve_score(parsed: P.ParsedSource, node: Any, verb: str) -> tuple[str, s
         kw = _ref_keyword(parsed, target)
         if target.type == "reference":
             _kind, val = _ref_from(parsed, target)
+            if kw == "movie" and _kind != "string":  # play movie node — computed at runtime
+                return (f"score navigation: {verb} movie {val} (computed)", "", f"{verb} movie")
             if kw == "movie":
                 return (f'score navigation: {verb} movie "{val}"', val, f"{verb} movie")
+            if kw == "frame" and _kind == "string":  # go to frame "label" — a marker-label jump
+                return (f'score navigation: {verb} to marker "{val}"', val, f"{verb} marker")
             if kw == "frame":
                 arg = f" {val}" if val else ""
                 return (f"score navigation: {verb} to frame{arg}", "", f"{verb} frame")
@@ -329,9 +345,13 @@ def _resolve_score(parsed: P.ParsedSource, node: Any, verb: str) -> tuple[str, s
         return ("", "", "")
     # no target field → the parenthesised argument-list form: go(marker("x")) / play(frame N) / go(N)
     args = next((c for c in node.children if c.type == "argument_list"), None)
-    first = next(iter(P.named_children(args)), None) if args is not None else None
+    arg_nodes = P.named_children(args) if args is not None else []
+    first = next(iter(arg_nodes), None)
     if first is None:
         return (f"score navigation: {verb} (current frame)", "", verb)
+    movie = _str_value(parsed, arg_nodes[1]) if len(arg_nodes) > 1 else ""
+    if movie:  # go(frame, "movie") — the second argument names the movie to open
+        return (f'score navigation: {verb} movie "{movie}"', movie, f"{verb} movie")
     if first.type == "call":
         fn = first.child_by_field_name("function")
         if fn is not None and parsed.text(fn).strip().lower() == "marker":
@@ -610,6 +630,107 @@ def interactions(parsed: P.ParsedSource, member: str) -> list[CodeFact]:
     return facts
 
 
+#: ``the`` properties that read a CLOCK — a loop testing one is paced by time, not by the CPU.
+_CLOCK_PROPS = {"ticks", "timer", "milliseconds"}
+#: ``the`` properties that MOVE a sprite — a loop doing this per iteration animates at CPU speed.
+_MOTION_PROPS = {"loc", "loch", "locv", "rect"}
+
+
+def _the_props(parsed: P.ParsedSource, node: Any | None) -> set[str]:
+    """Lowercased first identifier of every ``the <prop>`` under ``node``."""
+    out: set[str] = set()
+    for n in P.descendants(node, {"the_expression"}) if node is not None else []:
+        prop = n.child_by_field_name("property")
+        kid = next((c for c in P.named_children(prop) if c.type == "identifier"), None)
+        if kid is not None:
+            out.add(parsed.text(kid).strip().lower())
+    return out
+
+
+#: Write statements and the field holding their destination.
+_WRITE_TARGETS = {"set_statement": "left", "assignment": "left", "put_statement": "target"}
+
+
+def _written_props(parsed: P.ParsedSource, node: Any) -> set[str]:
+    """Lowercased properties ASSIGNED under ``node``: the ``the <prop> [of …]`` / ``obj.<prop>`` a
+    ``set``, ``=`` or ``put … into`` writes — only the assigned property itself, never one read to
+    compute the destination (``cache[sprite(1).locH] = 1`` writes a list slot, not a sprite)."""
+    out: set[str] = set()
+    for stmt in P.descendants(node, set(_WRITE_TARGETS)):
+        dest = stmt.child_by_field_name(_WRITE_TARGETS[stmt.type])
+        while dest is not None and dest.type == "of_expression":
+            dest = next(iter(P.named_children(dest)), None)  # `the locH OF sprite 1` → `the locH`
+        if dest is None:
+            continue
+        if dest.type == "the_expression":
+            out |= _the_props(parsed, dest)
+        elif dest.type == "property_access":
+            prop = dest.child_by_field_name("property")
+            if prop is not None:
+                out.add(parsed.text(prop).strip().lower())
+    return out
+
+
+def pacing(parsed: P.ParsedSource, member: str) -> list[CodeFact]:
+    """``repeat while`` loops whose speed depends on the host CPU → ``fidelity_risk`` facts.
+
+    Two extracted signals, judged downstream: a loop that moves sprites / forces redraws with no clock
+    in it (each iteration is one step, so a faster CPU animates faster), and a busy-wait on ``the
+    ticks``/``the timer`` (time-correct, but it spins the CPU for the whole wait)."""
+    facts: list[CodeFact] = []
+    seen: set[str] = set()
+    for _, caps in Q.matches(parsed, "pacing"):
+        loop = caps["loop"][0]
+        cond = loop.child_by_field_name("condition")
+        if cond is None:
+            continue  # `repeat with` — a bounded count, not a poll
+        cond_props = _the_props(parsed, cond)
+        body_props: set[str] = set()  # every `the <prop>` the body touches (a clock READ counts)
+        moved: set[str] = set()  # only the properties the body WRITES (a read is not a move)
+        for stmt in loop.children_by_field_name("body"):
+            body_props |= _the_props(parsed, stmt)
+            moved |= _written_props(parsed, stmt)
+        redraws = any(
+            parsed.text(n.child_by_field_name("name") or n.child_by_field_name("function"))
+            .strip()
+            .lower()
+            == "updatestage"
+            for n in P.descendants(loop, {"command", "call"})
+            if (n.child_by_field_name("name") or n.child_by_field_name("function")) is not None
+        )
+        clock = (cond_props | body_props) & _CLOCK_PROPS
+        cond_text = " ".join(parsed.text(cond).split())[:80]
+        if clock and cond_props & _CLOCK_PROPS:
+            kind = "clock-busy-wait"
+            summary = f"busy-wait on the {sorted(clock)[0]}: repeat while {cond_text}"
+        elif not clock and (redraws or moved & _MOTION_PROPS):
+            kind = "cpu-paced-loop"
+            summary = f"untimed animation loop (speed = CPU speed): repeat while {cond_text}"
+        else:
+            continue
+        if summary in seen:
+            continue
+        seen.add(summary)
+        facts.append(
+            CodeFact(
+                kind="fidelity_risk",
+                summary=summary,
+                detail={
+                    "behavior": kind,
+                    "condition": cond_text,
+                    "moves_sprites": bool(moved & _MOTION_PROPS),
+                    "updates_stage": redraws,
+                    "via": "code-semantics-lingo",
+                    "basis": "inferred",  # read from the code, not measured playback
+                },
+                evidence=f"repeat loop in {member.rsplit('/', 1)[-1]}",
+                line=parsed.line(loop),
+                confidence="medium" if kind == "cpu-paced-loop" else "low",
+            )
+        )
+    return facts
+
+
 #: Auto-discovered registry: language id -> analyzers.
 #: Handlers whose ``return`` string is the artist's OWN documentation of the behaviour (Director's
 #: self-description convention). Case-folded — Lingo is case-insensitive.
@@ -672,6 +793,7 @@ ANALYZERS: dict[str, list[Any]] = {
         media_control,
         authored,
         interactions,
+        pacing,
     ],
 }
 
@@ -682,5 +804,6 @@ __all__ = [
     "interactions",
     "media_control",
     "net_navigation",
+    "pacing",
     "score_navigation",
 ]

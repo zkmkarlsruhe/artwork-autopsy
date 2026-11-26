@@ -11,7 +11,11 @@ import json
 from typing import TYPE_CHECKING, Any
 
 from autopsy.ai.investigate.deps import InvestigationDeps, _scrub_text
-from autopsy.ai.investigate.tools.accumulator import _attach_guidance, _checkpoint
+from autopsy.ai.investigate.tools.accumulator import (
+    _attach_guidance,
+    _checkpoint,
+    _untrusted,
+)
 
 if TYPE_CHECKING:  # bound at registration time; only the annotations need it
     from pydantic_ai import RunContext  # noqa: TID251
@@ -34,27 +38,29 @@ def _graph_call(deps: InvestigationDeps, name: str, **kwargs: Any) -> Any:
 
 def entry_candidates(ctx: RunContext[InvestigationDeps]) -> Any:
     """Deterministically-scored ranked entry candidates with per-signal provenance."""
-    _checkpoint(ctx.deps)
+    _checkpoint(ctx.deps, "graph: entry candidates")
     accessors = ctx.deps.graph_accessors
     result = accessors["entry_candidates"]() if accessors else {"error": "no run graph"}
-    return _attach_guidance(ctx.deps, result) if isinstance(result, dict) else result
+    return _untrusted(_attach_guidance(ctx.deps, result))
 
 
 def top_by_rank(ctx: RunContext[InvestigationDeps], k: int = 10) -> Any:
     """Top run-graph components by PageRank."""
-    _checkpoint(ctx.deps)
-    return _attach_guidance(ctx.deps, _graph_call(ctx.deps, "top_by_rank", k=min(int(k or 10), 25)))
+    _checkpoint(ctx.deps, f"graph: top {k} by rank")
+    return _untrusted(
+        _attach_guidance(ctx.deps, _graph_call(ctx.deps, "top_by_rank", k=min(int(k or 10), 25)))
+    )
 
 
 def get_node(ctx: RunContext[InvestigationDeps], id: str) -> Any:
     """Deterministic facts for one run-graph node id."""
-    _checkpoint(ctx.deps)
-    return _attach_guidance(ctx.deps, _graph_call(ctx.deps, "get_node", id=id))
+    _checkpoint(ctx.deps, f"graph: node {str(id)[:100]}")
+    return _untrusted(_attach_guidance(ctx.deps, _graph_call(ctx.deps, "get_node", id=id)))
 
 
 def neighbors(ctx: RunContext[InvestigationDeps], id: str, direction: str = "both") -> Any:
     """Graph edges in/out of a node (imports/reads/entry-of/connects)."""
-    _checkpoint(ctx.deps)
-    return _attach_guidance(
-        ctx.deps, _graph_call(ctx.deps, "neighbors", id=id, direction=direction)
+    _checkpoint(ctx.deps, f"graph: {direction} edges of {str(id)[:100]}")
+    return _untrusted(
+        _attach_guidance(ctx.deps, _graph_call(ctx.deps, "neighbors", id=id, direction=direction))
     )

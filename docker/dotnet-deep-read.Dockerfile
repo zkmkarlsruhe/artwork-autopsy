@@ -20,7 +20,7 @@
 
 # SDK 10.0 (current LTS): the latest stable ilspycmd (10.1.x) targets .NET 10, so a 9.0 SDK fails the
 # tool install ("DotnetToolSettings.xml not found"). Bump the base with the tool, don't pin it back.
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS dotnet-deep-read
+FROM mcr.microsoft.com/dotnet/sdk:10.0@sha256:8c6edfb26c85153f236d26efebd9ad349aec403583f343f201ee67838b23658d AS dotnet-deep-read
 
 # Writable home + first-run cache for an ARBITRARY (non-root) uid; silence the .NET first-run noise;
 # roll a tool built for an older major forward onto this SDK's runtime if needed.
@@ -39,6 +39,17 @@ RUN dotnet tool install --tool-path /opt/ilspy ilspycmd \
 RUN ilspycmd --help >/dev/null 2>&1 || true
 
 # OpenAPI server + deps in a venv (never the system interpreter — PEP 668).
+# Outbound port 80 is blocked on this network, and every Debian/Ubuntu base ships apt sources
+# pointing at http://. The build then dies on "Could not connect to archive.ubuntu.com:80 …
+# connection timed out", and because apt ends up with no package lists it reports the
+# package as having "no installation candidate" — which reads like the package was removed
+# upstream and sends you looking in entirely the wrong place. Port 443 works fine: verified
+# on the same host, same image, https sources, python3 installs in seconds.
+# Only Ubuntu's sources: Debian's CDN answers on 80 today, and debian:*-slim ships without
+# ca-certificates, so forcing https there would break a build that currently works.
+RUN [ -f /etc/apt/sources.list.d/ubuntu.sources ] \
+    && sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources || true \
+    ; printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/99-retries
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv /opt/venv \

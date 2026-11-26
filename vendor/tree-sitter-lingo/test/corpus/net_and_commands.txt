@@ -62,7 +62,7 @@ go to movie / play movie / paren go
 on exitFrame me
   go to movie "chapter2.dir"
   play movie "outro.dir"
-  go(1, "stanza")
+  go(1, "verse")
 end
 
 --------------------------------------------------------------------------------

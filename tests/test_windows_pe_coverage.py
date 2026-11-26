@@ -1,6 +1,6 @@
 """Windows-PE coverage — the GENERAL story for a Windows executable arriving in a bundle.
 
-A Unity Windows build (roaming.zip) fell through to ``_fallback`` in a live run; Unity is only one
+A Unity Windows build fell through to ``_fallback`` in a live run; Unity is only one
 instance. This suite pins the general behaviour of the MZ/PE ladder end to end — detection
 (``runtime/models.py`` ``pe_class`` / ``_mz_layer``), dispatch (``runtime/dispatch.py``), and
 deep-read routing (``readers/routing.py``) — for EVERY Windows-PE flavour a born-digital artwork
@@ -114,7 +114,7 @@ def test_dll_is_a_pe_too(kb: IntakeReport, tmp_path: Path) -> None:
 
 def test_unity_player_pe_routes_to_unity(kb: IntakeReport, tmp_path: Path) -> None:
     """A Unity Windows player is a native PE distinguished ONLY by its embedded marker string —
-    without the marker it is just ``native_pe`` (the whole point of the roaming audit)."""
+    without the marker it is just ``native_pe`` (the whole point of the Unity audit)."""
     (tmp_path / "Game.exe").write_bytes(_pe(markers=b"UnityPlayer.dll\x00"))
     assert "unity" in _dispatch_ids(tmp_path, kb)
 
@@ -122,6 +122,23 @@ def test_unity_player_pe_routes_to_unity(kb: IntakeReport, tmp_path: Path) -> No
 def test_projector_pe_routes_to_director(kb: IntakeReport, tmp_path: Path) -> None:
     (tmp_path / "Show.exe").write_bytes(_pe(markers=b"IML32.DLL\x00Director Player\x00"))
     assert "director" in _dispatch_ids(tmp_path, kb)
+
+
+def test_runtime_words_in_a_library_are_no_projector(kb: IntakeReport, tmp_path: Path) -> None:
+    """'Lingo' / 'XtraInfo' / 'STAK' / 'WILD' sit in the string tables of .NET/Unity libraries: a
+    managed assembly never dispatches Director or Classic Mac, a native PE needs the Director movie
+    container beside the words, and a Unity build is "Unity", not the old browser plug-in."""
+    from autopsy.domain.graph.projection import canon_runtime
+
+    words = b"Lingo\x00lingo\x00XtraInfo\x00STAK\x00WILD\x00HyperCard\x00"
+    (tmp_path / "Engine.Managed.dll").write_bytes(_pe(dotnet=True, markers=words))
+    (tmp_path / "engine.dll").write_bytes(_pe(markers=words))
+    ids = _dispatch_ids(tmp_path, kb)
+    assert "director" not in ids and "classic_mac" not in ids
+    (tmp_path / "Show.exe").write_bytes(_pe(markers=b"Lingo\x00XtraInfo\x00XFIR\x00"))
+    assert "director" in _dispatch_ids(tmp_path, kb)
+    assert canon_runtime("Unity engine build (Windows / Mac / Linux player + WebGL)") == "Unity"
+    assert canon_runtime("Unity Web Player") == "Unity Web Player"
 
 
 def test_unmarked_engine_pe_is_still_native_pe(kb: IntakeReport, tmp_path: Path) -> None:

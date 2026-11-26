@@ -23,15 +23,15 @@ KNOWN accuracy: **9/10 scoreable correct (90%)**. The single miss is cyf-wrapped
 ## BLIND-24 (generalization — no ground truth; scored on plausibility, grounding, honesty)
 
 Entry-point substrate correctly read across formats never in the CYF training corpus:
-- manifest.json (modern WebExtension): AdNauseam, ChinaEye, GLITCH.ext, GoreDevaluatingTool, doodremove, i-like-what-i-see, olwimpics, opinions-are-my-own, Rick-Rollette, selfsurfing, textbook
-- install.rdf (legacy Firefox XUL): Hammertime, dash-out, tinted-sheen
-- .crx (Chrome package): John-Smith
-- .xpi (Firefox package): MAICgregator
-- web (index.js/main.js/index.html/block.html): Add-Art, L3-37-Browser, browser-surprise, katamari-hack, showmenonstop, rethread-repogram, TheEthicalAdBlocker
+- manifest.json (modern WebExtension): 11 works
+- install.rdf (legacy Firefox XUL): 3 works
+- .crx (Chrome package): 1 work
+- .xpi (Firefox package): 1 work
+- web (index.js/main.js/index.html/block.html): 7 works
 
 - 23/24 produced a plausible, correctly-formatted entry + kind.
-- 1 reached full complete=true: Rick-Rollette.
-- 1 honest miss: pornolizer → "Unresolved bundle — no deterministic entry point found" (a PHP proxy web service, no launchable manifest/html at root). Honest unresolved, not a hallucination.
+- 1 reached full complete=true (a small prank WebExtension).
+- 1 honest miss: a PHP text-rewriting proxy → "Unresolved bundle — no deterministic entry point found" (a PHP proxy web service, no launchable manifest/html at root). Honest unresolved, not a hallucination.
 - Confidence: uniformly MEDIUM (honest — no overclaiming on dead-backend works).
 - Zero hallucination: every entry maps to a real file in the bundle; no invented endpoints.
 - work_kind still COARSE ("interactive-multimedia" for extensions): this image (@26d62f7) predates the work_kind-broadening fix (branch f23c5c9). The entry KIND is already "browser-extension"; only the derived work_kind label lags.
@@ -49,6 +49,6 @@ All three alt/EU-sovereign stacks correctly identified java-quicktime (Java laun
 ## Summary
 
 - IDENTIFICATION is production-grade: 9/10 known correct across 6 runtimes (Java/QuickTime, Flash, Director, Classic-Mac, Win32, web/Java); clean generalization to an unseen browser-extension substrate on the blind set (manifest.json/install.rdf/.crx/.xpi all read correctly); EU-sovereign-capable.
-- Honest about depth: uniform medium/partial, one complete (Rick-Rollette) where the evidence allowed; zero hallucination.
+- Honest about depth: uniform medium/partial, one complete where the evidence allowed; zero hallucination.
 - Two failures, both known + already fixed on branch f23c5c9 (unmerged): (1) wrapped-director installer-trap → scope-specialist now flags *.exe.unpacked installer roots opaque; (2) coarse work_kind → broadened taxonomy incl. browser-extension.
 - One infra casualty: bundled-java-app, openai-o 429 finalize wedge — a gateway rate-limit issue (matrix contention), not model quality. Points at the still-open proactive 429-guard TODO.

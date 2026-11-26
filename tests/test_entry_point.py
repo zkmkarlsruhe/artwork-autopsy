@@ -149,7 +149,7 @@ def test_content_signal_excludes_library_jar_with_innocuous_name(
 def test_content_library_never_elected_last_resort_jpackage(
     tmp_path: Path, kb: IntakeReport
 ) -> None:
-    """jpackage regression (surface-browser): the artist's app jar has NO ``Main-Class`` (jpackage records
+    """jpackage regression (a Java work): the artist's app jar has NO ``Main-Class`` (jpackage records
     the main class in ``bin/<Name>.cfg``, not the jar manifest), so the ONLY runnable jar is a bundled
     library (byte-buddy, foreign Maven coordinate + its own Main-Class). A content-identified library must
     NOT be elected even as a last resort — resolution falls through to the ``bin/`` launcher instead."""
@@ -443,6 +443,27 @@ def test_from_browser_extension_manifest(kb: IntakeReport, tmp_path: Path) -> No
     assert ep["kind"] == "browser-extension" and ep["path"] == "manifest.json"
 
 
+def test_console_rom_needs_its_header(kb: IntakeReport, tmp_path: Path) -> None:
+    """A Markdown README.md is no Mega Drive ROM: an extension repo resolves to its manifest, and a
+    lone ``.md``/``.gb`` without the cartridge header is not a ROM. The SEGA @0x100 header decides."""
+    unpacked = tmp_path / "art.zip.unpacked"
+    unpacked.mkdir()
+    (unpacked / "README.md").write_text("# An extension\n" + "text " * 100)
+    (unpacked / "ext").mkdir()
+    (unpacked / "ext" / "manifest.json").write_text('{"manifest_version": 2, "name": "x"}')
+    ep = entry_point(str(tmp_path / "art.zip"), kb)[0].detail["entry_point"]
+    assert ep["kind"] == "browser-extension" and ep["path"] == "ext/manifest.json"
+
+    (unpacked / "ext" / "manifest.json").unlink()
+    (unpacked / "game.gb").write_bytes(b"\x00" * 0x200)  # no Nintendo logo @0x104
+    eps = entry_point(str(tmp_path / "art.zip"), kb)
+    assert not any((f.detail.get("entry_point") or {}).get("kind") == "console-rom" for f in eps)
+
+    (unpacked / "cart.md").write_bytes(b"\x00" * 0x100 + b"SEGA MEGA DRIVE " + b"\x00" * 0x100)
+    ep = entry_point(str(tmp_path / "art.zip"), kb)[0].detail["entry_point"]
+    assert ep["kind"] == "console-rom" and ep["path"] == "cart.md"
+
+
 def test_from_web_index_applet_host(kb: IntakeReport, tmp_path: Path) -> None:
     unpacked = tmp_path / "art.zip.unpacked"
     unpacked.mkdir()
@@ -506,3 +527,16 @@ def test_web_host_beats_backend_script(tmp_path: Path, kb: IntakeReport) -> None
     ep = _only(entry_point(str(tmp_path), kb), kb)
     assert ep["path"] == "index.html"
     assert ep["kind"] != "interpreted-script"
+
+
+def test_an_analyst_entry_keeps_no_jail_label() -> None:
+    """The analyst addresses members as ``unpacked:<path>``; the record keeps the member path."""
+    from autopsy.domain.model import EntryPoint
+
+    ep = EntryPoint(
+        path="unpacked:ext/x.zip.unpacked/manifest.json",
+        kind="browser-extension",
+        authority=Authority.LLM_FALLBACK,
+        evidence="analyst",
+    )
+    assert ep.path == "ext/x.zip.unpacked/manifest.json"

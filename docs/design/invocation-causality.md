@@ -70,13 +70,13 @@ existing **autopsy (static claims) → rvmc (dynamic verification)** boundary.
 FFDec's clean `DoAction`/`BUTTONCONDACTION`/`CLIPACTIONRECORD` trigger exposure is **AS1/AS2 only**.
 AS3/AVM2 event binding via `addEventListener()` lives in DoABC bytecode and needs points-to/dataflow.
 So the cheap, high-precision causal layer covers *older* Flash cleanly and **degrades for AS3** — but
-the target corpus (2000s net.art: e-poltergeist 2002, most CYF Flash works) is AS1/AS2, so the easy
+the target corpus (2000s net.art: a 2002 Flash work, most CYF Flash works) is AS1/AS2, so the easy
 win lands exactly where the collection is.
 
-## 3. What the prototype proved (e-poltergeist, Thomson & Craighead)
+## 3. What the prototype proved (a 2002 net-art Flash work)
 
 `/tmp/causal_extract.py` lifts `(invoker, trigger, mechanism, target, resolution)` from the JPEXS
-decompile — pure parse, no execution. On e-poltergeist's 5 SWFs:
+decompile — pure parse, no execution. On that work's 5 SWFs:
 
 - **120 causal call-sites, 120 literal / 0 computed** — static-only fully covers this work; no rvmc
   handoff needed.

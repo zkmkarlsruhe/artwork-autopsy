@@ -41,6 +41,12 @@ class ToolSpec:
     tool applicable to a file whose extension says nothing. Classic Mac files carry their type in a
     resource fork, not in the name, so an extension-only dispatch silently skips every one of them —
     a Max 2.x patch named ``borderpatrol3&4.NY`` reached no tool at all until this existed.
+    An entry may be ``(offset, bytes)`` for a signature that does not sit at byte 0 (a QuickTime
+    atom type follows its 4-byte size).
+
+    ``handles_finder_type`` targets it by the classic-Mac Finder TYPE recorded in the member's
+    AppleDouble ``._name`` sidecar — the only signal a movie with an empty data fork (a reference
+    movie, its ``moov`` in the resource fork) and no suffix carries.
     """
 
     name: str
@@ -48,7 +54,8 @@ class ToolSpec:
     phases: tuple[int, ...] = (1,)
     handles_ext: tuple[str, ...] = ()
     handles_mime: tuple[str, ...] = ()
-    handles_magic: tuple[bytes, ...] = ()
+    handles_magic: tuple[bytes | tuple[int, bytes], ...] = ()
+    handles_finder_type: tuple[str, ...] = ()
     description: str = ""
 
     def __call__(self, target: str, context: IntakeReport) -> list[Finding]:
@@ -95,7 +102,8 @@ def register_tool(
     phases: Iterable[int] = (1,),
     handles_ext: Iterable[str] = (),
     handles_mime: Iterable[str] = (),
-    handles_magic: Iterable[bytes] = (),
+    handles_magic: Iterable[bytes | tuple[int, bytes]] = (),
+    handles_finder_type: Iterable[str] = (),
     description: str = "",
 ) -> Callable[[ToolFn], ToolFn]:
     """Decorator: register a plain callable as a static tool.
@@ -118,6 +126,7 @@ def register_tool(
             handles_ext=tuple(handles_ext),
             handles_mime=tuple(handles_mime),
             handles_magic=tuple(handles_magic),
+            handles_finder_type=tuple(handles_finder_type),
             description=description or doc_summary,
         )
         REGISTRY.register(spec)

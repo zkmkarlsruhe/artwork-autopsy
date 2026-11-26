@@ -177,7 +177,7 @@ def test_ip_with_explicit_port_kept_over_version_guard() -> None:
 def test_bracketed_garbage_never_raises() -> None:
     """A raw scan glues code syntax into a URL-shaped token; stdlib urlsplit raises
     ValueError("Invalid IPv6 URL") on a bracket in the authority, which crashed the whole
-    build-graph phase (run: eden-garden, "build-graph: FAILED (Invalid IPv6 URL)").
+    build-graph phase (run: a Director+Flash net-art work, "build-graph: FAILED (Invalid IPv6 URL)").
     Unparseable -> not a plausible endpoint -> None, never an exception."""
     from autopsy.domain.url_hygiene import safe_urlsplit
 

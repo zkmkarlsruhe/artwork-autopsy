@@ -35,7 +35,7 @@ switching today would add a dependency for an identical result.
 FAT12/16/32, ELF, Mach-O, NDS and gives up. Confirms the earlier finding that no usable IFF/ILBM
 package exists on PyPI, which is why this reader was written by hand in the first place.
 
-**`java_fingerprint` vs `jawa`.** Both read `SurfaceBrowser-1.250129.0.jar` and agree: class major
+**`java_fingerprint` vs `jawa`.** Both read `Strata-1.250129.0.jar` and agree: class major
 65 = Java 21. jawa gives a full class model (33 classes, constant pools, methods); our tool reads
 the version bytes and then answers the conservation question — which JRE era this needs, whether
 the jar is launchable or classpath-only, what media it bundles. Different jobs. If we ever need the

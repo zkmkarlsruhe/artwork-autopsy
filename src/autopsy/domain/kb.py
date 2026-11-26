@@ -13,7 +13,10 @@ from __future__ import annotations
 
 from autopsy.domain.behavior import behavior_diagram_mermaid
 from autopsy.domain.model import Finding, IntakeReport, KBBundle, KBDoc, Layer
+from autopsy.domain.model.layers import risk_basis_label
+from autopsy.domain.runbook import base_vm_label
 from autopsy.domain.runtime_graph import NodeRole, RunGraph
+from autopsy.domain.url_hygiene import cluster_by_template
 from autopsy.textutil import readable_text
 
 #: Disclosure carried by every report. A conservator weighing a finding about their collection has
@@ -67,8 +70,8 @@ def _host_md(kb: IntakeReport) -> str:
     h = kb.layers.host
     return (
         "# Layer 1 — HOST / machine\n\n"
-        f"- Base OS: {h.base_os or '_unknown_'}\n"
-        f"- Arch: {h.arch or '_unknown_'}\n"
+        f"- Base VM: {base_vm_label(h) if h.base_os else '_unknown_'}\n"
+        f"- Work code arch: {h.arch or '_unknown_'}\n"
         f"- Display: {h.display or '_unknown_'}\n"
         f"- Resolution: {h.resolution or '_unknown_'}\n"
         f"- Peripherals: {', '.join(h.peripherals) or '_none recorded_'}\n"
@@ -91,8 +94,12 @@ def _guest_md(kb: IntakeReport) -> str:
 def _network_md(kb: IntakeReport) -> str:
     n = kb.layers.network
     lines = ["# Layer 3 — NETWORK / service\n"]
-    for ep in n.endpoints:
-        lines.append(f"- {ep.url} — status={ep.status}; handling={ep.handling}")
+    # One line per host+path-pattern cluster (ids/coordinates abstracted), not one per URL.
+    for tpl, eps in cluster_by_template(n.endpoints, lambda e: e.url):
+        status = ", ".join(sorted({e.status for e in eps}))
+        handling = ", ".join(sorted({e.handling for e in eps}))
+        label = eps[0].url if len(eps) == 1 else f"{tpl} — {len(eps)} endpoints, e.g. {eps[0].url}"
+        lines.append(f"- {label} — status={status}; handling={handling}")
     if not n.endpoints:
         lines.append("_No outbound endpoints detected._")
     return "\n".join(lines) + "\n"
@@ -102,11 +109,14 @@ def _fidelity_md(kb: IntakeReport) -> str:
     lines = ["# Fidelity risks (identity-defining — DESIGN §6.1 Part B #1)\n"]
     for fr in kb.fidelity_risks:
         lines.append(
-            f"- **[{fr.layer}] {fr.property}** — {fr.note} "
+            f"- {risk_basis_label(fr.basis)}**[{fr.layer}] {fr.property}** — {fr.note} "
             f"(verify_in_rvmc={fr.verify_in_rvmc}; {fr.evidence})"
         )
     if not kb.fidelity_risks:
         lines.append("_None recorded._")
+    if kb.generic_risks:
+        lines.append("\n## Generic risks for this runtime family (not observed in this work)\n")
+        lines += [f"- [{fr.layer}] {fr.note} ({fr.evidence})" for fr in kb.generic_risks]
     return "\n".join(lines) + "\n"
 
 
@@ -280,6 +290,60 @@ def _dependencies_md(kb: IntakeReport) -> str:
     return "\n".join(lines)
 
 
+def _restoration_md(kb: IntakeReport) -> str:
+    """The RESTORATION INVENTORY doc — machines, devices, firmware, MIDI, gaps, from the code."""
+    from autopsy.domain.inventory import restoration_inventory
+
+    items = restoration_inventory(kb)
+    if not items:
+        return (
+            "\n".join(
+                [
+                    "# Restoration inventory",
+                    "",
+                    "No equipment beyond a standard computer was found in the code.",
+                    *_context_md(kb),
+                ]
+            )
+            + "\n"
+        )
+    lines = [
+        "# Restoration inventory",
+        "",
+        "What a restoration has to provide, read from the work's own files. Quantities come from the",
+        "number of objects in the code that drive each device; 'not in bundle' marks what the code",
+        "addresses but the submitted files do not contain.",
+        "",
+        "| Item | Quantity | Status | Basis |",
+        "|---|---|---|---|",
+    ]
+    for i in items:
+        lines.append(f"| {i['item']} | {i['quantity']} | {i['status']} | {i['basis']} |")
+    from autopsy.domain.system_graph import system_graph_dot
+
+    dot = system_graph_dot(kb)
+    if dot:
+        lines += ["", "## The work as a system", "", "```dot", dot.rstrip(), "```"]
+    return "\n".join(lines + _context_md(kb)) + "\n"
+
+
+def _context_md(kb: IntakeReport) -> list[str]:
+    from autopsy.domain.inventory import context_material, context_notice
+
+    material = context_material(kb)
+    if material:
+        return [
+            "",
+            "## Context material",
+            "",
+            "Submitted with the work, not part of it (the bundle's `context/` folder):",
+            "",
+            *(f"- `{m['path']}`: {m['what']}" for m in material),
+        ]
+    notice = context_notice(kb)
+    return ["", "## Context material", "", notice] if notice else []
+
+
 def _assets_md(kb: IntakeReport) -> str:
     """The ASSET CATALOGUE doc — the work's OWN media/data, grouped by kind."""
     from autopsy.domain.inventory import asset_catalogue
@@ -350,6 +414,12 @@ def build_kb(kb: IntakeReport) -> KBBundle:
         KBDoc(name="20-layer-host.md", title="Host layer", body=_host_md(kb), layer=Layer.HOST),
         KBDoc(name="30-layer-guest.md", title="Guest layer", body=_guest_md(kb), layer=Layer.GUEST),
         KBDoc(name="35-dependencies.md", title="Dependencies", body=_dependencies_md(kb)),
+        KBDoc(
+            name="37-restoration-inventory.md",
+            title="Restoration inventory",
+            body=_restoration_md(kb),
+            layer=Layer.HOST,
+        ),
         KBDoc(
             name="40-layer-network.md",
             title="Network layer",

@@ -5,14 +5,24 @@ Split out of the former monolithic ``investigate.py`` (module-split P1). Framewo
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from autopsy.ai.graph_nav import score_entry_candidates
 from autopsy.ai.investigate.deps import InvestigationDeps
 from autopsy.domain.model import IntakeReport
+from autopsy.domain.own_records import is_own_record
+from autopsy.domain.phases.gates import entry_resolved, unrecorded_representatives
+from autopsy.domain.phases.synthesis import identity_facts, scope_decided, shipped_documentation
+from autopsy.domain.url_hygiene import endpoint_host, endpoint_template
 
 # ── prompt-lead bounds (leads are seeds, not the corpus) ─────────────────────────────────────
 _MAX_LEAD_BLOCKS = 12
+#: Mandatory-review tag on a line naming only addresses ``network_use`` classes as mentioned.
+_NAMED_ONLY = (
+    "  [named only: no fetching call found — no verdict needed unless you find the call using it]"
+)
+_URL_RE = re.compile(r"[a-z][a-z0-9+.-]*://[^\s\"'<>()]+", re.I)
 _MAX_INDICATOR_LINES = (
     120  # one line per distinct net indicator (cheap; the literal is in the prompt)
 )
@@ -28,7 +38,7 @@ def _tree_summary(deps: InvestigationDeps, limit: int = _MAX_TREE_PROMPT_LINES) 
             if len(lines) >= limit:
                 lines.append("… (tree truncated — use list_tree)")
                 return "\n".join(lines)
-            if p.is_file():
+            if p.is_file() and not is_own_record(p):
                 lines.append(f"  {lbl}:{p.relative_to(root).as_posix()} ({p.stat().st_size}B)")
     return "\n".join(lines)
 
@@ -145,10 +155,59 @@ def _deterministic_leads(kb: IntakeReport) -> str:
     """The seed leads: entry point, ranked entry candidates, net-call blocks, capability +
     runtime findings (incl. the catalog's per-runtime ``investigation_hints``)."""
     parts: list[str] = []
+    # Cluster mode: the scope gate recorded host+path-pattern clusters → judge once per cluster
+    # (projection carries the verdict onto the members only in this mode).
+    clustered = any(f.detail.get("signal") == "network-clusters" for f in kb.findings)
     if kb.entry_point is not None:
         parts.append(
             f"Entry point ({kb.entry_point.authority.value}): {kb.entry_point.path} "
             f"[{kb.entry_point.kind}] — {kb.entry_point.evidence}"
+        )
+    # The entry_point tool's own UNDECIDED case (several stacks / classic applications, nothing on
+    # the disc picks one): its per-candidate facts are the judgement's evidence — hand them over.
+    for f in kb.findings:
+        if f.kind == "entry-candidates" and not entry_resolved(kb.entry_point):
+            parts.append(
+                f"ENTRY UNDECIDED by the bytes — {f.summary}. Judge the start from these "
+                f"per-candidate facts:\n{json.dumps(f.detail, ensure_ascii=False)[:6000]}"
+            )
+    # The publisher's own Read Me / manual: how to start the work, what it needs, who made it.
+    if docs := shipped_documentation(kb, excerpt_chars=3000):
+        parts.append(
+            "SHIPPED DOCUMENTATION (publisher authority — a period primary source). Use it as "
+            "evidence and cite the document; do NOT ask the researcher what it already states; "
+            "where it contradicts the bytes, record the conflict instead of choosing silently. "
+            "If it says NO documentation was found, do not ask whether a Read Me or manual "
+            "shipped — the search is stated; only a passed-over file listed there may overrule it:\n"
+            + "\n".join(docs)
+        )
+    # Who made the work, what it is called, when: the carrier's own strings (volume name, credits
+    # text, (c) lines, owner stamps, metadata) — leads for ``research_identity``, not conclusions.
+    if ids := identity_facts(kb):
+        ask_after = (
+            "look the strongest clues up with research_identity and cite what it returns as an "
+            "external source with your confidence"
+            if kb.identity_research.enabled
+            else "answer from these clues, citing them"
+        )
+        parts.append(
+            "IDENTITY CLUES (strings on the carrier with their source member — a bundled player's "
+            "credits sit beside the work's; judge which name the artwork). Before asking the "
+            f"researcher what the work is, who made it or when, {ask_after}:\n" + "\n".join(ids)
+        )
+    # The classic-Mac Finder layer (icon positions, custom icons, window rects) — on some discs the
+    # Finder state IS the work's surface; the extracted structure goes to the judge, not a verdict.
+    layouts = [f for f in kb.findings if f.kind == "finder-layout"]
+    if layouts:
+        parts.append(
+            "FINDER LAYER (classic-Mac Finder metadata, extracted — judge whether the layout is "
+            "authored content):\n"
+            + "\n".join(f"- {f.summary}" for f in layouts)
+            + "\nVolume detail: "
+            + json.dumps(
+                [f.detail for f in layouts if f.detail.get("scope") == "volume"],
+                ensure_ascii=False,
+            )[:9000]
         )
     if kb.run_graph is not None and kb.run_graph.nodes:
         cands = score_entry_candidates(kb.run_graph)
@@ -182,6 +241,17 @@ def _deterministic_leads(kb: IntakeReport) -> str:
             and not an.id.startswith("__")
             and not (kb.network_scope_required and an.detail.get("actionable") == "external-link")
         ]
+        # Cluster mode: ONE external-link per host+path-pattern cluster (the graph cap stamped
+        # ``cluster``) — the verdict on the representative covers the rest.
+        seen_clusters: set[object] = set()
+        kept = []
+        for an in actionable:
+            c = an.detail.get("cluster") if an.detail.get("actionable") == "external-link" else None
+            if c is not None and clustered and c in seen_clusters:
+                continue
+            seen_clusters.add(c)
+            kept.append(an)
+        actionable = kept
         if actionable:
             arows: list[str] = []
             for an in actionable[:_MAX_INDICATOR_LINES]:
@@ -193,8 +263,14 @@ def _deterministic_leads(kb: IntakeReport) -> str:
                 )
                 ref = f" from {d['referrer']}" if d.get("referrer") else ""
                 site = f" @ {str(d['call_site'])[:120]}" if d.get("call_site") else ""
+                cl = (
+                    f" [stands for cluster {d['cluster']} of {d.get('cluster_size')}]"
+                    if d.get("cluster")
+                    else ""
+                )
                 arows.append(
-                    f"- {an.id} [{tags}] source_in_bundle={bool(d.get('source_in_bundle'))}{ref}{site}"
+                    f"- {an.id} [{tags}]{cl} source_in_bundle={bool(d.get('source_in_bundle'))}"
+                    f"{ref}{site}"
                 )
             parts.append(
                 "ACTIONABLE UNKNOWNS — thing(s) that DO something / reach out: a form-submit, a backend "
@@ -215,22 +291,77 @@ def _deterministic_leads(kb: IntakeReport) -> str:
     if kb.network_scope_required:
         n = len(kb.layers.network.endpoints)
         scope = ""
+        reps: list[object] = []
         for f in kb.findings:
-            if f.detail.get("signal") == "network-scope" and f.detail.get("researcher_scope"):
-                scope = f"\nRESEARCHER SCOPE: {f.detail['researcher_scope']}\nPursue ONLY these."
+            if f.detail.get("signal") == "network-scope":
+                c = f.detail.get("endpoint_count")
+                n = c if isinstance(c, int) else n  # the FETCHED endpoints the gate counted
+                r = f.detail.get("representatives")
+                reps = r if isinstance(r, list) else []
+                if f.detail.get("researcher_scope"):
+                    scope = (
+                        f"\nRESEARCHER SCOPE: {f.detail['researcher_scope']}\nPursue ONLY these."
+                    )
                 break
-        if kb.network_scoped and scope:
+        if scope and scope_decided(kb):  # a reply saying "unknown" scopes nothing
             parts.append(f"NETWORK SCOPE — {n} endpoint(s); the researcher has scoped them.{scope}")
         else:
-            parts.append(
-                f"‼ NETWORK SCOPE — {n} distinct endpoint(s): TOO MANY to auto-judge. They are already "
-                "recorded in the network layer for the researcher. Do NOT try to judge them all and do "
-                "NOT call resolve_archive on them — the researcher decides which are artwork-essential. "
-                "Note this as an open item and move on to the rest of the work."
+            # Undecided (no reply, or "unknown — answer from the contents"): the scope question is
+            # still open, but the analyst must not skip the network — it reviews ONE address per
+            # host+path cluster (bounded), and its verdict stands for the cluster.
+            # a later session lists only the ones still without a recorded verdict
+            pending = set(unrecorded_representatives(kb))
+            rows = "\n".join(
+                f"- {d.get('url')} [cluster {d.get('template')}, {d.get('count')} address(es)]"
+                for d in reps
+                if isinstance(d, dict) and d.get("url") in pending
             )
+            if len(pending) < len(reps):
+                rows += f"\n({len(reps) - len(pending)} already handled — their verdicts stand)"
+            parts.append(
+                f"‼ NETWORK SCOPE — {n} distinct fetched endpoint(s): too many to judge one by one, "
+                "and the researcher has not decided which matter. All stay recorded in the network "
+                "layer. Review this BOUNDED REPRESENTATIVE SET instead — one address per host+path "
+                "cluster: read the code that uses it (grep_sources / read_slice), decide what it is "
+                "(the work's own backend, content the work fetches, a page address handed to a "
+                "server-side script, a plug-in install source, an incidental link) and "
+                "record_endpoint it; the verdict stands for its cluster. Do NOT call resolve_archive "
+                "on them. One you cannot judge: record_endpoint it with origin=unknown (it then counts as "
+                "undetermined) — an address without a recorded verdict stays open."
+                + (f"\n{rows}" if rows else "")
+            )
+    # Pattern clusters (the gate let many URLs through because they reduce to few host+path templates):
+    # judge per CLUSTER, so a grid of N coordinate pages is one verdict, not N.
+    for f in kb.findings:
+        clusters = f.detail.get("clusters")
+        if f.detail.get("signal") == "network-clusters" and isinstance(clusters, list):
+            rows = "\n".join(
+                f"- {c.get('template')} — {c.get('count')} endpoint(s), e.g. "
+                + "; ".join(map(str, c.get("examples") or []))
+                for c in clusters[:_MAX_INDICATOR_LINES]
+                if isinstance(c, dict)
+            )
+            parts.append(
+                f"NETWORK ENDPOINT CLUSTERS — {f.summary}. Judge each CLUSTER once from a "
+                "representative (record_endpoint on one example); the verdict covers its members:\n"
+                + rows
+            )
+            break
     # MANDATORY network-endpoint review (conservation MUST): ONE line per DISTINCT network indicator
     # — the matched literal is IN the prompt (the agent sees every URL/net-op, incl. .dir seed URLs,
     # and read_slices ``source`` only for surrounding code). A missed endpoint = an unrestorable work.
+    # A line whose every address is only MENTIONED (``network_use``: no fetching call resolved) and
+    # that shows no net-op is TAGGED, not dropped: ``mentioned`` holds a doc's usage example AND an
+    # unresolved binary seed URL alike, so the analyst gives a verdict only on finding the call.
+    from autopsy.readers.net_probe import NET_CALL_PATTERNS
+
+    net_ops = [p for ps in NET_CALL_PATTERNS.values() for p in ps]
+    mentioned = set(kb.layers.network.network_use.mentioned)
+
+    def _named_only(line: str) -> bool:
+        hosts = {endpoint_host(u) for u in _URL_RE.findall(line)}
+        return bool(hosts) and hosts <= mentioned and not any(p.search(line) for p in net_ops)
+
     for f in kb.findings:
         if kb.network_scope_required:
             break  # scoping gate active — the per-indicator mandate is replaced by the message above
@@ -238,15 +369,29 @@ def _deterministic_leads(kb: IntakeReport) -> str:
         lines = f.detail.get("indicator_lines")
         if not (mandate and isinstance(lines, list) and lines):
             continue
+        note = ""
+        if clustered:  # one row per URL pattern; lines without a URL (net-ops) all stay
+            shown, seen_tpl = [], set[str]()
+            for r in lines:
+                tpls = {endpoint_template(u) for u in _URL_RE.findall(str(r.get("line", "")))}
+                if not tpls or tpls - seen_tpl:  # keep a line that names any unseen pattern
+                    shown.append(r)
+                    seen_tpl |= tpls
+            note = f" ({len(lines) - len(shown)} more on an already-shown URL pattern: one verdict per cluster)"
+            lines = shown
         rows = "\n".join(
             f"  {r.get('source', '?')} @{r.get('offset', '?')}: {str(r.get('line', ''))[:_MAX_LEAD_BLOCK_CHARS]}"
+            + (_NAMED_ONLY if _named_only(str(r.get("line", ""))) else "")
             for r in lines[:_MAX_INDICATOR_LINES]
         )
         total = f.detail.get("indicator_total", "?")
         parts.append(
-            f"‼ MANDATORY NETWORK REVIEW — {total} indicator site(s) → {len(lines)} distinct:\n"
+            f"‼ MANDATORY NETWORK REVIEW — {total} indicator site(s) → {len(lines)} distinct{note}:\n"
             f"{mandate}\nEvery distinct network indicator (JUDGE each; read_slice <source> for code):\n"
-            f"{rows}"
+            f"{rows}\nIf the review yields NO address (it is typed by the visitor, built at run time, "
+            "or the sites are not network use), say so: note_finding(kind='endpoint', summary=<what "
+            "the network code does and why no address is recorded>). A review with neither an "
+            "endpoint nor that statement leaves the analysis partial."
         )
     caps = [
         f"- {f.summary}"

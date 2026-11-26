@@ -20,8 +20,9 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from autopsy.domain.media_payload import media_container_of
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
-from autopsy.domain.url_hygiene import clean_host, clean_url
+from autopsy.domain.url_hygiene import HOST_RE, clean_host, clean_url
 from autopsy.static.registry import register_tool
 
 #: Minimum run length for a "string" (classic ``strings`` default).
@@ -34,11 +35,6 @@ _PRINTABLE = re.compile(rb"[\x20-\x7e]{%d,}" % _MIN_RUN)
 # URLs (any scheme) — the strongest network-dependency signal.
 _URL_RE = re.compile(r"\b[a-z][a-z0-9+.\-]*://[^\s\"'<>)\]]+", re.IGNORECASE)
 # Bare hostnames / domains (no scheme) — weaker dead-backend candidates.
-_HOST_RE = re.compile(
-    r"\b(?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+"
-    r"(?:com|net|org|edu|gov|io|de|info|biz|tv|fm|co|me|app|xyz)\b",
-    re.IGNORECASE,
-)
 # Absolute file paths (Windows drive or POSIX) — portability hints. Whitespace-delimited like
 # classic ``strings`` recon: a path with internal spaces is inherently ambiguous to delimit from
 # surrounding prose, so we stop at whitespace (under-capture beats swallowing the whole line).
@@ -73,6 +69,8 @@ def scan_strings(target: str, context: IntakeReport) -> list[Finding]:
     URLs + hostnames become NETWORK-layer dead-backend candidates; paths + versions become
     GUEST-layer hints. Pure Python — no ``strings`` binary needed, so it never degrades.
     """
+    if media_container_of(target):
+        return []  # media payload: chance bytes, not strings (see domain.media_payload)
     try:
         data = Path(target).read_bytes()[:_MAX_BYTES]
     except (OSError, ValueError):
@@ -81,6 +79,7 @@ def scan_strings(target: str, context: IntakeReport) -> list[Finding]:
     blob = "\n".join(_extract_strings(data))
     if not blob:
         return []
+    binary = b"\x00" in data[:8192]  # byte noise: bare hosts get clean_host's binary checks
 
     # URL hygiene (FIX 3): strip stray leading bytes, validate scheme+authority, drop version
     # tokens / placeholders / garbage — while keeping real endpoints verbatim.
@@ -89,8 +88,8 @@ def scan_strings(target: str, context: IntakeReport) -> list[Finding]:
     hosts = _dedup(
         [
             h
-            for raw in _HOST_RE.findall(blob)
-            if (h := clean_host(raw)) is not None and not any(h in u for u in urls)
+            for raw in HOST_RE.findall(blob)
+            if (h := clean_host(raw, binary=binary)) is not None and not any(h in u for u in urls)
         ]
     )
     paths = _dedup(_PATH_RE.findall(blob))

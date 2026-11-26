@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+from collections.abc import Callable
 from typing import Any
 
 from autopsy.domain.behavior_map import (
@@ -247,20 +248,35 @@ def _short_cluster_label(path: str) -> str:
 _ENDPOINT_CLUSTER = "external endpoints"
 
 
-def _select_run_nodes(graph: RunGraph) -> tuple[list[GraphNode], bool, int]:
+def _select_run_nodes(
+    graph: RunGraph, max_nodes: int | None = _MAX_NODES
+) -> tuple[list[GraphNode], bool, int]:
     """The nodes to draw (real ones, capped). Returns (nodes, truncated, total).
 
-    Over :data:`_MAX_NODES` we keep important nodes + their immediate neighbours only."""
+    ``max_nodes=None`` draws everything — the PDF's full-graph page (the cap is for the inline
+    picture only).
+
+    Over :data:`_MAX_NODES` we keep important nodes + their immediate neighbours only, and never
+    more than :data:`_MAX_NODES` of them (highest-ranked important first): a classic-Mac disc marks
+    every referenced movie/sound important, and an unbounded "important" set drew ~1,100 nodes."""
     real = [n for n in graph.nodes if not n.id.startswith("__")]
     total = len(real)
-    if total <= _MAX_NODES:
+    if max_nodes is None or total <= max_nodes:
         return real, False, total
-    keep: set[str] = {n.id for n in real if n.important}
+    # the entry first: the picture must show where execution starts
+    important = sorted(
+        (n for n in real if n.important),
+        key=lambda n: (n.role is not NodeRole.ENTRY, -n.rank, n.id),
+    )
+    keep: set[str] = {n.id for n in important[:max_nodes]}
+    real_ids = {n.id for n in real}
     for e in graph.edges:
-        if e.src in keep or e.dst in keep:
-            keep.add(e.src)
-            keep.add(e.dst)
-    kept = [n for n in real if n.id in keep and not n.id.startswith("__")]
+        if len(keep) >= max_nodes:
+            break
+        for a, b in ((e.src, e.dst), (e.dst, e.src)):
+            if a in keep and b in real_ids and len(keep) < max_nodes:
+                keep.add(b)
+    kept = [n for n in real if n.id in keep]
     return kept, True, total
 
 
@@ -349,13 +365,18 @@ def _collapse_run_leaves(
     return display_of, groups
 
 
-def run_graph_dot(graph: RunGraph) -> str:
+def run_graph_dot(
+    graph: RunGraph, *, max_nodes: int | None = _MAX_NODES, collapse_leaves: bool = True
+) -> str:
     """Render the RunGraph as Graphviz DOT (server-side-laid-out replacement for the mermaid source).
 
     Role -> shape/fill, relation -> edge colour/style, labels are basenames (no repeated relation
     text). Above :data:`_CLUSTER_THRESHOLD` nodes are grouped into per-directory clusters, external
-    endpoints into one cluster, and high-fan-out sink leaves collapse into "N data files" stacks."""
-    nodes, truncated, total = _select_run_nodes(graph)
+    endpoints into one cluster, and high-fan-out sink leaves collapse into "N data files" stacks.
+    ``max_nodes=None`` lifts the inline-picture cap (the PDF's full-graph page);
+    ``collapse_leaves=False`` draws every file (the PDF's per-folder part pages — there the stack
+    would hide exactly the files the part exists to show)."""
+    nodes, truncated, total = _select_run_nodes(graph, max_nodes)
     ids = {n.id for n in nodes}
     edges = [(e.src, e.dst, e.relation) for e in graph.edges if e.src in ids and e.dst in ids]
     lines = _graph_header("LR")
@@ -375,7 +396,9 @@ def run_graph_dot(graph: RunGraph) -> str:
     cluster = len(logical) > _CLUSTER_THRESHOLD
     edges_folded = [(fold_of.get(s, s), fold_of.get(d, d), r) for s, d, r in edges]
     leaf_of, groups = (
-        _collapse_run_leaves(logical, edges_folded, skip=set(fold_groups)) if cluster else ({}, {})
+        _collapse_run_leaves(logical, edges_folded, skip=set(fold_groups))
+        if cluster and collapse_leaves
+        else ({}, {})
     )
 
     def _display(x: str) -> str:
@@ -645,9 +668,11 @@ def _legend_html(node_items: list[tuple[str, str]], edge_items: list[tuple[str, 
     )
 
 
-def run_graph_legend_html(graph: RunGraph) -> str:
+def run_graph_legend_html(
+    graph: RunGraph, *, max_nodes: int | None = _MAX_NODES, collapse_leaves: bool = True
+) -> str:
     """The visual legend for the run graph — only the roles/relations actually drawn."""
-    nodes, _t, _tot = _select_run_nodes(graph)
+    nodes, _t, _tot = _select_run_nodes(graph, max_nodes)
     ids = {n.id for n in nodes}
     edges = [(e.src, e.dst, e.relation) for e in graph.edges if e.src in ids and e.dst in ids]
     # Mirror run_graph_dot: fold identical copies, then collapse leaves on the logical set.
@@ -656,7 +681,9 @@ def run_graph_legend_html(graph: RunGraph) -> str:
     cluster = len(logical) > _CLUSTER_THRESHOLD
     edges_folded = [(fold_of.get(s, s), fold_of.get(d, d), r) for s, d, r in edges]
     leaf_of, groups = (
-        _collapse_run_leaves(logical, edges_folded, skip=set(fold_groups)) if cluster else ({}, {})
+        _collapse_run_leaves(logical, edges_folded, skip=set(fold_groups))
+        if cluster and collapse_leaves
+        else ({}, {})
     )
     roles: list[NodeRole] = []
     for n in logical:
@@ -734,7 +761,11 @@ def _causal_basename(ref: str) -> str:
 
 
 def causal_graph_dot(
-    findings: list[Any], *, cap: int = 140, member_index: MemberIndex | None = None
+    findings: list[Any],
+    *,
+    cap: int = 140,
+    member_index: MemberIndex | None = None,
+    offset: int = 0,
 ) -> str:
     """The INVOCATION-CAUSALITY graph: each edge is a static seam-path — the file it lives in
     --[trigger · how]--> the seam. Built from the generic seam-causal findings.
@@ -743,7 +774,8 @@ def causal_graph_dot(
     ``index.php --includes--> admin.php`` connects to ``admin.php``'s own outgoing paths (before this
     each file got a separate invoker node and seam-target node → disconnected islands). Only URL hosts
     are their own endpoint node. Aggregated + capped so a busy work stays legible (cap noted in the
-    caption, never silent)."""
+    caption, never silent). ``offset`` skips the first seam-paths of that ranking — the PDF draws a
+    busy work as consecutive ``cap``-sized parts."""
     rows = [
         (f, f.detail)
         for f in findings
@@ -762,7 +794,7 @@ def causal_graph_dot(
     # busy work routes through — config.php, a shared backend). Drawing the "first N" instead fragments
     # a connected work; nodes are derived only from the edges actually drawn (no orphans).
     # Node IDENTITY is canonical: a file resolves through the shared MemberIndex (so two DIFFERENT
-    # files that share a basename — DISCODER.jar in six version dirs — stay distinct, not one false
+    # files that share a basename — one work's jar in six version dirs — stay distinct, not one false
     # node), a host through the shared endpoint_host (so it matches the viewer's endpoint node). The
     # DISPLAYED label stays the short basename. Without an index we fall back to basename identity
     # (the historical behaviour), so callers that have no run-graph are unchanged.
@@ -821,7 +853,7 @@ def causal_graph_dot(
     edges: list[tuple[str, str, str]] = []
     files: set[str] = set()
     endpoints: set[str] = set()
-    for src_name, dst_name, dst_is_host, label, _isff in cand[:cap]:
+    for src_name, dst_name, dst_is_host, label, _isff in cand[offset : offset + cap]:
         src_id = "f_" + _dot_id(src_name)
         dst_id = ("ep_" + _dot_id(dst_name)) if dst_is_host else ("f_" + _dot_id(dst_name))
         edges.append((src_id, dst_id, label))
@@ -845,6 +877,58 @@ def causal_graph_dot(
     return "\n".join(lines)
 
 
+def graph_parts(
+    node_ids: list[str],
+    edges: list[tuple[str, str]],
+    *,
+    limit: int = _MAX_NODES,
+    key: Callable[[str], str] | None = None,
+) -> list[list[str]]:
+    """Split a graph too big to read on one page into parts of at most ``limit`` nodes each.
+
+    With ``key`` (e.g. a member's folder) nodes are grouped by it — siblings stay together and
+    consecutive small groups share a part. Without it the split follows connectivity: each
+    connected component in breadth-first order from its best-connected node, so neighbours land on
+    the same part. A group/component bigger than ``limit`` is cut into ``limit``-sized runs. Every
+    node is in exactly one part; nothing is dropped."""
+    seqs: list[list[str]] = []
+    if key is not None:
+        groups: dict[str, list[str]] = {}
+        for n in sorted(node_ids):
+            groups.setdefault(key(n), []).append(n)
+        seqs = [groups[k] for k in sorted(groups)]
+    else:
+        adj: dict[str, list[str]] = {n: [] for n in node_ids}
+        for a, b in edges:
+            if a != b and a in adj and b in adj:
+                adj[a].append(b)
+                adj[b].append(a)
+        seen: set[str] = set()
+        for start in sorted(node_ids, key=lambda n: (-len(adj[n]), n)):
+            if start in seen:
+                continue
+            seen.add(start)
+            order = [start]
+            for cur in order:  # grows while iterating = BFS
+                for m in adj[cur]:
+                    if m not in seen:
+                        seen.add(m)
+                        order.append(m)
+            seqs.append(order)
+    parts: list[list[str]] = []
+    cur_part: list[str] = []
+    for seq in seqs:
+        for i in range(0, len(seq), limit):
+            chunk = seq[i : i + limit]
+            if cur_part and len(cur_part) + len(chunk) > limit:
+                parts.append(cur_part)
+                cur_part = []
+            cur_part.extend(chunk)
+    if cur_part:
+        parts.append(cur_part)
+    return parts
+
+
 def causal_edge_count(findings: list[Any]) -> int:
     """Distinct seam-paths lifted (for the report caption + the cap note)."""
     seen = {
@@ -862,6 +946,7 @@ __all__ = [
     "causal_edge_count",
     "causal_graph_dot",
     "folded_copies",
+    "graph_parts",
     "run_graph_dot",
     "run_graph_legend_html",
 ]

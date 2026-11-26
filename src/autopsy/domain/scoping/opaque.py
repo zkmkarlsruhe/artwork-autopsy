@@ -22,6 +22,8 @@ Pure + stdlib-only (lives in ``domain/``): a function of the member-path list, t
 
 from __future__ import annotations
 
+import posixpath
+import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
@@ -200,7 +202,7 @@ _RUNTIME_FINGERPRINTS: tuple[str, ...] = (
 #: artwork), never the work itself. Auto-opaque so the entry-point resolver never elects a stub inside
 #: it — the wrapped-director fix: entry resolved to ``SWDNLD.EXE`` in a bundled ``Shockwave_Installer_Full…exe.unpacked``
 #: while the real artwork (``Wrapper.app`` / ``Projector.exe``) sat beside it. The bundle WRAPPER is still
-#: exempt (a work delivered AS a single self-installing ``.exe`` is not dropped — see ``bundle_root``).
+#: exempt (a work delivered AS a single self-installing ``.exe`` is not dropped — see ``wrappers``).
 _INSTALLER_UNPACK_SUFFIXES: tuple[str, ...] = (".exe.unpacked", ".msi.unpacked")
 
 #: SEGMENTS that mark an AMBIGUOUS archived-content tree (a net-artwork's mirror could BE the work →
@@ -244,6 +246,14 @@ _ARTWORK_SOURCE_EXTS: frozenset[str] = frozenset(
     }
 )
 _ARTWORK_SOURCE_MIN_FILES: int = 5
+#: AUTHORED DOCUMENTS by extension — a Director movie/cast, a Flash movie, a HyperStudio stack: the
+#: work's own decompilable content, never a vendored dependency's. Counted with the source above, so
+#: a dense dir holding the work's movies is not offered for collapse either (a Director disc keeps
+#: every movie the projector navigates to in one content folder). Extension-less Mac documents are
+#: caught by content in the scoping phase's veto (``domain.phases.scope``).
+AUTHORED_DOC_EXTS: frozenset[str] = frozenset(
+    {".dir", ".dxr", ".dcr", ".cst", ".cxt", ".cct", ".swf", ".stk"}
+)
 
 
 @dataclass(frozen=True)
@@ -260,6 +270,78 @@ class OpaqueSubtree:
     member_count: int
     reason: str
     auto: bool
+
+
+#: Opaque kinds that are the WORK's own delivery, not a third-party runtime: an installer that
+#: installs the work's own program, and the files a classic-Mac disc ships for the guest's System
+#: Folder ("To Your System Folder"). Collapsed like any opaque subtree, never "Install runtime".
+WORK_INSTALLER = "work-installer"
+SYSTEM_ADDITIONS = "system-additions"
+WORK_PROVIDED_KINDS = frozenset({WORK_INSTALLER, SYSTEM_ADDITIONS})
+
+#: Program members whose name, found both inside an installer and outside it, show the installer
+#: installs the work's own program (a screen saver, an application).
+_PROGRAM_EXTS = frozenset({".exe", ".scr", ".dll", ".ocx", ".cpl", ".app", ".saver"})
+
+
+def _name_key(name: str) -> str:
+    """A file name as an installer stores it: case, separators and an extraction's ``_1`` suffix
+    differ (``Some_Saver.scr_1`` vs ``Some Saver.scr``)."""
+    return re.sub(r"[^a-z0-9.]", "", re.sub(r"_\d+$", "", name.lower()))
+
+
+def shared_programs(inside: list[str], outside: list[str]) -> list[str]:
+    """Programs among ``inside`` (an installer's members) that the work also ships among
+    ``outside`` under the same name, sorted."""
+    names = {
+        _name_key(PurePosixPath(m).name)
+        for m in outside
+        if PurePosixPath(m).suffix.lower() in _PROGRAM_EXTS
+    }
+    return sorted(
+        m
+        for m in inside
+        if _name_key(PurePosixPath(m).name) in names
+        and PurePosixPath(re.sub(r"_\d+$", "", m)).suffix.lower() in _PROGRAM_EXTS
+    )
+
+
+def work_installer_programs(root: str, members: list[str]) -> list[str]:
+    """Programs inside the installer subtree ``root`` that the work also ships outside it (same
+    name); ``[]`` when the installer brings only programs of its own."""
+    pre = root.rstrip("/") + "/"
+    return shared_programs(
+        [m for m in members if m.startswith(pre)], [m for m in members if not m.startswith(pre)]
+    )
+
+
+def subtree_items(root: str, members: list[str]) -> list[str]:
+    """The top-level item names under ``root`` (AppleDouble sidecars and the folder ``Icon`` file
+    left out), sorted."""
+    pre = root.rstrip("/") + "/"
+    names = {m[len(pre) :].split("/", 1)[0] for m in members if m.startswith(pre)}
+    return sorted(
+        n for n in names if not n.startswith("._") and n.strip() not in ("Icon", "Icon\r")
+    )
+
+
+def work_provided_kind(root: str, members: list[str]) -> str | None:
+    """:data:`WORK_INSTALLER` / :data:`SYSTEM_ADDITIONS` when the opaque subtree ``root`` is the
+    work's own delivery, else ``None``.
+
+    A folder named for the System Folder ("To Your System Folder", "Add to System Folder") that is
+    not itself a System Folder (no ``System`` + ``Finder``) holds what the disc asks the visitor to
+    copy into the guest's System Folder: system additions the work ships. An installer subtree that
+    contains a program the work also ships outside it installs the work itself."""
+    name = PurePosixPath(root).name.strip().lower()
+    pre = root.rstrip("/") + "/"
+    if "system folder" in name:
+        inside = {PurePosixPath(m[len(pre) :]).as_posix() for m in members if m.startswith(pre)}
+        if not {"System", "Finder"} <= inside:
+            return SYSTEM_ADDITIONS
+    if name.endswith(_INSTALLER_UNPACK_SUFFIXES) and work_installer_programs(root, members):
+        return WORK_INSTALLER
+    return None
 
 
 def _members_under(root: str, members: list[str]) -> int:
@@ -282,7 +364,8 @@ def _collapse(roots: dict[str, tuple[str, bool]]) -> dict[str, tuple[str, bool]]
 
 def _artwork_source_count(root: str, members: list[str]) -> int:
     """Members under ``root`` that are the artwork's OWN analyzable source (a language the
-    code-semantics probe parses), excluding generated/minified files. Presence of real source is the
+    code-semantics probe parses) or an authored document (``AUTHORED_DOC_EXTS``), excluding
+    generated/minified files. Presence of real source is the
     'code, not a lib' signal — an absolute count (not a fraction) so a code backend diluted by cached
     scraped assets/logs still reads as code."""
     pre = root + "/"
@@ -292,7 +375,9 @@ def _artwork_source_count(root: str, members: list[str]) -> int:
             continue
         if m.lower().endswith(_GENERATED_SUFFIXES):
             continue
-        if PurePosixPath(m).suffix.lower() in _ARTWORK_SOURCE_EXTS:
+        if PurePosixPath(m).name.startswith("._"):
+            continue  # an AppleDouble sidecar carries its data fork's name, not the content
+        if PurePosixPath(m).suffix.lower() in _ARTWORK_SOURCE_EXTS | AUTHORED_DOC_EXTS:
             n += 1
     return n
 
@@ -307,11 +392,6 @@ def detect_opaque_subtrees(members: list[str], *, total: int | None = None) -> l
     if total == 0:
         return []
     member_set = set(members)
-    # The bundle WRAPPER (the sole top-level dir every member sits under) is never collapsed wholesale
-    # — that would exclude the artwork too; a runtime-bearing wrapper is scoped via its child instead.
-    tops = {m.split("/", 1)[0] for m in members}
-    bundle_root = next(iter(tops)) if len(tops) == 1 else ""
-
     # Every ANCESTOR directory of every member (a fingerprint / dense tree can sit any level up).
     all_dirs: set[str] = set()
     for m in members:
@@ -319,6 +399,17 @@ def detect_opaque_subtrees(members: list[str], *, total: int | None = None) -> l
             s = str(parent)
             if s != ".":
                 all_dirs.add(s)
+
+    # The bundle WRAPPERS — every directory that holds ALL of the work (a zip's sole top folder, a
+    # submitted disc image's ``X.iso.unpacked/`` and the volume folder inside it) — are never
+    # collapsed for being dense or holding a runtime somewhere inside: that would exclude the artwork
+    # itself. A runtime inside them is scoped via its own child dir instead. The container file sitting beside its own ``X.unpacked`` extraction
+    # does not count against "all": it IS the work, extracted.
+    content = [m for m in members if f"{m}.unpacked" not in all_dirs] or members
+    common = posixpath.commonpath(content) if all("/" in m for m in content) else ""
+    if common in member_set:  # a single member: its folder, not the file itself
+        common = posixpath.dirname(common)
+    wrappers = {common, *(str(p) for p in PurePosixPath(common).parents)} - {"", "."}
 
     # 1. RUNTIME-EVIDENCE dirs — a marker SEGMENT (node_modules / MRJ / …) or a JRE fingerprint;
     #    plus INSTALLER dirs — the unpacker's ``*.exe.unpacked`` extraction of a self-extracting
@@ -345,10 +436,9 @@ def detect_opaque_subtrees(members: list[str], *, total: int | None = None) -> l
     # 2. assemble candidate roots: kind + auto. An unpacked-installer root is auto-opaque UNLESS it is
     #    the sole bundle wrapper (a work delivered AS one self-installing .exe must not be dropped).
     roots: dict[str, tuple[str, bool]] = {}
-    for d in installer_dirs:
-        if d != bundle_root:
-            roots[d] = ("installer", True)
-    for d in runtime_dirs:
+    for d in installer_dirs - wrappers:
+        roots[d] = ("installer", True)
+    for d in runtime_dirs:  # a NAMED runtime dir collapses even when it is all there is
         roots.setdefault(d, ("vendored-runtime", True))
     for d in archive_dirs:
         roots.setdefault(d, ("web-archive", False))
@@ -357,7 +447,7 @@ def detect_opaque_subtrees(members: list[str], *, total: int | None = None) -> l
     # (a web-archive) → flagged non-auto, left for a human. This is what catches ``MRJ Install``
     # (2513/2514 files, holds the MRJ runtime) without collapsing the whole outer work wrapper.
     for d in all_dirs:
-        if d == bundle_root or d in roots:
+        if d in wrappers or d in roots:
             continue
         count = _members_under(d, members)
         if count >= _DENSITY_MIN_FILES and count >= _DENSITY_FRAC * total:
@@ -371,12 +461,15 @@ def detect_opaque_subtrees(members: list[str], *, total: int | None = None) -> l
                 # judged the artwork's PHP backend "opaque" and collapsed it, STARVING code-semantics
                 # of the dispatcher/RFI/scrape (job-2690bf6326a8: 0 findings vs 173 on an identical
                 # bundle). Genuine vendored runtimes/installers are caught above by their markers.
+                # Same for a dense dir of the work's Director movies / stacks: the specialist
+                # collapsed a disc's content folder (every movie the projector navigates to).
                 continue
             else:
                 roots[d] = ("dense-subtree", False)
 
     out: list[OpaqueSubtree] = []
     for root, (kind, auto) in _collapse(roots).items():
+        kind = work_provided_kind(root, members) or kind
         count = _members_under(root, members)
         frac = count / total if total else 0.0
         label = PurePosixPath(root).name or root
@@ -468,6 +561,10 @@ class ScopeCandidate:
     total_members: int
     density: float
     samples: list[str]
+    #: Deterministic reference/authorship FACTS about the subtree (who references its members, how
+    #: much of the work's authored content it holds) — the specialist judges WITH them; a fact that
+    #: vetoes the collapse is applied by the scoping phase regardless of the verdict.
+    facts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -508,4 +605,51 @@ def build_candidates(members: list[str], *, total: int | None = None) -> list[Sc
                 samples=subtree_evidence(members, s.root),
             )
         )
+    return out
+
+
+#: Separators around a file REFERENCE inside an extracted string (a Lingo ``":Files:x.DIR"``, an HTML
+#: ``href="a/b.html"``). Path separators and spaces stay inside the piece: classic-Mac names carry
+#: spaces, and the path is what tells two same-named files apart.
+_REF_SPLIT = re.compile(r"[\x00-\x1f\"'`<>|=()\[\]{},;]+")
+_PATH_SEP = re.compile(r"[:/\\]+")
+
+
+def name_tokens(text: str) -> set[str]:
+    """Lower-cased file references in ``text``: ``parent/name`` when the reference carries a path
+    (its last two segments — a Mac volume name or ``..`` in front never resolves on the delivered
+    copy), else the bare ``name``."""
+    out = set()
+    for piece in _REF_SPLIT.split(text):
+        segs = [
+            s
+            for s in (x.strip().lower() for x in _PATH_SEP.split(piece))
+            if s not in ("", ".", "..")
+        ]
+        if segs and len(segs[-1]) >= 3:
+            out.add("/".join(segs[-2:]))
+    return out
+
+
+def referenced_members(root: str, members: list[str], tokens: set[str]) -> list[str]:
+    """Members under ``root`` that ``tokens`` (from :func:`name_tokens`) reference — by name or by
+    name without extension (Lingo's ``go to movie "x"``). A reference with a path must match the
+    member's parent folder too; a BARE name counts only when no member outside ``root`` carries it
+    (else it is not proof the reference points inside). AppleDouble sidecars are skipped."""
+    prefix = root + "/"
+
+    def keys(m: str) -> tuple[str, str, str]:
+        parts = m.lower().split("/")
+        return parts[-2] if len(parts) > 1 else "", parts[-1], posixpath.splitext(parts[-1])[0]
+
+    outside = {k for m in members if not m.startswith(prefix) for k in keys(m)[1:]}
+    out = []
+    for m in members:
+        if not m.startswith(prefix) or PurePosixPath(m).name.startswith("._"):
+            continue
+        parent, name, stem = keys(m)
+        by_path = f"{parent}/{name}" in tokens or f"{parent}/{stem}" in tokens
+        bare = name in tokens or (len(stem) >= 3 and stem in tokens)
+        if by_path or (bare and not {name, stem} & outside):
+            out.append(m)
     return out

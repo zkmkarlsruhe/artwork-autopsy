@@ -34,6 +34,8 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
+import posixpath
 import re
 import struct
 import zlib
@@ -47,6 +49,10 @@ from autopsy.domain.phases.causal import record_decompile_results
 from autopsy.readers import net_probe
 from autopsy.readers._analysis_root import analysis_root
 from autopsy.readers._sidecar_client import decompile, sidecar_availability
+from autopsy.readers.codesem import parse as P
+from autopsy.readers.codesem.lang.lingo import score_navigation
+from autopsy.readers.director_rifx import MovieScore, container_chunks, decode_text, read_movie
+from autopsy.static.tools.director_cast import embedded_movie_names
 from autopsy.textutil import decode_source, readable_text
 
 _log = logging.getLogger(__name__)
@@ -60,7 +66,7 @@ _NETLINGO_RE = re.compile(
 )
 
 
-def _normalize_decompiled_utf8(prays: Path) -> int:
+def _normalize_decompiled_utf8(prays: Path, codec: str | None = None) -> int:
     """Normalise the decompiled tree to UTF-8 — both NAMES and CONTENT — ONCE, at the ingestion
     boundary, before any reader touches it.
 
@@ -73,16 +79,25 @@ def _normalize_decompiled_utf8(prays: Path) -> int:
     on-disk names + content to real UTF-8 HERE means every reader sees valid UTF-8 — one seam instead
     of a recovery hack (or a lost string) in each.
 
+    ``codec`` is the movie's encoding when its platform fixes it (``director_rifx.text_codec``: a Mac
+    movie is Mac Roman unless its text is set in a non-Roman script's font). Guessing — the
+    ``utf-8 → cp932 → …`` ladder — is only for an unknown platform: on a Mac Roman movie it read the
+    ``…`` byte 0xC9 as the half-width katakana ``ﾉ``, so a marker ``About…`` no longer matched its label.
+
     Names: bottom-up (a dir renamed only after its children), collision-safe. Content: ``.ls``/``.lasm``
-    re-decoded (``utf-8 → cp932 → …``) and rewritten only when that changes the bytes (an already-UTF-8
-    or ASCII file is untouched). Never raises; a failure leaves that entry as-is (the prior behaviour).
-    Returns the count of entries changed."""
+    re-decoded and rewritten only when that changes the bytes (an already-UTF-8 or ASCII file is
+    untouched). Never raises; a failure leaves that entry as-is (the prior behaviour). Returns the
+    count of entries changed."""
     changed = 0
     # 1) NAMES — deepest first so a dir is renamed only after its children.
     for path in sorted(prays.rglob("*"), key=lambda p: len(p.parts), reverse=True):
         if not any("\ud800" <= c <= "\udfff" for c in path.name):
             continue
-        clean = readable_text(path.name)
+        clean = (
+            path.name.encode("utf-8", "surrogateescape").decode(codec, "replace")
+            if codec
+            else readable_text(path.name)
+        )
         if clean == path.name or any("\ud800" <= c <= "\udfff" for c in clean):
             continue  # unchanged, or still-surrogate (nothing decoded) — leave it
         target_path = path.with_name(clean)
@@ -99,7 +114,11 @@ def _normalize_decompiled_utf8(prays: Path) -> int:
             continue
         try:
             raw = path.read_bytes()
-            utf8 = decode_source(raw).encode("utf-8")
+            try:
+                text = raw.decode("utf-8")  # already UTF-8/ASCII (idempotent re-run)
+            except UnicodeDecodeError:
+                text = decode_text(raw, codec)
+            utf8 = text.encode("utf-8")
             if utf8 != raw:
                 path.write_bytes(utf8)
                 changed += 1
@@ -207,6 +226,10 @@ class DirectorDeepReader:
         """``(available?, reason)`` for the ProjectorRays side-car (the router's per-runtime map)."""
         return sidecar_availability(self._url)
 
+    def reanchor_reference(self, f: Finding, copy_target: str) -> Finding | None:
+        """See :func:`reanchor_reference` (the deep-read phase's per-copy re-resolution hook)."""
+        return reanchor_reference(f, copy_target)
+
     async def deep_read_binary(self, target: str, kb: IntakeReport) -> list[Finding]:
         avail, why = self.availability
         _log.info(
@@ -239,9 +262,21 @@ class DirectorDeepReader:
         except Exception as exc:
             _log.warning("director xtra scan failed for %s: %s", Path(target).name, exc)
             findings.append(_flag(target, f"xtra scan failed: {exc}"))
+        # Always-on, pure-Python: the SCORE (frame labels, tempo) + text-member data references —
+        # what ProjectorRays does not dump. The labels feed the Lingo marker-jump resolution below.
+        score: MovieScore | None = None
+        aliases: dict[str, str] = {}
+        try:
+            aliases = _carved_aliases(target, _bundle_root(target))
+            score = _read_score(target)
+            if score is not None:
+                findings += _score_findings(target, score, aliases)
+        except Exception as exc:
+            _log.warning("director score read failed for %s: %s", Path(target).name, exc)
+            findings.append(_flag(target, f"score read failed: {exc}"))
         if self.available:
             try:
-                findings += await self._sidecar_findings(target, run_mode)
+                findings += await self._sidecar_findings(target, run_mode, score, aliases)
             except Exception as exc:  # side-car unreachable — DEGRADE, never crash
                 _log.warning("director side-car unreachable for %s: %s", Path(target).name, exc)
                 findings.append(_flag(target, f"side-car unreachable: {exc}"))
@@ -264,7 +299,13 @@ class DirectorDeepReader:
         )
         return findings
 
-    async def _sidecar_findings(self, target: str, run_mode: str = "unknown") -> list[Finding]:
+    async def _sidecar_findings(
+        self,
+        target: str,
+        run_mode: str = "unknown",
+        score: MovieScore | None = None,
+        aliases: dict[str, str] | None = None,
+    ) -> list[Finding]:
         """ProjectorRays in the side-car → persisted Lingo tree → deterministic facts + Findings.
 
         POSTs the artifact bytes to the side-car (``_sidecar_client.decompile``), which runs
@@ -285,7 +326,7 @@ class DirectorDeepReader:
         version_line = _version_from_output(res.version)
         decompile_log = res.log
 
-        _normalize_decompiled_utf8(prays)
+        _normalize_decompiled_utf8(prays, score.text_codec if score is not None else None)
         inventory = _harvest_scripts(prays)
         casts = _harvest_mcsl_casts(prays)
         src = _read_lingo_source(prays)
@@ -298,6 +339,7 @@ class DirectorDeepReader:
             findings.append(_script_inventory_finding(target, inventory, casts))
         findings += _external_cast_findings(target, casts)
         findings += _lingo_source_to_findings(target, src)
+        findings += _lingo_navigation_findings(target, prays, score, aliases)
         # The recovered Lingo's BEHAVIOURS (net/score navigation, interaction, external, media) + causal
         # ENDPOINTS are lifted centrally by the pipeline's ``_causal_phase`` over the persisted ``.ls``
         # (``detail['outdir']`` below), AFTER all decompilers finish — one query-first codesem pass for
@@ -346,7 +388,7 @@ def _rifx_chunkmap_findings(target: str) -> list[Finding]:
         chunks = _afterburner_chunks(full)
         if chunks:
             hist: dict[str, int] = {}
-            for tag, _ in chunks:
+            for tag, _, _ in chunks:
                 hist[tag.strip() or "?"] = hist.get(tag.strip() or "?", 0) + 1
             return [
                 Finding(
@@ -434,8 +476,8 @@ def _fourcc(data: bytes, pos: int, big_endian: bool) -> str:
     return cc.decode("latin-1", "replace")
 
 
-def _afterburner_chunks(data: bytes) -> list[tuple[str, bytes]] | None:
-    """Parse the Afterburner map (Fver → Fcdr → ABMP → FGEI) → ``[(tag, chunk bytes), …]``.
+def _afterburner_chunks(data: bytes) -> list[tuple[str, int, bytes]] | None:
+    """Parse the Afterburner map (Fver → Fcdr → ABMP → FGEI) → ``[(tag, resource id, bytes), …]``.
 
     The PRECISE resource map of an afterburned movie (mirrors ProjectorRays
     ``DirectorFile::readAfterburnerMap``): the zlib-compressed ABMP lists every resource
@@ -485,7 +527,8 @@ def _afterburner_chunks(data: bytes) -> list[tuple[str, bytes]] | None:
         _, pos = _read_varint(data, abmp_end + 4)  # FGEI unk1
         ils_body = pos
 
-        chunks: list[tuple[str, bytes]] = []
+        chunks: list[tuple[str, int, bytes]] = []
+        in_ils: set[int] = set()
         total = 0
         ils = entries.get(2)
         if ils is not None:  # the ILS holds the small chunks back-to-back, one zlib stream
@@ -500,17 +543,18 @@ def _afterburner_chunks(data: bytes) -> list[tuple[str, bytes]] | None:
                 if info is None:
                     break
                 tag, _, comp_size, _ = info
-                chunks.append((tag, blob[bpos : bpos + comp_size]))
+                chunks.append((tag, res_id, blob[bpos : bpos + comp_size]))
+                in_ils.add(res_id)
                 total += comp_size
                 bpos += comp_size
         for res_id, (tag, offset, comp_size, _uncomp_size) in entries.items():
-            if res_id == 2 or comp_size == 0 or total >= _AFTERBURN_MAX_OUT:
+            if res_id == 2 or res_id in in_ils or comp_size == 0 or total >= _AFTERBURN_MAX_OUT:
                 continue
             raw = data[ils_body + offset : ils_body + offset + comp_size]
             # Entries are individually deflated; non-zlib codecs (sound) stay raw.
             with contextlib.suppress(zlib.error):
                 raw = zlib.decompressobj().decompress(raw, _AFTERBURN_MAX_OUT - total)
-            chunks.append((tag, raw))
+            chunks.append((tag, res_id, raw))
             total += len(raw)
         return chunks
     except (ValueError, zlib.error, IndexError, struct.error):
@@ -528,7 +572,7 @@ def _inflate_afterburned(data: bytes) -> bytes:
     """
     chunks = _afterburner_chunks(data)
     if chunks is not None:
-        return b"\n".join(blob for _, blob in chunks)
+        return b"\n".join(blob for _, _, blob in chunks)
     out: list[bytes] = []
     seen: set[int] = set()
     total = 0
@@ -614,6 +658,519 @@ def _xtra_findings(target: str) -> list[Finding]:
             target_path=target,
         )
     ]
+
+
+# --- score / text members / navigation targets (pure-Python, no side-car) ---------------------
+#: A tempo at or above this is faster than period machines rendered a full Director frame, so the
+#: authored pace was set by the CPU, not by the tempo — a faster (emulated) host plays it faster.
+_HIGH_TEMPO_FPS = 60
+_LABELS_CAP = 400
+_TEXT_REFS_CAP = 300  # text members listed per movie in a data-reference finding
+_REFS_CAP = 1000
+_REF_LINE_MAX = 128  # a field line longer than this is prose, never a member name
+_INDEX_FILES_CAP = 200_000
+_MOVIE_EXTS = (".dir", ".dxr", ".dcr")
+#: The carve marker ``director_cast`` puts in a carved movie's name, and the projector read cap.
+_CARVE_MARKER = ".director-cast-"
+_PROJECTOR_READ_CAP = 128 * 1024 * 1024
+
+
+def _read_score(target: str) -> MovieScore | None:
+    """The score-level facts of a RIFX/XFIR movie (``None`` when the file is not one).
+
+    Uncompressed movies are mapped via ``imap``/``mmap``; afterburned ones via the ABMP map."""
+    try:
+        with Path(target).open("rb") as fh:
+            data = fh.read(_AFTERBURN_READ_CAP)
+    except OSError:
+        return None
+    if len(data) < 12 or data[:4] not in (b"RIFX", b"XFIR"):
+        return None
+    chunks = container_chunks(data) or _afterburner_chunks(data) or []
+    return read_movie(chunks, data[:4] == b"RIFX") if chunks else None
+
+
+def _bundle_root(target: str) -> Path:
+    """The unpacked-bundle root member ids are relative to: the FIRST ``unpacked``/``*.unpacked``
+    path component (a nested disc image keeps its ``<image>.unpacked/`` prefix in the member id, as
+    the run graph's node ids do); else the movie's own directory. Symlinks are not followed."""
+    p = Path(target).absolute()
+    hits = [i for i, part in enumerate(p.parts) if part == "unpacked" or part.endswith(".unpacked")]
+    return Path(*p.parts[: hits[0] + 1]) if hits else p.parent
+
+
+def _bundle_index(root: Path) -> tuple[dict[str, str], dict[str, list[str]]]:
+    try:
+        mtime = root.stat().st_mtime_ns
+    except OSError:
+        return {}, {}
+    return _bundle_index_cached(str(root), mtime)
+
+
+@lru_cache(maxsize=4)
+def _bundle_index_cached(root: str, _mtime_ns: int) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """Case-insensitive file index of the bundle: ``{lower rel path: rel path}`` and
+    ``{lower basename: [rel paths]}`` (classic-Mac volumes and Director lookups are case-blind)."""
+    by_path: dict[str, str] = {}
+    by_name: dict[str, list[str]] = {}
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d != "analysis"]
+        rel_dir = os.path.relpath(dirpath, root)
+        for f in files:
+            if f.startswith("._"):
+                continue  # AppleDouble sidecar, not a member the movie can name
+            rel = f if rel_dir == "." else posixpath.join(Path(rel_dir).as_posix(), f)
+            by_path[rel.lower()] = rel
+            by_name.setdefault(f.lower(), []).append(rel)
+            if len(by_path) >= _INDEX_FILES_CAP:
+                return by_path, by_name
+    return by_path, by_name
+
+
+def _resolve_director_ref(
+    ref: str,
+    ref_dir: str,
+    index: tuple[dict[str, str], dict[str, list[str]]],
+    *,
+    aliases: dict[str, str] | None = None,
+    anywhere: bool = True,
+    implicit_ext: bool = True,
+) -> str | None:
+    """A Director movie/file name as the runtime looks it up → the bundle-relative member, or None.
+
+    * ``:Files:x.DIR`` / ``::x`` — a classic-Mac path: a leading colon is relative to the referring
+      movie's folder, each further empty component goes one folder up, a non-empty first component is
+      a volume name (dropped: the bundle root stands in for the volume).
+    * ``a/b`` — a POSIX/Windows relative path, or (on a Mac volume) one file NAME containing ``/``,
+      which the HFS unpack stores as ``:``.
+    * no extension — Director also tries the movie extensions (``.dir``/``.dxr``/``.dcr``) unless
+      ``implicit_ext`` is off (data text: a bare letter must not become ``x.dir``).
+    ``aliases`` maps the lowercased original names of movies carved out of the same projector to
+    their carved members. With ``anywhere`` it falls back to a basename match anywhere in the bundle
+    (the runtime's search-path lookup), preferring the referrer's folder. External URLs and empty
+    strings never resolve.
+    """
+    by_path, by_name = index
+    s = ref.strip()
+    if not s or len(s) > 255 or "://" in s or s.startswith("@"):
+        return None
+    cands: list[str] = []
+    if ":" in s:
+        comps = s.split(":")
+        if comps[0]:  # volume-qualified: from the root of the disc image the referrer sits on
+            dirs = ref_dir.split("/") if ref_dir else []
+            vol = [i for i, d in enumerate(dirs) if d.endswith(".unpacked")]
+            parts = dirs[: vol[-1] + 1] if vol else []
+        else:
+            parts = ref_dir.split("/") if ref_dir else []
+        for c in comps[1:-1]:
+            if c:
+                parts.append(c.replace("/", ":"))
+            elif parts:
+                parts.pop()
+        cands.append("/".join([*parts, comps[-1].replace("/", ":")]))
+    else:
+        s = s.replace("\\", "/")
+        cands.append(posixpath.normpath(posixpath.join(ref_dir, s)))
+        if "/" in s:
+            cands.append(posixpath.join(ref_dir, s.replace("/", ":")))
+    cands = [c.lstrip("/") for c in cands if c and not c.startswith("..")]
+    for c in cands:
+        variants = [c] + (
+            [c + e for e in _MOVIE_EXTS]
+            if implicit_ext and not c.lower().endswith(_MOVIE_EXTS)
+            else []
+        )
+        for v in variants:
+            hit = by_path.get(v.lower())
+            if hit:
+                return hit
+    for use_aliases in (True, False):
+        for c in cands:
+            base = posixpath.basename(c)
+            names = [base] + (
+                [base + e for e in _MOVIE_EXTS]
+                if implicit_ext and not base.lower().endswith(_MOVIE_EXTS)
+                else []
+            )
+            for n in names:
+                if use_aliases:
+                    alias = (aliases or {}).get(n.lower())
+                    if alias:
+                        return alias
+                    continue
+                hits = by_name.get(n.lower()) if anywhere else None
+                if hits:
+                    return min(
+                        hits, key=lambda h: (posixpath.dirname(h) != ref_dir, h.count("/"), h)
+                    )
+    return None
+
+
+#: RIFX codecs of a MOVIE (uncompressed / afterburned); a cast library (MC95/FGDC) is not a scene.
+_MOVIE_CODECS = (b"MV93", b"FGDM")
+
+
+def _is_movie_member(root: Path, rel: str) -> bool:
+    """True if the member is a Director movie (a scene: a reference to it is a NAVIGATES)."""
+    try:
+        with (root / rel).open("rb") as fh:
+            head = fh.read(12)
+    except OSError:
+        head = b""
+    if head[:4] == b"RIFX":  # the codec decides: a carved cast library keeps a .dir name
+        return head[8:12] in _MOVIE_CODECS
+    if head[:4] == b"XFIR":
+        return head[8:12][::-1] in _MOVIE_CODECS
+    return rel.lower().endswith(_MOVIE_EXTS)
+
+
+def _carved_aliases(target: str, root: Path) -> dict[str, str]:
+    """``{lowercased original name: member}`` for the movies carved out of the same projector as
+    ``target`` — a projector's movies lose their names when carved, but their Lingo navigates by
+    them (``go(1, "a.dir")``). Empty unless ``target`` is a carved movie whose projector carries a
+    name table."""
+    t = Path(target).absolute()
+    if _CARVE_MARKER not in t.name:
+        return {}
+    projector = t.with_name(t.name.split(_CARVE_MARKER, 1)[0])
+    try:
+        st = projector.stat()
+    except OSError:
+        return {}
+    names = _projector_names(str(projector), st.st_mtime_ns, st.st_size)
+    out: dict[str, str] = {}
+    for carved, original in names.items():
+        base = original.replace("\\", ":").replace("/", ":").rsplit(":", 1)[-1].lower()
+        if base:
+            out.setdefault(base, _member_rel(str(t.with_name(carved)), root))
+    return out
+
+
+@lru_cache(maxsize=4)
+def _projector_names(path: str, _mtime_ns: int, _size: int) -> dict[str, str]:
+    try:
+        with Path(path).open("rb") as fh:
+            data = fh.read(_PROJECTOR_READ_CAP)
+    except OSError:
+        return {}
+    return embedded_movie_names(data, Path(path).name)
+
+
+def _rel_ref(member: str, ref_dir: str) -> str:
+    """A resolved member as a reference RELATIVE to the referrer's folder — so a byte-identical copy
+    the deep-read phase re-anchors (``_reanchor``) resolves against its own folder."""
+    return posixpath.relpath(member, ref_dir or ".")
+
+
+def _member_rel(target: str, root: Path) -> str:
+    try:
+        return Path(target).absolute().relative_to(root).as_posix()
+    except ValueError:
+        return Path(target).name
+
+
+def _score_findings(
+    target: str, score: MovieScore, aliases: dict[str, str] | None = None
+) -> list[Finding]:
+    """Score timeline (labels, frame count, tempo) + pacing risk + text-member data references."""
+    name = Path(target).name
+    findings: list[Finding] = []
+    fps_values = sorted({*score.score_fps, *([score.config_fps] if score.config_fps > 0 else [])})
+    stage = (
+        f", stage {score.stage_width}x{score.stage_height}"
+        + (f" at {score.color_depth}-bit" if score.color_depth else "")
+        if score.stage_width
+        else ""
+    )
+    if score.labels or score.frame_count or fps_values or score.stage_width:
+        findings.append(
+            Finding(
+                kind="metadata",
+                layer=Layer.GUEST,
+                summary=(
+                    f"{name}: score — {score.frame_count} frame(s), {len(score.labels)} frame "
+                    f"label(s), default tempo {score.config_fps or '?'} fps"
+                    + (
+                        f", score tempo channel sets {', '.join(map(str, sorted(score.score_fps)))} fps"
+                        if score.score_fps
+                        else ""
+                    )
+                    + stage
+                ),
+                detail={
+                    "from": name,
+                    "frame_count": score.frame_count,
+                    "stage_width": score.stage_width,
+                    "stage_height": score.stage_height,
+                    "color_depth": score.color_depth,
+                    "labels": [{"frame": f, "label": lb} for f, lb in score.labels[:_LABELS_CAP]],
+                    "label_count": len(score.labels),
+                    "default_tempo_fps": score.config_fps,
+                    "score_tempo_fps": {str(k): v for k, v in sorted(score.score_fps.items())},
+                    "score_tempo_waits": dict(sorted(score.score_waits.items())),
+                    "director_file_version": score.director_version,
+                    "via": "rifx-score",
+                },
+                evidence="VWLB frame labels + VWSC tempo channel + VWCF/DRCF frame rate, stage rect "
+                "and bit depth",
+                source_tool="director-deep-read (rifx-score)",
+                confidence=Confidence.HIGH,
+                target_path=target,
+            )
+        )
+    top = fps_values[-1] if fps_values else 0
+    if top >= _HIGH_TEMPO_FPS:
+        findings.append(
+            Finding(
+                kind="fidelity_risk",
+                layer=Layer.GUEST,
+                summary=(
+                    f"{name}: tempo up to {top} fps — at or above what period hardware rendered, so "
+                    "the authored pace was set by the CPU; a faster or emulated host plays it faster"
+                ),
+                detail={
+                    "from": name,
+                    "behavior": "cpu-paced-tempo",
+                    "max_tempo_fps": top,
+                    "default_tempo_fps": score.config_fps,
+                    "score_tempo_fps": {str(k): v for k, v in sorted(score.score_fps.items())},
+                    "threshold_fps": _HIGH_TEMPO_FPS,
+                    "via": "rifx-score",
+                    "basis": "inferred",  # a declared tempo, not measured playback
+                },
+                evidence="VWCF/DRCF frame rate + VWSC tempo channel",
+                source_tool="director-deep-read (rifx-score)",
+                confidence=Confidence.MEDIUM,
+                target_path=target,
+            )
+        )
+    findings += _data_reference_findings(target, score, aliases)
+    return findings
+
+
+def _refs_detail(root: Path, ref_dir: str, members: list[str]) -> dict[str, object]:
+    """Resolved members → the file-reference ``references`` (relative to the referrer's folder, so a
+    re-anchored copy resolves against its own folder) split into ``navigates`` (a Director MOVIE —
+    a scene) and ``reads`` (anything else, incl. a cast library carved under a ``.dir`` name: the
+    reader's classification overrides the extension in the edge builder)."""
+    refs = list(dict.fromkeys(_rel_ref(m, ref_dir) for m in members))[:_REFS_CAP]
+    scene = {
+        r for r in refs if _is_movie_member(root, posixpath.normpath(posixpath.join(ref_dir, r)))
+    }
+    return {
+        "references": refs,
+        "navigates": [r for r in refs if r in scene],
+        "reads": [r for r in refs if r not in scene],
+    }
+
+
+def _data_item_hit(
+    item: str,
+    ref_dir: str,
+    index: tuple[dict[str, str], dict[str, list[str]]],
+    aliases: dict[str, str] | None,
+) -> str | None:
+    # numbers/coordinates are data, never a name; a bare word only resolves next to the movie, an
+    # extension-bearing name also via the search path; no implicit movie extension on data text
+    if len(item) > _REF_LINE_MAX or not any(ch.isalpha() for ch in item):
+        return None
+    return _resolve_director_ref(
+        item, ref_dir, index, aliases=aliases, anywhere="." in item, implicit_ext=False
+    )
+
+
+def _data_reference_findings(
+    target: str, score: MovieScore, aliases: dict[str, str] | None = None
+) -> list[Finding]:
+    """Text/field cast members whose LINES name existing bundle members → reference edges.
+
+    A data-driven work links its movies through field text (a list of node movie names a generic
+    handler reads with ``line n of field …``), not through Lingo literals — invisible to any source
+    scan. A whole line (or comma-separated item) that resolves to a member, by the same rules the
+    Director runtime uses to look up a movie, is a reference; the member is the provenance."""
+    if not score.texts:
+        return []
+    per_member: list[dict[str, object]] = []
+    for member, mtype, text in score.texts:
+        items = [i.strip() for line in text.split("\n") for i in line.split(",") if i.strip()]
+        per_member.append({"member": member, "type": mtype, "names": items})
+    out = _data_reference_finding(target, per_member, aliases)
+    return [out] if out is not None else []
+
+
+def _data_reference_finding(
+    target: str, per_member: list[dict[str, object]], aliases: dict[str, str] | None
+) -> Finding | None:
+    """Resolve each text member's candidate ``names`` from ``target``'s place in the bundle. Kept
+    separate so a byte-identical copy elsewhere re-resolves the SAME names from ITS place."""
+    root = _bundle_root(target)
+    index = _bundle_index(root)
+    if not index[0]:
+        return None
+    self_rel = _member_rel(target, root)
+    ref_dir = posixpath.dirname(self_rel)
+    kept: list[dict[str, object]] = []
+    provenance: dict[str, str] = {}
+    targets_all: list[str] = []
+    for entry in per_member:
+        member, mtype = str(entry["member"]), str(entry["type"])
+        names: list[str] = []
+        targets: list[str] = []
+        for item in cast("list[str]", entry["names"]):
+            hit = _data_item_hit(item, ref_dir, index, aliases)
+            if hit and hit != self_rel and hit not in targets:
+                targets.append(hit)
+                names.append(item)
+        if not targets:
+            continue
+        label = f'{mtype} member "{member}"' if member else f"{mtype} member"
+        kept.append({"member": member, "type": mtype, "names": names, "targets": targets[:50]})
+        for t in targets:
+            provenance.setdefault(_rel_ref(t, ref_dir), label)
+            targets_all.append(t)
+        if len(kept) >= _TEXT_REFS_CAP or len(provenance) >= _REFS_CAP:
+            break
+    if not kept:
+        return None
+    refs = _refs_detail(root, ref_dir, targets_all)
+    name = Path(target).name
+    return Finding(
+        kind="file-reference",
+        layer=Layer.GUEST,
+        summary=(
+            f"{name}: {len(kept)} text cast member(s) name {len(refs['references'])} bundle "  # type: ignore[arg-type]
+            "member(s) (data-driven references)"
+        ),
+        detail={
+            "from": self_rel,
+            **refs,
+            "provenance": provenance,
+            "data_references": kept,
+            "via": "data-reference",
+        },
+        evidence="STXT text of field/text cast members, line-wise resolved against the bundle",
+        source_tool="director-deep-read (rifx-score)",
+        confidence=Confidence.MEDIUM,
+        target_path=target,
+    )
+
+
+def _lingo_navigation_findings(
+    target: str, prays: Path, score: MovieScore | None, aliases: dict[str, str] | None = None
+) -> list[Finding]:
+    """``go``/``play`` targets in the recovered Lingo → resolved movie references + marker jumps
+    checked against the movie's frame labels.
+
+    The jumps are located by the codesem Lingo ``score_navigation`` analyzer (tree-sitter, the same
+    query the causal pass runs); this only RESOLVES their targets: a movie name by the runtime's
+    lookup rules, a marker against ``VWLB``. Unresolved targets are listed, not dropped (a dead
+    movie reference or a label that is not in this movie is a fact the analyst judges)."""
+    if not P.availability("lingo")[0]:
+        return []  # no Lingo grammar: no regex fallback for code (codesem doctrine)
+    movies: list[str] = []
+    markers: list[str] = []
+    total = 0
+    for path in sorted(prays.rglob("*.ls")):
+        if total >= _LS_TOTAL_CAP:
+            break
+        try:
+            raw = path.read_bytes()[:_LS_FILE_CAP]
+        except OSError:
+            continue
+        total += len(raw)
+        parsed = P.parse(raw, "lingo")
+        if parsed is None:
+            continue
+        for fact in score_navigation(parsed, path.name):
+            ref = str(fact.detail.get("ref") or "")
+            mech = str(fact.detail.get("mechanism") or "")
+            if not ref:
+                continue
+            if mech.endswith("movie") and ref not in movies:
+                movies.append(ref)
+            elif mech.endswith("marker") and ref not in markers:
+                markers.append(ref)
+    if not movies and not markers:
+        return []
+    labels = {lb.lower(): f for f, lb in (score.labels if score else [])}
+    markers_detail: dict[str, object] = {
+        "marker_targets": {m: labels[m.lower()] for m in markers if m.lower() in labels},
+        "unresolved_marker_targets": [m for m in markers if m.lower() not in labels][:200],
+        "labels_known": score is not None and bool(score.labels),
+    }
+    return [_lingo_navigation_finding(target, movies[:_REFS_CAP], markers_detail, aliases)]
+
+
+def _lingo_navigation_finding(
+    target: str,
+    movies: list[str],
+    markers_detail: dict[str, object],
+    aliases: dict[str, str] | None,
+) -> Finding:
+    """Resolve the movie names from ``target``'s place in the bundle (the marker part depends only
+    on the movie's bytes). Kept separate so a byte-identical copy re-resolves from ITS place."""
+    root = _bundle_root(target)
+    index = _bundle_index(root)
+    self_rel = _member_rel(target, root)
+    ref_dir = posixpath.dirname(self_rel)
+    resolved: dict[str, str] = {}
+    unresolved_movies: list[str] = []
+    for m in movies:
+        hit = _resolve_director_ref(m, ref_dir, index, aliases=aliases) if index[0] else None
+        if hit and hit != self_rel:
+            resolved[m] = hit
+        elif not hit:
+            unresolved_movies.append(m)
+    hits = cast("dict[str, int]", markers_detail["marker_targets"])
+    n_markers = len(hits) + len(cast("list[str]", markers_detail["unresolved_marker_targets"]))
+    name = Path(target).name
+    return Finding(
+        kind="file-reference",
+        layer=Layer.GUEST,
+        summary=(
+            f"{name}: Lingo navigation — {len(resolved)}/{len(movies)} movie target(s) resolved, "
+            f"{len(hits)}/{n_markers} marker jump(s) match a frame label"
+        ),
+        detail={
+            "from": self_rel,
+            **_refs_detail(root, ref_dir, list(resolved.values())),
+            "movie_names": movies,
+            "movie_targets": resolved,
+            "unresolved_movie_targets": unresolved_movies[:200],
+            **markers_detail,
+            "via": "lingo-navigation",
+        },
+        evidence="go/play targets (codesem Lingo score_navigation) resolved against bundle "
+        "members and VWLB frame labels",
+        source_tool="director-deep-read (ProjectorRays + rifx-score)",
+        confidence=Confidence.HIGH,
+        target_path=target,
+    )
+
+
+def reanchor_reference(f: Finding, copy_target: str) -> Finding | None:
+    """A reference finding of a byte-identical movie RE-RESOLVED for one of its copies — ``None`` when
+    ``f`` is not one this reader resolves by context.
+
+    The deep-read phase decompiles identical bytes once and re-anchors the read's references onto
+    each copy. A Director name resolves by CONTEXT (the folder, and for a carved movie the projector
+    it came out of), so a copy carved from another projector must look its names up again — copying
+    the representative's resolved targets would link the copy to the other projector's movies."""
+    via = f.detail.get("via")
+    if via not in ("lingo-navigation", "data-reference"):
+        return None
+    aliases = _carved_aliases(copy_target, _bundle_root(copy_target))
+    if via == "lingo-navigation":
+        keys = ("marker_targets", "unresolved_marker_targets", "labels_known")
+        return _lingo_navigation_finding(
+            copy_target,
+            cast("list[str]", f.detail.get("movie_names") or []),
+            {k: f.detail.get(k) for k in keys},
+            aliases,
+        )
+    entries = cast("list[dict[str, object]]", f.detail.get("data_references") or [])
+    return _data_reference_finding(copy_target, entries, aliases)
 
 
 def _cast_endpoint_findings(target: str, run_mode: str = "unknown") -> list[Finding]:

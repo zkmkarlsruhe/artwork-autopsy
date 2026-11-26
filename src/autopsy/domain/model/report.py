@@ -12,7 +12,18 @@ The "possible KB" the pipeline accumulates IS the deliverable KB (DESIGN §3 con
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field, PrivateAttr
+import re
+from typing import Annotated, Literal
+
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    model_validator,
+)
 
 # ``behavior_map`` reuses the ``Layer`` / ``Confidence`` enums (imported into the package namespace
 # by ``model/__init__`` BEFORE this module is imported), and ``IntakeReport`` (below) carries a
@@ -21,8 +32,9 @@ from pydantic import BaseModel, Field, PrivateAttr
 # ``autopsy.domain.model``, so ``behavior_map``'s ``from autopsy.domain.model import Confidence,
 # Layer`` resolves without a circular-import failure. (``runtime_graph`` has no such cycle.)
 from autopsy.domain.behavior_map import BehaviorMap
-from autopsy.domain.model.enums import Confidence, JobStatus, Layer
+from autopsy.domain.model.enums import AnswerStatus, Confidence, JobStatus, Layer
 from autopsy.domain.model.findings import (
+    ContentCopies,
     DecompileResult,
     EntryPoint,
     Finding,
@@ -44,8 +56,23 @@ class Budgets(BaseModel):
 
     rounds_used: int = 0
     max_rounds: int = 3
-    tokens: int | None = None
-    wall_clock_s: float | None = None
+
+    #: ONE cumulative unpack allowance for the WHOLE job (bytes / entries), set from ``Limits`` by
+    #: ``phase1_static``. The unpack tool's per-archive caps re-armed on every call, so a job with
+    #: many nested archives multiplied them by breadth x rounds and nothing bounded the job. Every
+    #: extraction now DRAWS DOWN this shared allowance. Defaults are the per-archive caps, so a
+    #: normal single-bundle job is unchanged.
+    unpack_bytes: int = 32 * 1024**3
+    unpack_entries: int = 500_000
+    unpack_bytes_used: int = 0
+    unpack_entries_used: int = 0
+    #: The shared allowance ran out: unpacking STOPS for the rest of the job and the KB carries a
+    #: flagged note + phase-trace line (degraded, never silently "complete").
+    unpack_exhausted: bool = False
+    #: Archive paths already charged. The pipeline re-runs ``unpack`` over the same archive in later
+    #: passes/phases, re-writing the SAME tree — that produces no new bytes and must not be charged
+    #: twice (else a benign two-pass run would eat its own budget).
+    unpack_charged: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -98,6 +125,37 @@ class ComponentRecord(BaseModel):
     )
 
 
+#: Lines the investigator writes about the SESSION, not the work (dropped citations, a session that
+#: died). They live in ``InvestigationReport.grounding``; a manifest that still carries one as an
+#: unknown is moved there on load (:meth:`InvestigationReport._session_notes_out_of_unknowns`).
+SESSION_NOTE_MARKERS = ("session incomplete:", "citation(s) failed grounding")
+
+
+class Unknown(BaseModel):
+    """One flagged open question with a status that carries across analyst sessions: a later
+    session sees the ones not yet ``answered`` and resolves them with citations. ``answered`` needs
+    at least one ``label:path:line`` citation into a real file; prose evidence (a quote, a path
+    without a line) is kept in ``notes`` as unverified and never answers the question."""
+
+    model_config = ConfigDict(frozen=True)
+
+    question: str
+    why_it_matters: str = ""
+    next_lead: str = ""
+    status: Literal["open", "partial", "answered"] = "open"
+    answered_by: list[str] = Field(default_factory=list, description="Citations that answer it.")
+    notes: list[str] = Field(
+        default_factory=list,
+        description="Prose evidence without a label:path:line locator (unverified, not an answer).",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _from_legacy_string(cls, data: object) -> object:
+        """A manifest written before unknowns had a status stores each one as a plain string."""
+        return {"question": data} if isinstance(data, str) else data
+
+
 class InvestigationReport(BaseModel):
     """The analyst session's deliverable: the artwork's crucial-parts map + identification.
 
@@ -121,8 +179,8 @@ class InvestigationReport(BaseModel):
         description="Finished findings to merge into the KB: network endpoints (the opine_network "
         "shape), the identification fact, fidelity risks.",
     )
-    unknowns: list[str] = Field(
-        default_factory=list, description="Flagged, honestly-unresolved questions."
+    unknowns: list[Unknown] = Field(
+        default_factory=list, description="Flagged questions, each with its status."
     )
     unexplored: list[str] = Field(
         default_factory=list, description="What the analyst DELIBERATELY left unexplored (and why)."
@@ -141,6 +199,29 @@ class InvestigationReport(BaseModel):
         default_factory=dict, description="Post-hoc citation tally: valid / hallucinated / steps."
     )
     note: str = Field(default="", description="One phase_trace line summarizing the session.")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _session_notes_out_of_unknowns(cls, data: object) -> object:
+        """A manifest written before 2026-10-15 stores the session notes (dropped citations, a died
+        session) as unknowns, as plain strings or as objects. They are meta, not questions about the
+        work: move them to ``grounding["session_notes"]`` so no later session can resolve them."""
+        if not isinstance(data, dict) or not isinstance(data.get("unknowns"), list):
+            return data
+        keep: list[object] = []
+        meta: list[str] = []
+        for u in data["unknowns"]:
+            q = u if isinstance(u, str) else u.get("question") if isinstance(u, dict) else None
+            q = getattr(u, "question", q)  # an ``Unknown`` passed in by code, not from JSON
+            if isinstance(q, str) and any(m in q for m in SESSION_NOTE_MARKERS):
+                meta.append(q)
+            else:
+                keep.append(u)
+        if not meta:
+            return data
+        grounding = dict(data.get("grounding") or {})
+        grounding["session_notes"] = [*(grounding.get("session_notes") or []), *meta]
+        return {**data, "unknowns": keep, "grounding": grounding}
 
 
 # ---------------------------------------------------------------------------
@@ -161,7 +242,31 @@ class OpaqueSubtreeRecord(BaseModel):
     opaque: bool = True  # the RESOLVED decision — collapse this subtree to one node?
     confidence: Confidence = Confidence.MEDIUM
     reason: str = ""
-    judged_by: str = "deterministic"  # deterministic | specialist
+    judged_by: str = "deterministic"  # deterministic | specialist | deterministic-veto
+    #: The item names a work-provided subtree delivers (system additions: ``QuickTime™``), so the
+    #: runbook can say a runtime comes with the work instead of asking to install it.
+    items: list[str] = Field(default_factory=list)
+
+
+class IdentityResearchRecord(BaseModel):
+    """Whether the analyst could look the carrier's identity clues up in external catalogues, and
+    which hosts it contacted. The clues (names, titles) leave the machine only when ``enabled``."""
+
+    enabled: bool = True
+    disabled_by: str = Field(
+        default="", description="'' | 'config' (AUTOPSY_IDENTITY_RESEARCH__ENABLED) | 'job'."
+    )
+    hosts: list[str] = Field(
+        default_factory=list, description="Hosts the research tool sent a request to."
+    )
+
+
+class Rerender(BaseModel):
+    """When and by which code the deterministic parts of a stored record were rebuilt."""
+
+    at: str = Field(description="UTC ISO timestamp of the re-render.")
+    code_version: str = Field(description="autopsy build that re-rendered (AUTOPSY_VERSION).")
+    backup: str | None = Field(default=None, description="Read-only copy of the record before it.")
 
 
 class IntakeReport(BaseModel):
@@ -216,10 +321,33 @@ class IntakeReport(BaseModel):
         "(domain.phases.causal.record_decompile_results). The causal pass consumes THIS instead of "
         "scanning findings, so a reader can't be silently invisible to it even at emit time (#35/P4).",
     )
+    content_copies: list[ContentCopies] = Field(
+        default_factory=list,
+        description="Byte-identical decompile targets deep-read once (domain.phases.deepread); the "
+        "causal pass re-anchors the one read's results onto copies in other directories.",
+    )
     notes: list[Note] = Field(default_factory=list)
+    #: Findings contributed PER PHASE — the ledger the per-phase cap is measured against, and a
+    #: distilled record of where this KB's knowledge actually came from.
+    findings_by_phase: dict[str, int] = Field(default_factory=dict)
+    #: Extra per-phase budget GRANTED by the researcher when they chose to follow a truncated path
+    #: further. Kept separate from the spend ledger so the record still shows what the phase used
+    #: under its original budget and what it used because a human said keep going.
+    findings_budget_bonus: dict[str, int] = Field(default_factory=dict)
+    #: The synthesis phase's verdict on whether the four questions actually hold up. ``None`` = the
+    #: phase did not run (no reasoner wired), which is NOT the same as "everything checks out".
+    synthesis: SynthesisDoc | None = None
     fidelity_risks: list[FidelityRisk] = Field(default_factory=list)
+    #: Catalog fidelity notes of the dispatched runtime families whose ``when:`` trigger found no
+    #: evidence in this work — kept for the technical annex ("generic risks for this runtime family,
+    #: not observed"), never listed as the work's risks.
+    generic_risks: list[FidelityRisk] = Field(default_factory=list)
     guesses: list[Guess] = Field(default_factory=list)
 
+    identity_research: IdentityResearchRecord = Field(
+        default_factory=IdentityResearchRecord,
+        description="External identity research: permitted or not (and by what), hosts contacted.",
+    )
     opaque_subtrees: list[OpaqueSubtreeRecord] = Field(
         default_factory=list,
         description="Subtrees the scoping phase resolved as opaque dependencies (a bundled runtime / "
@@ -227,7 +355,17 @@ class IntakeReport(BaseModel):
         "by the deterministic detector + the scoping specialist; read by build_run_graph.",
     )
 
+    member_prevalence: dict[str, int] = Field(
+        default_factory=dict,
+        description="Cross-corpus prevalence per member (workspace-relative path): in how many OTHER "
+        "works of the corpus the same file occurs (exact bytes, or normalised name + version). "
+        "Written by the prevalence phase from the member index; >= 2 makes the member commodity.",
+    )
+
     phase_trace: list[str] = Field(default_factory=list)
+    #: Set by ``autopsy rerender``: the deterministic parts were rebuilt from this record by newer
+    #: code; the LLM narrative is the original run's. ``None`` = the record is as the run wrote it.
+    rerender: Rerender | None = None
     budgets: Budgets = Field(default_factory=Budgets)
     #: The mined network-endpoint count exceeded ``budgets.max_auto_network_endpoints`` — too many for
     #: the automated system to judge; the RESEARCHER must scope which are artwork-essential. Set by the
@@ -276,6 +414,11 @@ class RunbookStep(BaseModel):
     layer: Layer
     text: str
     note: str | None = None
+    platform: str | None = Field(
+        default=None,
+        description="windows | mac | macosx when the step belongs to ONE platform version of the work "
+        "(a hybrid disc carries one track per version); None = every version.",
+    )
 
 
 class RunbookFlag(BaseModel):
@@ -360,6 +503,53 @@ class KBBundle(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Model-written text — a null answer stays an absence, never the word "None"
+# ---------------------------------------------------------------------------
+
+
+def blank_text(value: object) -> bool:
+    """Whether model output carries no text: ``None``, empty, whitespace, or a null spelled out.
+
+    Measured on a free-model synthesis panel: every open answer of one pass came back with
+    ``researcher_question = "None"`` (the model writing its own null), and four questions reading
+    "None" were posted to the researcher. ``str(None)`` produces the same word.
+    """
+    # quotes stripped too: a model told to "leave it empty" has written the two characters ""
+    return value is None or str(value).strip().strip("\"'").strip().lower() in ("", "none", "null")
+
+
+def _blank_to_empty(value: object) -> object:
+    return "" if blank_text(value) else value
+
+
+def _drop_blank(values: list[str]) -> list[str]:
+    return [v for v in values if not blank_text(v)]
+
+
+#: A ``str`` a model fills: a null in any spelling becomes ``""``, so every emptiness check
+#: downstream (ask the researcher? fall back to the template?) sees it as missing.
+ModelText = Annotated[str, BeforeValidator(_blank_to_empty)]
+#: A ``list[str]`` a model fills, with the null entries dropped.
+ModelTextList = Annotated[list[str], AfterValidator(_drop_blank)]
+
+#: A model declining to ask, in the question slot: "None needed; …", "None - the stack is
+#: documented", "N/A." (measured on the same panel). Only for QUESTION fields — "None. No endpoint
+#: resolved" is a valid ANSWER. ponytail: "None - which year?" is dropped too; add a "?" check if
+#: a model ever phrases real questions that way.
+_DECLINED = re.compile(
+    r"^\s*(none|null|n/?a)(\s+(needed|required))?\s*([.;:,!\u2013\u2014-]|$)", re.I
+)
+
+
+def _no_question_to_empty(value: object) -> object:
+    return "" if blank_text(value) or _DECLINED.match(str(value)) else value
+
+
+#: A question a model writes for a human: blank, null, or a declined ask becomes ``""``.
+ModelQuestion = Annotated[str, BeforeValidator(_no_question_to_empty)]
+
+
+# ---------------------------------------------------------------------------
 # The understand doc (understand-layer design) — conservator-facing narration over the behavior map
 # ---------------------------------------------------------------------------
 
@@ -374,14 +564,91 @@ class UnderstandDoc(BaseModel):
     """
 
     job_id: str = ""
-    identity: str = Field(default="", description="What the work IS — kind, entry point, era.")
-    what_it_does: str = Field(default="", description="Its behaviours in plain English.")
-    how_it_behaves: str = Field(default="", description="Inputs/outputs/timing/network at runtime.")
-    what_it_needs_to_run: str = Field(default="", description="Runtimes, deps, base VM.")
-    risks: list[str] = Field(default_factory=list, description="Identity-defining fidelity risks.")
-    open_questions: list[str] = Field(
+    identity: ModelText = Field(
+        default="", description="What the work IS — kind, entry point, era."
+    )
+    what_it_does: ModelText = Field(default="", description="Its behaviours in plain English.")
+    how_it_behaves: ModelText = Field(
+        default="", description="Inputs/outputs/timing/network at runtime."
+    )
+    what_it_needs_to_run: ModelText = Field(default="", description="Runtimes, deps, base VM.")
+    risks: ModelTextList = Field(
+        default_factory=list, description="Identity-defining fidelity risks."
+    )
+    open_questions: ModelTextList = Field(
         default_factory=list, description="Unresolved deps / dead links / execution-only unknowns."
     )
+
+
+# ---------------------------------------------------------------------------
+# Synthesis — the four questions the finished report has to answer
+# ---------------------------------------------------------------------------
+
+
+class SynthesisAnswer(BaseModel):
+    """One of the four questions, its answer, and how well that answer is backed."""
+
+    question: str = Field(description="The question, verbatim from the four.")
+    status: AnswerStatus = AnswerStatus.OPEN
+    answer: ModelText = ""
+    evidence: list[str] = Field(
+        default_factory=list, description="Cited finding/behavior-node ids behind the answer."
+    )
+    assumption: ModelText = Field(
+        default="", description="What the answer rests on, when status is answered-assumed."
+    )
+    researcher_question: ModelQuestion = Field(
+        default="",
+        description="What to ask a human, when open — the phrasing that would close the gap.",
+    )
+
+
+class Contradiction(BaseModel):
+    """Two statements in the assembled report that cannot both be true.
+
+    Structured, not prose. Free text was tried first and does not survive a panel: three models
+    reported the SAME network conflict in three sentence shapes with three different quotes, and no
+    text-similarity threshold separated that from three genuinely different conflicts. Naming the
+    two sides makes dedup a comparison of what is being contradicted instead of how it was worded —
+    and makes the finding checkable by a conservator, who can look up both claims.
+    """
+
+    topic: str = Field(
+        default="",
+        description="Short lowercase slug for what the conflict is ABOUT, e.g. 'network', "
+        "'era', 'entry-point'. Two findings with the same topic and the same pair are one finding.",
+    )
+    claim_a: str = Field(default="", description="One statement, quoted from the report.")
+    claim_b: str = Field(default="", description="The statement it cannot coexist with.")
+    believed: str = Field(
+        default="", description="Which side holds, and why — usually the higher authority."
+    )
+
+
+class SynthesisDoc(BaseModel):
+    """The synthesis phase's deliverable: the four questions with their backing, plus whatever
+    does not hold together across the assembled report.
+
+    Not a fourth document for a conservator to read — it is the check that the documents they DO
+    read agree with each other, carried in a shape the report can render and rvmc can consume."""
+
+    job_id: str = ""
+    answers: list[SynthesisAnswer] = Field(default_factory=list)
+    contradictions: list[Contradiction] = Field(
+        default_factory=list,
+        description="Statements in the assembled report that cannot both be true.",
+    )
+    rounds: int = Field(default=0, description="Researcher exchanges spent reaching this state.")
+
+
+#: The four questions, verbatim. A report is finished when a conservator who does not know the work
+#: can answer all four from it — that is the acceptance test, and these strings are the contract.
+SYNTHESIS_QUESTIONS: tuple[str, ...] = (
+    "What does the artwork do?",
+    "How does it work, and how does it run — its sequence over time?",
+    "What are the technical details needed to rebuild it?",
+    "What parts of the internet must be reconstructed for it to run?",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -489,6 +756,15 @@ class Job(BaseModel):
     context: JobContext = Field(
         default_factory=JobContext,
         description="Conservator intake context — HUMAN-authority priors (DESIGN §9.1).",
+    )
+    offline_identity: bool = Field(
+        default=False,
+        description=(
+            "Per-job: no external catalogue searches — the analyst gets no research_identity "
+            "tool, so no clue string (name, title) is sent to an outside catalogue. The "
+            "deterministic identity-clues extraction still runs, and a configured LLM still "
+            "reads the clues."
+        ),
     )
     llm_api_key: str | None = Field(
         default=None,
