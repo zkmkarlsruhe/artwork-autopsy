@@ -61,6 +61,8 @@ characterization that hands a human a runbook.
   Both are optional callbacks on the same pg-store transport as cancel/confirm (`job_messages`
   table); the web live view carries the chat panel; the CLI wires `ask` to a TTY prompt
   ([`docs/design/agentic-investigation-design.md`](docs/design/agentic-investigation-design.md) §8).
+- **The re-eval judge** — the `eval` phase (`src/autopsy/ai/reflexion.py`) grades each recorded
+  revival contract on the separate FINALIZE tier, so the analyst never marks its own homework.
 - **The design corpus** — runtime-modules protocol, the runtime catalog, the layered
   detection ladder, the beyond-Ghidra analysis arsenal, and the classifier+fingerprint design.
 
@@ -75,8 +77,6 @@ The analyst era — the accepted design is
 - **The web / net.art module as composition hub** — enumerate a page's plugin embeds and delegate
   to each embed's module; period-browser VM + every plugin + a wayback/pywb serve-from-archive
   proxy. Highest leverage in the ZKM corpus.
-- **The re-eval judge** — an independent grader of the analyst's honesty against the rubric
-  (kept separate by design: folding it in would be marking its own homework).
 - **SOTA-model evaluation** — evaluate state-of-the-art models behind the `analysis/think` /
   `analysis/fast` aliases (open-first, with API think tiers as an option) and pin the wiring.
 

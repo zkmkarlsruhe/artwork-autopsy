@@ -7,14 +7,14 @@
 
 ## 0. Scope of *this* step
 
-The long-term goal is to fold NFT-based works into the vmctl pipeline: a baked VM that **holds** an NFT work — renders it authentically, offline, forever, on dedicated exhibition HW — the same `autopsy → rvmc → evmc` arc used for a Director projector or a Max patch.
+The long-term goal is to fold NFT-based works into the vmctl pipeline: a baked VM that **holds** an NFT work — renders it authentically, offline, forever, on dedicated exhibition HW — the same `autopsy → rvmc → evmctl` arc used for a Director projector or a Max patch.
 
 Almost all of that arc already exists. This doc scopes only the **two new pieces** that unlock the rest:
 
 1. **autopsy — on-chain identity capture.** A deterministic capability that resolves a token to its ground-truth (contract → tokenURI → metadata → asset chain) and records it as a revival contract, so the agent can judge what is *authored* vs *commodity infrastructure*.
 2. **wbc — decentralized-asset + chain-RPC replay backend.** Generalize the existing `wbc` proxy (today: `cache → wayback(web.archive.org)`) to also serve **locally-pinned IPFS/Arweave** content and to **replay/mock the chain RPC** the piece calls, so the VM renders with zero live network.
 
-Everything downstream — the frozen-browser golden, `rvmc` bring-up, `evmc` bake → ready-snapshot → ship — reuses the current machinery unchanged. That is the point of starting here.
+Everything downstream — the frozen-browser golden, `rvmc` bring-up, `evmctl` bake → ready-snapshot → ship — reuses the current machinery unchanged. That is the point of starting here.
 
 **Explicitly out of scope for this step** (see §6): token *custody* (no wallets/keys in exhibition VMs), the generative-vs-snapshot fork, and live-backend works. Those are decisions, not plumbing, and the dossier layer owns them.
 
@@ -126,8 +126,8 @@ The offline guarantee is the whole value proposition: a baked NFT-holder VM has 
 ## 5. How it flows through the pipeline
 
 ```
-autopsy                         rvmc                          evmc
-─────────                       ──────                        ─────
+autopsy                         rvmc                          evmctl
+─────────                       ──────                        ──────
 capture on-chain identity   →   frozen-browser golden     →   bake → boot → prove renders
 resolve + PIN Layer B       →   + wbc (ipfs/ar/chain           → ready-snapshot (work already
 walk generative (Layer C)   →     backends, pinned store        rendering) → ship to dedicated HW

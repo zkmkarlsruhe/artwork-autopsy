@@ -196,9 +196,9 @@ These cut across the whole design.
 ## 1B. The host / guest / network conservation model (the organizing axis)
 
 artwork-autopsy characterizes each work — and **structures the KB, the report, and the runbook** —
-along **marc's evmc 3-layer conservation model (host / guest / network)**, the same three layers
+along **marc's evmctl 3-layer conservation model (host / guest / network)**, the same three layers
 along which rvmc intervenes downstream (so an artifact organized this way maps directly onto rvmc's
-actions). *(Source: marc's evmc 3-layer conservation model — see exhibition-vm-controller
+actions). *(Source: marc's evmctl 3-layer conservation model — see exhibition-vm-controller
 `docs/architecture.md`.)*
 
 | Layer | The substrate question | What analysis characterizes | What the runbook does | rvmc downstream |
@@ -924,7 +924,7 @@ runbook to a human-in-the-loop executor. So we are filling a gap, not duplicatin
    rules (research 10 §1.3 / research 50 VRML).
 8. **Long-term KB storage (fleet).** KB into project + OWUI RAG on hand-off + cross-project
    provenance — but KB domain (ZKM vs private-lab) must be confirmed, not guessed.
-9. **Confirm the evmc 3-layer source.** §1B cites marc's evmc host/guest/network model
+9. **Confirm the evmctl 3-layer source.** §1B cites marc's evmctl host/guest/network model
    (exhibition-vm-controller `docs/architecture.md`) — verify the exact section/wording against that
    repo (not checked out locally) so the layer definitions stay faithful.
 10. **Approach-playbook governance (§3A).** Where does the playbook live (a YAML in this repo? the
@@ -1020,8 +1020,8 @@ runbook to a human-in-the-loop executor. So we are filling a gap, not duplicatin
 - LLM-assisted digital forensics (closest agent prior art) —
   https://eai.eu/blog/llm-assisted-digital-forensics-eai-icdf2c-2025/
 
-**rvmc / evmc grounding (codebase anchors — for the fleet-embedding client, not service deps)**
-- **evmc 3-layer conservation model (host/guest/network)** — exhibition-vm-controller
+**rvmc / evmctl grounding (codebase anchors — for the fleet-embedding client, not service deps)**
+- **evmctl 3-layer conservation model (host/guest/network)** — exhibition-vm-controller
   `docs/architecture.md` (the §1B organizing axis; not checked out locally, see open question 9).
 - rvmc PLAN.md §3/§5/§6 · research 06 (MCP+LiteLLM, optional fleet facet) · research 65 (tools-box
   metadata + enrichment workflow) · research 10 (legacy runtimes) · research 34 (rvmc's hardened

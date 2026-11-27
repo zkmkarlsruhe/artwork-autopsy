@@ -34,7 +34,7 @@ reconciliation + forced line-level citation*. **Implication:** our runtime-route
 is a verification spine that refuses to let the analyst assert un-grounded structure.
 
 ### 2. autopsy uniquely owns a ground-truth oracle the whole RE field lacks — the running VM.
-Every other agentic-RE system reasons over dead bytes. We have **rvmc revive + evmc heartbeat + the
+Every other agentic-RE system reasons over dead bytes. We have **rvmc revive + evmctl heartbeat + the
 ready-snapshot** (`revert = resume 3–5s`). Three streams independently seize on this:
 - **A** wants a *falsification loop* wired to a ground-truth oracle — we already own one (archive
   replay + the revived VM's observable behavior).

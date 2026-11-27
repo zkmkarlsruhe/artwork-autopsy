@@ -195,8 +195,8 @@ is understood.** Facts accumulate on the graph; the LLM judges, it never extract
 - **Pluggable seams** — LiteLLM endpoint (standalone *or* a fleet gateway), storage (local disk
   or a vmctl artwork drive; an S3/MinIO backend is not implemented yet), all flipped by config.
 - **Tiered models** — a fast tier for the quick-pass/classify orientation and a dedicated **agent
-  tier** for the analyst investigator, named by alias (`analysis/fast` · `analysis/think`), never
-  a raw model id.
+  tier** for the analyst investigator, named by alias (`analysis/fast` · `analysis/agent`; plus `analysis/think`, `analysis/vision`,
+  `analysis/code`, `analysis/finalize`), never a raw model id.
 
 ## Status
 

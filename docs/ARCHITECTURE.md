@@ -133,7 +133,7 @@ flowchart TD
   gets a baseline runtime finding + deep-read**. System DLLs are never decompiled.
 
 - **Run graph + the host/guest/network 3-layer.** Findings attach to typed graph nodes (so per-round
-  duplication collapses), and the graph projects onto marc's evmc conservation axis — **host**
+  duplication collapses), and the graph projects onto marc's evmctl conservation axis — **host**
   (what it runs *on*), **guest** (what the work *is* + how it launches), **network** (what it *reaches
   out to*, usually dead). The whole report and runbook are organized along these three layers. The
   behaviour map adds **ANNOTATION nodes** (the artist's authored notes — the human hand in the code)

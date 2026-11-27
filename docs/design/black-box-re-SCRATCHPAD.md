@@ -13,7 +13,7 @@ net-new (checked against the code, file:line)**, then the ranked work with the e
    dependence is low; the dominant failures are reasoning-loop failures (over-trust, context-rot,
    plan-persistence). Our side-car fleet is table-stakes.
 2. **autopsy uniquely owns a ground-truth oracle the RE field lacks — the running VM** (rvmc revive +
-   evmc heartbeat + ready-snapshot reset). The move: static understanding → hypothesis → **verify
+   evmctl heartbeat + ready-snapshot reset). The move: static understanding → hypothesis → **verify
    against the running VM**. This IS the autopsy↔rvmc "north star" fusion from `cartography-roadmap`.
 3. **The dynamic layer must tier agentless(outside-in) vs in-guest** — DOS/9x/Classic Mac can't run an
    agent, so ProcMon/Frida alone structurally miss the oldest half of the corpus.
