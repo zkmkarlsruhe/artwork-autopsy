@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.graph import build_run_graph
 from autopsy.domain.model import IntakeReport, SourceInfo
 from autopsy.domain.runtime_graph import EdgeRelation, NodeRole
@@ -189,7 +190,7 @@ def test_deep_reader_emits_structure_references_and_navigation(tmp_path: Path) -
     )
 
     kb.findings.extend(findings)
-    graph = build_run_graph(kb, tmp_path)
+    graph = build_run_graph(kb, tmp_path, analysis=STATIC_ANALYSIS)
     home_id, room_id = "WORK/HOME", "WORK/rooms/room stack"
     assert graph.get(home_id).role is NodeRole.BINARY  # extension-less stack promoted to a target
     edges = {(e.src, e.dst): e.relation for e in graph.edges}
@@ -322,7 +323,7 @@ def test_references_keep_the_referring_stack_when_basenames_collide(tmp_path: Pa
     reader = build_hyperstudio_deep_reader()
     for folder in ("A", "B"):
         kb.findings.extend(asyncio.run(reader.deep_read_binary(str(root / folder / "HOME"), kb)))
-    graph = build_run_graph(kb, tmp_path)
+    graph = build_run_graph(kb, tmp_path, analysis=STATIC_ANALYSIS)
     nav = {(e.src, e.dst) for e in graph.edges if e.relation is EdgeRelation.NAVIGATES}
     assert nav == {("A/HOME", "A/child"), ("B/HOME", "B/child")}
 

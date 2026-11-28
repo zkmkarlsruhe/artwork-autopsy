@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.model import IntakeReport, Layer
 from autopsy.static.registry import REGISTRY
 from autopsy.static.tools.unpack import _is_macosx_cruft, unpack
@@ -322,7 +323,7 @@ def test_recursively_unpack_reaches_iso_inside_zip(tmp_path: Path, empty_kb: Int
     with _zip.ZipFile(top / "inner.zip", "w") as z:
         z.write(iso, "disc.iso")
 
-    n = _recursively_unpack(empty_kb, ws)
+    n = _recursively_unpack(empty_kb, ws, analysis=STATIC_ANALYSIS)
     members = _unpacked_members(ws)
     assert n >= 2, f"expected inner.zip + disc.iso expanded, got {n}"
     assert any(m.endswith("install_mrj-work.jar") for m in members), members
@@ -348,7 +349,7 @@ def test_recursively_unpack_flags_budget_exhaustion(tmp_path: Path, empty_kb: In
     deep.unlink()
 
     # One round only: inner.zip expands and exposes deep.zip, which the budget can no longer reach.
-    n = _recursively_unpack(empty_kb, ws, max_rounds=1)
+    n = _recursively_unpack(empty_kb, ws, max_rounds=1, analysis=STATIC_ANALYSIS)
     assert n >= 1
     assert any("EXHAUSTED" in t and "INCOMPLETE" in t for t in empty_kb.phase_trace), (
         empty_kb.phase_trace
@@ -356,7 +357,7 @@ def test_recursively_unpack_flags_budget_exhaustion(tmp_path: Path, empty_kb: In
 
     # With enough rounds the same tree reaches fixpoint — NO budget flag on a fresh KB.
     kb2 = IntakeReport(job_id="job-test-2", source=SourceInfo(key="local", filename="artwork.zip"))
-    _recursively_unpack(kb2, ws, max_rounds=4)
+    _recursively_unpack(kb2, ws, max_rounds=4, analysis=STATIC_ANALYSIS)
     assert not any("EXHAUSTED" in t for t in kb2.phase_trace), kb2.phase_trace
 
 
@@ -377,7 +378,7 @@ def test_recursively_unpack_reaches_doubly_nested(tmp_path: Path, empty_kb: Inta
         z.write(deep, "deep.zip")
     deep.unlink()
 
-    n = _recursively_unpack(empty_kb, ws)
+    n = _recursively_unpack(empty_kb, ws, analysis=STATIC_ANALYSIS)
     members = _unpacked_members(ws)
     assert n >= 2, f"expected inner.zip + deep.zip unpacked, got {n}"
     assert any(m.endswith("manifest.json") for m in members), members
@@ -582,7 +583,7 @@ def test_recursively_unpack_stops_when_job_budget_is_spent(
             zf.writestr("payload.bin", b"x" * 600)
     empty_kb.budgets.unpack_bytes = 1000  # room for ONE of the two
 
-    n = _recursively_unpack(empty_kb, tmp_path)
+    n = _recursively_unpack(empty_kb, tmp_path, analysis=STATIC_ANALYSIS)
     assert n == 1, f"only the first nested archive fits the allowance, got {n}"
     assert empty_kb.budgets.unpack_exhausted is True
     assert any(
@@ -701,7 +702,7 @@ def test_recursively_unpack_reaches_cdr_and_raw_bin_inside_zip(
         z.writestr("disc/track01.bin", _raw_cd(bin_iso.read_bytes()))
         z.writestr("disc/track01.cue", 'FILE "track01.bin" BINARY\n  TRACK 01 MODE1/2352\n')
 
-    _recursively_unpack(empty_kb, ws)
+    _recursively_unpack(empty_kb, ws, analysis=STATIC_ANALYSIS)
     members = [m.lower() for m in _unpacked_members(ws)]
     assert any(m.endswith("cdrwork.exe") for m in members), members
     assert any(m.endswith("binwork.exe") for m in members), members

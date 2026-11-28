@@ -8,15 +8,57 @@ that wiring lives so the two roots can't drift apart.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import cached_property
+from pathlib import Path
+from typing import TYPE_CHECKING
 
-from autopsy.ai.pydanticai import PydanticAIReasoner, StubReasoner
-from autopsy.config import Settings
-from autopsy.domain.model import Finding, IntakeReport
-from autopsy.domain.phases.dispatch import RuntimeDispatcher
-from autopsy.domain.ports import DeepReader, Limits, Reasoner
-from autopsy.readers.routing import build_routing_deep_reader_from_settings
-from autopsy.runtime.dispatch import dispatch as _catalog_dispatch
+from autopsy.domain.analysis_ports import AnalysisTools, FormatSniffers, RegisteredTool
+
+if TYPE_CHECKING:
+    from autopsy.config import Settings
+    from autopsy.domain.model import Finding, IntakeReport
+    from autopsy.domain.phases.dispatch import RuntimeDispatcher
+    from autopsy.domain.ports import DeepReader, Limits, Reasoner
+
+
+class StaticAnalysis:
+    """Load adapters on use so importing a domain model does not register tools or load readers."""
+
+    def for_phase(self, phase: int) -> Sequence[RegisteredTool]:
+        import autopsy.static.tools  # noqa: F401 (registers the static tools)
+        from autopsy.static.registry import REGISTRY
+
+        return REGISTRY.for_phase(phase)
+
+    @cached_property
+    def formats(self) -> FormatSniffers:
+        from autopsy.readers.hyperstudio import looks_like_hyperstudio_stack
+        from autopsy.static.tools.amiga import hunk_kind
+        from autopsy.static.tools.director_cast import looks_like_director_container
+        from autopsy.static.tools.mac_resource import appledouble_finder_info, finder_type
+
+        return FormatSniffers(
+            finder_type,
+            appledouble_finder_info,
+            hunk_kind,
+            looks_like_hyperstudio_stack,
+            looks_like_director_container,
+        )
+
+    def unpack(self, target: str, kb: IntakeReport) -> list[Finding]:
+        from autopsy.static.tools.unpack import unpack
+
+        return unpack(target, kb)
+
+    def identity_clues(self, kb: IntakeReport, root: Path) -> Finding | None:
+        from autopsy.static.tools.identity_clues import identity_clues
+
+        return identity_clues(kb, root)
+
+
+STATIC_ANALYSIS: AnalysisTools = StaticAnalysis()
 
 
 def dispatch_runtimes(
@@ -27,6 +69,8 @@ def dispatch_runtimes(
     Keeps the yaml import OUT of ``domain/`` (the loader lives in ``autopsy.runtime``); the
     pipeline only sees a thin callable returning finished Findings.
     """
+    from autopsy.runtime.dispatch import dispatch as _catalog_dispatch
+
     return _catalog_dispatch(members, kb, declared=declared).findings
 
 
@@ -51,10 +95,15 @@ class PipelineComposition:
     dispatcher: RuntimeDispatcher
     limits: Limits
     use_llm: bool
+    analysis: AnalysisTools
 
 
 def compose_pipeline(settings: Settings, *, no_llm: bool = False) -> PipelineComposition:
     """Wire the pipeline collaborators from ``settings`` (``no_llm`` forces the stubs off)."""
+    from autopsy.ai.pydanticai import PydanticAIReasoner, StubReasoner
+    from autopsy.domain.ports import Limits
+    from autopsy.readers.routing import build_routing_deep_reader_from_settings
+
     use_llm = wants_llm(settings, disabled=no_llm)
     return PipelineComposition(
         reasoner=PydanticAIReasoner(settings) if use_llm else StubReasoner(),
@@ -67,6 +116,7 @@ def compose_pipeline(settings: Settings, *, no_llm: bool = False) -> PipelineCom
             identity_research=settings.identity_research.enabled,
         ),
         use_llm=use_llm,
+        analysis=STATIC_ANALYSIS,
     )
 
 

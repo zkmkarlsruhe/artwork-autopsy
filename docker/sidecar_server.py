@@ -27,9 +27,9 @@ import tempfile
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, BinaryIO
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -38,6 +38,7 @@ RUNTIME = os.environ.get("AUTOPSY_SIDECAR_RUNTIME", "director")
 MAX_CONCURRENCY = int(os.environ.get("AUTOPSY_SIDECAR_MAX_CONCURRENCY", "2"))
 #: Per-tool wall-clock budget (seconds); matches the reader-side client timeout minus margin.
 TOOL_TIMEOUT_S = float(os.environ.get("AUTOPSY_SIDECAR_TIMEOUT_S", "240"))
+MAX_UPLOAD_BYTES = int(os.environ.get("AUTOPSY_SIDECAR_MAX_BYTES", str(512 * 1024**2)))
 
 _sem = asyncio.Semaphore(MAX_CONCURRENCY)
 
@@ -292,10 +293,31 @@ def _run(argv: list[str]) -> tuple[str, int]:
     return proc.stdout.decode("utf-8", "replace"), proc.returncode
 
 
+def _check_upload_size(size: int) -> None:
+    if size > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, f"upload exceeds the {MAX_UPLOAD_BYTES}-byte limit")
+
+
+def _stage_upload(upload: BinaryIO, filename: str, work: Path) -> Path:
+    name = Path(filename).name
+    if name in {"", ".", ".."} or "\0" in name:
+        raise HTTPException(422, "invalid artifact filename")
+    # Keep arbitrary basenames separate from the tool's own "in" and "out" directories.
+    inp = work / "upload" / name
+    inp.parent.mkdir()
+    size = 0
+    with inp.open("wb") as dest:
+        while chunk := upload.read(1024 * 1024):
+            size += len(chunk)
+            _check_upload_size(size)
+            dest.write(chunk)
+    return inp
+
+
 def _decompile_sync(
-    runtime: str, data: bytes, filename: str, options: dict
+    runtime: str, upload: BinaryIO, filename: str, options: dict
 ) -> tuple[bytes, str, str, str, dict]:
-    """Blocking: write ``data`` to a tempdir, run the runtime's tools, tar the output tree.
+    """Blocking: stage the upload in a tempdir, run the runtime's tools, tar the output tree.
 
     Returns ``(tar_bytes, version, log, status, extra)``. ``status`` is ``"ok"`` when a tool wrote any
     output, else ``"empty"`` (a valid-but-scriptless artifact — not an error). ``extra`` carries
@@ -306,17 +328,16 @@ def _decompile_sync(
         raise HTTPException(500, f"no handler for runtime {runtime!r}")
     work = Path(tempfile.mkdtemp(prefix=f"sidecar-{runtime}-"))
     try:
+        inp = _stage_upload(upload, filename, work)
         if runtime in _TAR_INPUT:  # the upload is a tar of an input DIRECTORY — expand it
+            archive = inp
             inp = work / "in"
             inp.mkdir()
-            with tarfile.open(fileobj=io.BytesIO(data), mode="r") as tar:
+            with tarfile.open(archive, mode="r") as tar:
                 for m in tar.getmembers():
                     dest = (inp / m.name).resolve()
                     if os.path.commonpath([str(dest), str(inp.resolve())]) == str(inp.resolve()):
                         tar.extract(m, inp, filter="data")
-        else:
-            inp = work / (filename or "artifact.bin")
-            inp.write_bytes(data)
         out = work / "out"
         out.mkdir()
         extra: dict = {}
@@ -360,11 +381,13 @@ async def health() -> HealthResponse:
     "/decompile",
     responses={
         200: {"content": {"application/x-tar": {}}},
+        413: {"description": "artifact exceeds upload byte limit"},
         422: {"description": "not this format"},
     },
     response_class=StreamingResponse,
 )
 async def decompile(
+    request: Request,
     file: Annotated[UploadFile, File(description="the artifact bytes to decompile")],
     filename: Annotated[
         str, Form(description="original artifact name (tools may key on extension)")
@@ -376,15 +399,18 @@ async def decompile(
     """Decompile the uploaded artifact; return its recovered source tree as an ``application/x-tar``
     stream. ``X-Sidecar-Version`` / ``X-Sidecar-Status`` ride in headers; the (multiline) tool log
     is a ``_meta.json`` member at the tar root."""
-    data = await file.read()
-    name = filename or file.filename or "artifact.bin"
+    if file.size is not None:
+        _check_upload_size(file.size)
+    # FastAPI maps an explicitly empty form field to its default. Only omission uses the part name.
+    if not filename and "filename" not in await request.form():
+        filename = file.filename or ""
     try:
         opts = json.loads(options or "{}")
     except ValueError as exc:
         raise HTTPException(422, f"options is not JSON: {exc}") from exc
     async with _sem:
         tar_bytes, version, log, status, extra = await asyncio.to_thread(
-            _decompile_sync, RUNTIME, data, name, opts
+            _decompile_sync, RUNTIME, file.file, filename, opts
         )
     # fold version+log+status (+ any runtime extra, e.g. java jdeps) into a _meta.json member
     meta = json.dumps({"version": version, "log": log, "status": status, **extra}).encode()

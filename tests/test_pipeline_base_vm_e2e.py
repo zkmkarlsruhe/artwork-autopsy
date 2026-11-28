@@ -28,6 +28,7 @@ from pathlib import Path
 import pytest
 
 from autopsy.ai.pydanticai import StubReasoner
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.model import Finding, IntakeReport, Job, JobContext, SourceInfo
 from autopsy.domain.pipeline import run_pipeline
 from autopsy.domain.ports import Limits
@@ -103,6 +104,7 @@ async def _run(archive: Path, storage_root: Path) -> IntakeReport:
         deep_reader=None,  # no side-car; the deterministic path must still land base_vm
         dispatcher=_dispatch_runtimes,  # the REAL catalog dispatcher
         limits=Limits(member_cap=2000),
+        analysis=STATIC_ANALYSIS,
     )
 
 

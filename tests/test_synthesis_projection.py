@@ -5,6 +5,7 @@ These must fire from DETERMINISTIC evidence alone (so risks/picks exist even in 
 
 from __future__ import annotations
 
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.graph import build_run_graph, project
 from autopsy.domain.model import (
     Authority,
@@ -99,7 +100,7 @@ def _gl_fullscreen_kb() -> IntakeReport:
 
     native_pe = next(m for m in load_catalog(None)[0] if m.id == "native_pe")
     kb.findings += _module_findings(native_pe, None)
-    kb.run_graph = build_run_graph(kb, None)
+    kb.run_graph = build_run_graph(kb, None, analysis=STATIC_ANALYSIS)
     return kb
 
 
@@ -162,7 +163,7 @@ def test_base_vm_projects_for_pure_java_jre_era() -> None:
     """
     kb = _kb()
     kb.findings.append(_runtime_finding("java", "Java", "any"))
-    kb.run_graph = build_run_graph(kb, None)
+    kb.run_graph = build_run_graph(kb, None, analysis=STATIC_ANALYSIS)
     project(kb)
     assert kb.layers.host.base_os == "windows-xp"
     assert "era_os_hint" in (kb.layers.host.base_vm_rationale or "")
@@ -174,7 +175,7 @@ def test_base_vm_concrete_wins_over_generic() -> None:
     kb = _kb()
     kb.findings.append(_runtime_finding("java", "Java", "any"))
     kb.findings.append(_runtime_finding("quicktime", "QuickTime", "windows-xp"))
-    kb.run_graph = build_run_graph(kb, None)
+    kb.run_graph = build_run_graph(kb, None, analysis=STATIC_ANALYSIS)
     project(kb)
     assert kb.layers.host.base_os == "windows-xp"
 
@@ -184,7 +185,7 @@ def test_base_vm_native_pe_xp_plus_dotnet_picks_latest() -> None:
     kb = _kb()
     kb.findings.append(_runtime_finding("native_pe", "Native PE", "windows-xp"))
     kb.findings.append(_runtime_finding("dotnet", ".NET", "windows-7"))
-    kb.run_graph = build_run_graph(kb, None)
+    kb.run_graph = build_run_graph(kb, None, analysis=STATIC_ANALYSIS)
     project(kb)
     assert kb.layers.host.base_os == "windows-7"
 
@@ -215,7 +216,7 @@ def test_base_vm_mac_carrier_evidence_overrides_windows_era_default() -> None:
         _runtime_finding("director", "Macromedia/Adobe Director & Shockwave", "windows-xp")
     )
     kb.findings.append(_mac_carrier_finding())
-    kb.run_graph = build_run_graph(kb, None)
+    kb.run_graph = build_run_graph(kb, None, analysis=STATIC_ANALYSIS)
     project(kb)
     assert kb.layers.host.base_os == "mac-os-9"
     assert "classic-Mac" in (kb.layers.host.base_vm_rationale or "")
@@ -228,7 +229,7 @@ def test_base_vm_fork_carriers_in_structure_prefer_mac() -> None:
     kb = _kb()
     kb.findings.append(_runtime_finding("director", "Director", "windows-xp"))
     kb.structure.fork_carriers = ["mac-work/._projector"]
-    kb.run_graph = build_run_graph(kb, None)
+    kb.run_graph = build_run_graph(kb, None, analysis=STATIC_ANALYSIS)
     project(kb)
     assert kb.layers.host.base_os == "mac-os-9"
 
@@ -240,7 +241,7 @@ def test_base_vm_windows_director_without_mac_evidence_stays_windows() -> None:
     kb.findings.append(
         _runtime_finding("director", "Macromedia/Adobe Director & Shockwave", "windows-xp")
     )
-    kb.run_graph = build_run_graph(kb, None)
+    kb.run_graph = build_run_graph(kb, None, analysis=STATIC_ANALYSIS)
     project(kb)
     assert kb.layers.host.base_os == "windows-xp"
     assert build_suggestions(kb).suggested_base_vm.pick == "windows-xp"
@@ -269,7 +270,7 @@ def test_runbook_verify_not_doubled_for_catalog_seeded_risks() -> None:
             source_tool="a-reader",
         )
     )
-    kb.run_graph = build_run_graph(kb, None)
+    kb.run_graph = build_run_graph(kb, None, analysis=STATIC_ANALYSIS)
     project(kb)
     rb = build_runbook(kb)
     assert len(rb.verify) == 1

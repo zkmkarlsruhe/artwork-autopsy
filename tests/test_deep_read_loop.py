@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from autopsy.ai.pydanticai import StubReasoner
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.model import (
     Confidence,
     Finding,
@@ -128,6 +129,7 @@ async def test_loop_follows_revealed_reference_and_converges(tmp_path: Path) -> 
         storage=storage,
         deep_reader=reader,
         limits=Limits(deep_read_rounds=5),
+        analysis=STATIC_ANALYSIS,
     )
 
     # b.swf was NOT in the bundle — it was revealed by reading a.swf, then read in a LATER round.
@@ -151,5 +153,6 @@ async def test_loop_runaway_backstop_is_bounded(tmp_path: Path) -> None:
         storage=storage,
         deep_reader=reader,
         limits=Limits(deep_read_rounds=1),
+        analysis=STATIC_ANALYSIS,
     )
     assert any("runaway backstop" in t for t in kb.phase_trace), kb.phase_trace

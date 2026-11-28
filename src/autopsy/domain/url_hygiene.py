@@ -52,7 +52,7 @@ _PLACEHOLDER_TOKENS = frozenset({"urltoserver", "yourserverhere", "servername", 
 
 #: A public-suffix extractor pinned to the BUNDLED snapshot (``suffix_list_urls=()``) so validation is
 #: deterministic and never touches the network — replaces the old hand-maintained ``_VALID_TLDS``.
-_EXTRACT = tldextract.TLDExtract(suffix_list_urls=())
+_EXTRACT = tldextract.TLDExtract(cache_dir=None, suffix_list_urls=())
 
 
 def _is_dns_label(label: str) -> bool:

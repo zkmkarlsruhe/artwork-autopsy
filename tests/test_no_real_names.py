@@ -9,6 +9,7 @@ names no one (a deterrent against accidental listing, not secrecy: short names c
 Normalisation: NFKD, drop non-ASCII, lowercase, split on anything not ``[a-z0-9]``, join the tokens
 with one space — and, for a multi-word name, also the tokens joined with nothing (``SomeTitle``,
 ``some-title.jar``). Every 1..5-token window of every tracked text file (and its path) is checked.
+For mixed letter/digit tokens, also check the token without trailing digits and each run of letters.
 To add a name::
 
     python3 -c "import hashlib,re,sys,unicodedata; t=re.findall('[a-z0-9]+', unicodedata.normalize(
@@ -71,7 +72,14 @@ def _hits(text: str, digests: set[str]) -> set[str]:
             window = toks[i : i + n]
             if len(window) < n:
                 break
-            keys = {" ".join(window)} if n == 1 else {" ".join(window), "".join(window)}
+            if n == 1:
+                token = window[0]
+                keys = {token}
+                if not token.isalpha() and not token.isdigit():
+                    keys.add(token.rstrip("0123456789"))
+                    keys.update(re.findall(r"[a-z]+", token))
+            else:
+                keys = {" ".join(window), "".join(window)}
             for key in keys - seen:
                 seen.add(key)
                 if hashlib.sha256(key.encode()).hexdigest() in digests:
@@ -90,6 +98,13 @@ def test_the_guard_matches_spaced_joined_and_accented_forms() -> None:
     assert _hits("a work by René Müller (1994)", digests) == {"rene muller", "renemuller"}
     assert _hits("ReneMuller-1.2.jar", digests) == {"renemuller"}
     assert _hits("rene and muller", digests) == set()
+
+
+def test_the_guard_matches_tokens_at_digit_boundaries() -> None:
+    digests = {hashlib.sha256(b"zorblat").hexdigest()}
+    assert _hits("zorblat2", digests) == {"zorblat"}
+    assert _hits("demo12zorblat34patch", digests) == {"zorblat"}
+    assert _hits("demozorblat2", digests) == set()
 
 
 def test_no_real_artwork_or_artist_name_in_the_repository() -> None:

@@ -20,7 +20,7 @@ Schema 1 (shared with vmctl-core — keys align with rvmc's plugin ``wbc:`` map,
 Pure domain + stdlib. Reads the projected manifest (``kb.layers.network.endpoints`` + the ``dead-link``
 findings that carry the full contract); never re-runs a tool. The run mode that decides
 raw_socket-vs-proxy_aware is reused from ``runtime-dispatch``/``director_cast`` output via
-``net_probe.run_mode_from_runtime`` — NEVER re-derived from a file extension (the guard).
+``network_transport.run_mode_from_runtime`` — NEVER re-derived from a file extension (the guard).
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ import re
 from typing import Any, Literal
 
 from autopsy.domain.model import Authority, Confidence, Finding, IntakeReport, Layer, NetworkUse
+from autopsy.domain.network_transport import NET_TRANSPORT, run_mode_from_runtime
 from autopsy.domain.runtime_graph import EdgeRelation
 from autopsy.domain.url_hygiene import (
     DISPLAY_SINK,
@@ -90,10 +91,6 @@ def _work_run_mode(kb: IntakeReport) -> str:
     A hosted mode (plugin/browser/applet) wins if present at all — a browser-mediated engine proxies
     every fetch regardless of any sibling projector.
     """
-    # net_probe is the framework-free SHARED probe (stdlib only); import lazily so this domain module
-    # keeps a clean module-load surface (it owns the run-mode→transport vocabulary, reused not copied).
-    from autopsy.readers.net_probe import run_mode_from_runtime
-
     modes: set[str] = set()
     for f in kb.findings:
         if f.detail.get("kind") == "projector":
@@ -148,8 +145,6 @@ def _verdict_transports(eps: list[dict[str, Any]]) -> set[str]:
 
 def _mode_from_transports(transports: set[str], run_mode: str) -> str:
     """Reduce the observed endpoint transports (+ the run-mode default) to a single intercept mode."""
-    from autopsy.readers.net_probe import NET_TRANSPORT
-
     modes = {_MODE_OF_TRANSPORT[t] for t in transports if t in _MODE_OF_TRANSPORT}
     if not modes:
         # No per-endpoint/blocks verdict — fall back to the run-mode default (the guard's axis).

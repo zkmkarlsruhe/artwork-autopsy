@@ -22,7 +22,7 @@ RUN curl -fsSL "https://github.com/richardlehane/siegfried/releases/download/v${
 # ---------------------------------------------------------------------------
 # Stage 2 — build the Python wheel/venv with Poetry (Python 3.13)
 # ---------------------------------------------------------------------------
-FROM python:3.14-slim@sha256:22eafb370920ad8b429e0aec3fff433e0669968519f5d60469d83729c138b28b AS builder
+FROM python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS builder
 ENV POETRY_VERSION=2.4.1 \
     POETRY_VIRTUALENVS_IN_PROJECT=true \
     POETRY_NO_INTERACTION=1 \
@@ -60,7 +60,7 @@ RUN poetry install --only main --no-root \
 # ---------------------------------------------------------------------------
 # Stage 3 — the slim runtime
 # ---------------------------------------------------------------------------
-FROM python:3.14-slim@sha256:22eafb370920ad8b429e0aec3fff433e0669968519f5d60469d83729c138b28b AS runtime
+FROM python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS runtime
 # Lightweight CLIs the charter keeps IN the worker (parse-only, no JVM):
 #   libmagic1            — python-magic backend (Siegfried magic fallback)
 #   libarchive-tools     — bsdtar (broad archive support for unpack)

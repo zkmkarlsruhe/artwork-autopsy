@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.model import IntakeReport, JobStatus, SourceInfo
 from autopsy.domain.orchestration import (
     Phase,
@@ -43,6 +44,7 @@ def _ctx(host: NullSessionHost | None = None) -> PhaseCtx:
         host=host or NullSessionHost(),
         reasoner=None,
         storage=None,
+        analysis=STATIC_ANALYSIS,
     )
 
 

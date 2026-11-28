@@ -16,6 +16,7 @@ import pytest
 from autopsy.ai import throttle
 from autopsy.ai.throttle import LEDGER, call_with_fallback, model_trace
 from autopsy.ai.tiers import Capability, fallbacks_for
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.config import LLMSettings, Settings
 from autopsy.domain.model import InvestigationReport
 from autopsy.domain.pipeline import run_pipeline
@@ -275,5 +276,11 @@ async def test_a_transient_400_session_death_does_not_fail_fast(tmp_path: Path) 
         note="investigate: PARTIAL (provider 400)",
     )
     reasoner = _RecordingReasoner([dead])
-    await run_pipeline(job, reasoner=reasoner, storage=storage, limits=Limits(max_sessions=2))
+    await run_pipeline(
+        job,
+        reasoner=reasoner,
+        storage=storage,
+        limits=Limits(max_sessions=2),
+        analysis=STATIC_ANALYSIS,
+    )
     assert len(reasoner.calls) == 2

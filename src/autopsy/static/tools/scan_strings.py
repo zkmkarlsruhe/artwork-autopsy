@@ -20,6 +20,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.media_payload import media_container_of
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
 from autopsy.domain.url_hygiene import HOST_RE, clean_host, clean_url
@@ -69,7 +70,7 @@ def scan_strings(target: str, context: IntakeReport) -> list[Finding]:
     URLs + hostnames become NETWORK-layer dead-backend candidates; paths + versions become
     GUEST-layer hints. Pure Python — no ``strings`` binary needed, so it never degrades.
     """
-    if media_container_of(target):
+    if media_container_of(target, analysis=STATIC_ANALYSIS):
         return []  # media payload: chance bytes, not strings (see domain.media_payload)
     try:
         data = Path(target).read_bytes()[:_MAX_BYTES]

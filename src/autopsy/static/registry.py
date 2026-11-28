@@ -40,7 +40,7 @@ class ToolSpec:
     ``handles_magic`` targets it by CONTENT instead: a tuple of byte prefixes, any of which makes the
     tool applicable to a file whose extension says nothing. Classic Mac files carry their type in a
     resource fork, not in the name, so an extension-only dispatch silently skips every one of them —
-    a Max 2.x patch named ``borderpatrol3&4.NY`` reached no tool at all until this existed.
+    a Max 2.x patch named ``patch_demo1&4.NY`` reached no tool at all until this existed.
     An entry may be ``(offset, bytes)`` for a signature that does not sit at byte 0 (a QuickTime
     atom type follows its 4-byte size).
 

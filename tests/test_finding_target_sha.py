@@ -11,6 +11,7 @@ import hashlib
 from pathlib import Path
 
 from autopsy.ai.investigate import _merge_findings
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.model import Finding, IntakeReport, Layer, SourceInfo, finding_key
 from autopsy.domain.phases.findings import _add_findings_priority
 from autopsy.domain.phases.graph import _build_graph_phase
@@ -88,7 +89,7 @@ def test_graph_build_backfills_findings_folded_before_it(tmp_path: Path) -> None
     kb = IntakeReport(job_id="j", source=SourceInfo(key="local", filename="work.zip"))
     _add_findings(kb, [_f(str(root / "a.bin"))])
     assert kb.findings[0].target_sha256 is None  # no graph yet
-    _build_graph_phase(kb, tmp_path)
+    _build_graph_phase(kb, tmp_path, analysis=STATIC_ANALYSIS)
     assert kb.findings[0].target_sha256 == hashlib.sha256(b"payload").hexdigest()
 
 

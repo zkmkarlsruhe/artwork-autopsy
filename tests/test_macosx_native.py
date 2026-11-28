@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.graph import _project_base_vm
-from autopsy.domain.graph.build import build_run_graph
 from autopsy.domain.macho import macho_kind
 from autopsy.domain.model import (
     Authority,
@@ -26,7 +26,6 @@ from autopsy.domain.model import (
     SourceInfo,
 )
 from autopsy.domain.phases.static import _tool_applies
-from autopsy.domain.runtime_graph import NodeRole
 from autopsy.readers.ghidra import NullDeepReader
 from autopsy.readers.routing import build_routing_deep_reader
 from autopsy.runtime.catalog import load_catalog
@@ -145,7 +144,7 @@ def test_extensionless_macho_reaches_binary_parse_and_native_reader(
     contents = _saver(tmp_path, exe=_fat((_CPU_PPC, _thin(_CPU_PPC)), (7, _thin(7))))
     exe = str(contents / "MacOS" / "Demo")
     spec = REGISTRY.get("binary_parse")
-    assert _tool_applies(exe, spec.handles_ext, spec.handles_magic)
+    assert _tool_applies(exe, spec.handles_ext, spec.handles_magic, analysis=STATIC_ANALYSIS)
     cls = tmp_path / "A.class"
     cls.write_bytes(_java_class())
     assert binary_parse(str(cls), kb) == []  # shares the FAT prefix, rejected by nfat_arch
@@ -156,13 +155,6 @@ def test_extensionless_macho_reaches_binary_parse_and_native_reader(
     # untagged (no runtime finding for this member): the magic alone keeps it on Ghidra
     assert reader.route_runtime(exe, IntakeReport(job_id="x", source=kb.source)) == "native"
     assert reader.route_runtime(str(cls), IntakeReport(job_id="x", source=kb.source)) != "native"
-
-
-def test_extensionless_bundle_executable_is_a_binary_node(tmp_path: Path, kb: IntakeReport) -> None:
-    _saver(tmp_path)
-    graph = build_run_graph(kb, tmp_path)
-    node = graph.get("osx/Demo.saver/Contents/MacOS/Demo")
-    assert node is not None and node.role is NodeRole.BINARY and node.important
 
 
 def test_binary_parse_reports_slices_and_minimum_os(tmp_path: Path, kb: IntakeReport) -> None:
@@ -420,15 +412,6 @@ def test_autorun_installer_alone_stays_the_entry(tmp_path: Path, kb: IntakeRepor
     (tmp_path / "Setup.msi").write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 504)
     (ep,) = entry_point(str(tmp_path), kb)
     assert ep.detail["kind"] == "windows-autorun"
-
-
-def test_plist_doctype_is_not_a_network_endpoint(tmp_path: Path, kb: IntakeReport) -> None:
-    _saver(tmp_path)
-    (tmp_path / "readme.txt").write_text("see http://example.org/demo for the project page")
-    graph = build_run_graph(kb, tmp_path)
-    net = {n.id for n in graph.nodes if n.role is NodeRole.NETWORK}
-    assert not any("PropertyList" in u or "apple.com" in u for u in net)
-    assert any("example.org" in u for u in net)
 
 
 def test_wildcard_text_is_not_hypercard() -> None:

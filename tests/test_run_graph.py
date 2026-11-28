@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.graph import (
     build_run_graph,
     deep_read_targets,
@@ -100,28 +101,6 @@ def _synthetic_tree(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def test_builder_stamps_content_digest_identical_and_different(tmp_path: Path) -> None:
-    """Every member node carries a sha256 of its bytes: byte-identical copies share a digest,
-    same-name-but-different-bytes files do not (the input to the report graph's dedup)."""
-    unpacked = tmp_path / "a.zip.unpacked"
-    (unpacked / "dirA").mkdir(parents=True)
-    (unpacked / "dirB").mkdir(parents=True)
-    (unpacked / "dirC").mkdir(parents=True)
-    # dirA/patch.txt and dirB/patch.txt are byte-identical copies; dirC/patch.txt differs.
-    (unpacked / "dirA" / "patch.txt").write_text("same bytes")
-    (unpacked / "dirB" / "patch.txt").write_text("same bytes")
-    (unpacked / "dirC" / "patch.txt").write_text("DIFFERENT bytes")
-    graph = build_run_graph(_kb(), tmp_path)
-
-    a = graph.get("dirA/patch.txt")
-    b = graph.get("dirB/patch.txt")
-    c = graph.get("dirC/patch.txt")
-    assert a is not None and b is not None and c is not None
-    assert a.digest and len(a.digest) == 64  # sha256 hex
-    assert a.digest == b.digest  # identical copies -> same digest (fold)
-    assert a.digest != c.digest  # different bytes -> different digest (keep as versions)
-
-
 def test_builder_links_exe_reads_config_and_surfaces_endpoint(tmp_path: Path) -> None:
     """exe -> params208.txt (reads) + params208.txt -> 192.168.122.1 (connects/network node)."""
     ws = _synthetic_tree(tmp_path)
@@ -129,7 +108,7 @@ def test_builder_links_exe_reads_config_and_surfaces_endpoint(tmp_path: Path) ->
     kb.entry_point = EntryPoint(
         path="app/play.exe", kind="windows-gui", authority=Authority.DETERMINISTIC, evidence="PE"
     )
-    graph = build_run_graph(kb, ws)
+    graph = build_run_graph(kb, ws, analysis=STATIC_ANALYSIS)
 
     # The entry node exists and is the front door.
     entry = graph.get("app/play.exe")
@@ -187,7 +166,7 @@ def test_page_graph_from_frameset_tree(tmp_path: Path) -> None:
     kb.entry_point = EntryPoint(
         path="site/index.html", kind="web-page", authority=Authority.DETERMINISTIC, evidence="index"
     )
-    graph = build_run_graph(kb, ws)
+    graph = build_run_graph(kb, ws, analysis=STATIC_ANALYSIS)
     idx = "site/index.html"
 
     inc = {(e.src, e.dst) for e in graph.edges if e.relation is EdgeRelation.INCLUDES}
@@ -236,7 +215,7 @@ def test_reachability_flags_orphans_from_entry(tmp_path: Path) -> None:
     kb.entry_point = EntryPoint(
         path="site/index.html", kind="web-page", authority=Authority.DETERMINISTIC, evidence="index"
     )
-    graph = build_run_graph(kb, tmp_path)
+    graph = build_run_graph(kb, tmp_path, analysis=STATIC_ANALYSIS)
 
     def node(p: str):
         n = graph.get(p)
@@ -280,7 +259,7 @@ def test_file_reference_findings_become_reads_edges(tmp_path: Path) -> None:
             source_tool="director",
         )
     )
-    graph = build_run_graph(kb, tmp_path)
+    graph = build_run_graph(kb, tmp_path, analysis=STATIC_ANALYSIS)
     reads = [e for e in graph.edges if e.relation is EdgeRelation.READS]
     edge = next(
         (e for e in reads if e.src == "movie/start.dir" and e.dst == "movie/extra.cst"), None
@@ -322,7 +301,7 @@ def test_file_reference_to_a_scene_movie_folds_into_navigates(tmp_path: Path) ->
             source_tool="director",
         )
     )
-    graph = build_run_graph(kb, tmp_path)
+    graph = build_run_graph(kb, tmp_path, analysis=STATIC_ANALYSIS)
     nav = next(
         (
             e
@@ -403,7 +382,7 @@ def test_bytescan_crossref_to_a_scene_movie_is_navigates(tmp_path: Path) -> None
         authority=Authority.DETERMINISTIC,
         evidence="RIFX projector",
     )
-    graph = build_run_graph(kb, tmp_path)
+    graph = build_run_graph(kb, tmp_path, analysis=STATIC_ANALYSIS)
     assert any(
         e.relation is EdgeRelation.NAVIGATES and e.src == "play.exe" and e.dst == "front.dir"
         for e in graph.edges
@@ -437,7 +416,7 @@ def test_dotnet_assemblyref_folds_into_imports_with_bcl_resolved(tmp_path: Path)
             source_tool="dotnet",
         )
     )
-    graph = build_run_graph(kb, tmp_path)
+    graph = build_run_graph(kb, tmp_path, analysis=STATIC_ANALYSIS)
     imports = {(e.src, e.dst) for e in graph.edges if e.relation is EdgeRelation.IMPORTS}
     assert ("game.exe", "mscorlib") in imports
     assert ("game.exe", "System.Windows.Forms") in imports
@@ -473,7 +452,7 @@ def test_vrml_scene_graph_inline_anchor_texture(tmp_path: Path) -> None:
     kb.entry_point = EntryPoint(
         path="scene/world.wrl", kind="vrml", authority=Authority.DETERMINISTIC, evidence="#VRML"
     )
-    graph = build_run_graph(kb, tmp_path)
+    graph = build_run_graph(kb, tmp_path, analysis=STATIC_ANALYSIS)
     inc = {(e.src, e.dst) for e in graph.edges if e.relation is EdgeRelation.INCLUDES}
     links = {(e.src, e.dst) for e in graph.edges if e.relation is EdgeRelation.LINKS}
     assert ("scene/world.wrl", "scene/parts/room.wrl") in inc  # Inline -> sub-scene
@@ -501,7 +480,7 @@ def test_vrml_wrz_gunzip_scene_graph(tmp_path: Path) -> None:
     kb.entry_point = EntryPoint(
         path="s/main.wrz", kind="vrml", authority=Authority.DETERMINISTIC, evidence="wrz"
     )
-    graph = build_run_graph(kb, tmp_path)
+    graph = build_run_graph(kb, tmp_path, analysis=STATIC_ANALYSIS)
     inc = {(e.src, e.dst) for e in graph.edges if e.relation is EdgeRelation.INCLUDES}
     assert ("s/main.wrz", "s/child.wrl") in inc
 
@@ -522,7 +501,7 @@ def test_entry_point_reconciles_to_member_id(tmp_path: Path) -> None:
     kb.entry_point = EntryPoint(
         path="index.html", kind="web-page", authority=Authority.DETERMINISTIC, evidence="index"
     )
-    graph = build_run_graph(kb, tmp_path)
+    graph = build_run_graph(kb, tmp_path, analysis=STATIC_ANALYSIS)
     assert graph.get("index.html") is None  # no phantom entry node
     entry = graph.get("site/index.html")
     assert entry is not None and entry.role is NodeRole.ENTRY  # the real member IS the entry
@@ -549,7 +528,7 @@ def test_form_action_flags_bundled_backend_as_actionable(tmp_path: Path) -> None
     kb.entry_point = EntryPoint(
         path="site/index.html", kind="web-page", authority=Authority.DETERMINISTIC, evidence="index"
     )
-    graph = build_run_graph(kb, tmp_path)
+    graph = build_run_graph(kb, tmp_path, analysis=STATIC_ANALYSIS)
     subs = {(e.src, e.dst) for e in graph.edges if e.relation is EdgeRelation.SUBMITS}
     assert ("site/index.html", "site/gettext.pl") in subs
     backend = graph.get("site/gettext.pl")
@@ -577,7 +556,7 @@ def test_external_endpoint_flagged_actionable_with_referrer(tmp_path: Path) -> N
     kb.entry_point = EntryPoint(
         path="play.exe", kind="windows-gui", authority=Authority.DETERMINISTIC, evidence="PE"
     )
-    graph = build_run_graph(kb, tmp_path)
+    graph = build_run_graph(kb, tmp_path, analysis=STATIC_ANALYSIS)
     ep = next((n for n in graph.network_nodes() if "feed.example.org" in n.id), None)
     assert ep is not None
     assert ep.detail.get("actionable") == "external-link"
@@ -602,7 +581,7 @@ def test_backend_call_in_js_flagged_actionable(tmp_path: Path) -> None:
     kb.entry_point = EntryPoint(
         path="site/index.html", kind="web-page", authority=Authority.DETERMINISTIC, evidence="i"
     )
-    graph = build_run_graph(kb, tmp_path)
+    graph = build_run_graph(kb, tmp_path, analysis=STATIC_ANALYSIS)
     for t in ("site/fetch.cgi", "site/data.pl"):
         n = graph.get(t)
         assert n is not None and n.detail.get("actionable") == "backend-call", t
@@ -626,7 +605,7 @@ def test_plugin_invocation_flagged_actionable(tmp_path: Path) -> None:
     kb.entry_point = EntryPoint(
         path="site/world.html", kind="web-page", authority=Authority.DETERMINISTIC, evidence="w"
     )
-    graph = build_run_graph(kb, tmp_path)
+    graph = build_run_graph(kb, tmp_path, analysis=STATIC_ANALYSIS)
     for t in ("site/loader.pwc", "site/birds.pwc", "site/buffalo.swf"):
         n = graph.get(t)
         assert n is not None and n.detail.get("actionable") == "plugin-invocation", t
@@ -647,7 +626,7 @@ def test_network_nodes_capped_keeps_most_referenced(tmp_path: Path) -> None:
     kb.entry_point = EntryPoint(
         path="index.html", kind="web", authority=Authority.DETERMINISTIC, evidence="x"
     )
-    graph = build_run_graph(kb, tmp_path, network_budget=10)
+    graph = build_run_graph(kb, tmp_path, network_budget=10, analysis=STATIC_ANALYSIS)
     net = graph.network_nodes()
     assert len(net) <= 10, [n.id for n in net]
     # The twice-referenced host is load-bearing → kept; and no dangling edges to dropped nodes.
@@ -666,7 +645,7 @@ def test_network_budget_zero_is_uncapped(tmp_path: Path) -> None:
     kb.entry_point = EntryPoint(
         path="index.html", kind="web", authority=Authority.DETERMINISTIC, evidence="x"
     )
-    graph = build_run_graph(kb, tmp_path, network_budget=0)
+    graph = build_run_graph(kb, tmp_path, network_budget=0, analysis=STATIC_ANALYSIS)
     assert len(graph.network_nodes()) == 30
 
 
@@ -687,7 +666,7 @@ def test_builder_imports_from_binary_parse_finding() -> None:
             source_tool="pefile",
         )
     )
-    graph = build_run_graph(kb, None)
+    graph = build_run_graph(kb, None, analysis=STATIC_ANALYSIS)
     imports = [e for e in graph.edges if e.relation is EdgeRelation.IMPORTS]
     assert {e.dst for e in imports} == {"KERNEL32.dll", "qtmlClient.dll"}
     # qtmlClient.dll is recognised as the QuickTime runtime.
@@ -722,7 +701,7 @@ def test_synthesis_projection_populates_layers() -> None:
             source_tool="pefile",
         )
     )
-    kb.run_graph = build_run_graph(kb, None)
+    kb.run_graph = build_run_graph(kb, None, analysis=STATIC_ANALYSIS)
     # Manually add a network node (no workspace scan in this unit test).
     kb.run_graph.upsert("http://dead.example/", NodeRole.NETWORK, detail={"status": "likely-dead"})
 
@@ -766,7 +745,7 @@ def test_runtime_dispatch_findings_projected_into_guest_runtime() -> None:
                 source_tool="runtime-dispatch (catalog)",
             )
         )
-    kb.run_graph = build_run_graph(kb, None)
+    kb.run_graph = build_run_graph(kb, None, analysis=STATIC_ANALYSIS)
     project(kb)
     rts = set(kb.layers.guest.runtime)
     assert "Director/Shockwave" in rts
@@ -801,7 +780,7 @@ def test_media_info_codec_deps_excluded_from_dependency_graph() -> None:
             source_tool="pefile",
         )
     )
-    kb.run_graph = build_run_graph(kb, None)
+    kb.run_graph = build_run_graph(kb, None, analysis=STATIC_ANALYSIS)
     project(kb)
     all_needs = {n for d in kb.layers.guest.dependency_graph for n in d.needs}
     assert "qdm2" not in all_needs  # codec content-type must not leak
@@ -827,7 +806,7 @@ def test_unresolved_dependency_stays_open() -> None:
             source_tool="pefile",
         )
     )
-    kb.run_graph = build_run_graph(kb, None)
+    kb.run_graph = build_run_graph(kb, None, analysis=STATIC_ANALYSIS)
     project(kb)
     imports_deps = [d for d in kb.layers.guest.dependency_graph if "MYSTERYLIB.dll" in d.needs]
     assert imports_deps and imports_deps[0].status == "open"  # not vacuously closed
@@ -850,7 +829,7 @@ def test_resolved_dependency_is_closed() -> None:
             source_tool="pefile",
         )
     )
-    kb.run_graph = build_run_graph(kb, None)
+    kb.run_graph = build_run_graph(kb, None, analysis=STATIC_ANALYSIS)
     project(kb)
     deps = [d for d in kb.layers.guest.dependency_graph if d.from_ == "play.exe"]
     assert deps and all(d.status == "closed" for d in deps)

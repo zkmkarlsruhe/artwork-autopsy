@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.model import Confidence, IntakeReport, Layer
 from autopsy.static.registry import REGISTRY
 from autopsy.static.tools.max_patch import max_patch
@@ -435,7 +436,7 @@ def test_non_patch_binary_is_not_claimed(tmp_path: Path, empty_kb: IntakeReport)
 def test_extension_less_patch_reaches_the_tool(tmp_path: Path, empty_kb: IntakeReport) -> None:
     """Regression: the classic-Mac case — no extension, so only ``handles_magic`` can route it.
 
-    The static phase filtered tools by suffix alone, so a Max 2.x patch named ``borderpatrol3&4.NY``
+    The static phase filtered tools by suffix alone, so a Max 2.x patch named ``patch_demo1&4.NY``
     was never handed to any tool: the reader worked, the pipeline just never called it.
     """
     from autopsy.domain.phases.static import _tool_applies
@@ -443,16 +444,20 @@ def test_extension_less_patch_reaches_the_tool(tmp_path: Path, empty_kb: IntakeR
     spec = REGISTRY.get("max_patch")
     assert spec.handles_magic  # the tool declares content-based routing
 
-    binary = tmp_path / "borderpatrol3&4.NY"
+    binary = tmp_path / "patch_demo1&4.NY"
     binary.write_bytes(_Pmax().stmt("v2").stmt("#N", "vpatcher", 0, 0, 10, 10).bytes())
-    text = tmp_path / "borderpatrol3&4.DK"
+    text = tmp_path / "patch_demo1&4.DK"
     text.write_bytes(b"max v2;\r#N vpatcher 0 0 10 10;\r#P pop;\r")
     other = tmp_path / "READ ME"
     other.write_bytes(b"just a note\n")
 
     for f in (binary, text):
-        assert _tool_applies(str(f), spec.handles_ext, spec.handles_magic), f.name
-    assert not _tool_applies(str(other), spec.handles_ext, spec.handles_magic)
+        assert _tool_applies(
+            str(f), spec.handles_ext, spec.handles_magic, analysis=STATIC_ANALYSIS
+        ), f.name
+    assert not _tool_applies(
+        str(other), spec.handles_ext, spec.handles_magic, analysis=STATIC_ANALYSIS
+    )
 
 
 # ---------------------------------------------------------------------------

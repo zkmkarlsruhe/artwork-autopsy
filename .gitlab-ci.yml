@@ -49,6 +49,7 @@ check:
     # framework-isolation seams + the existing gates
     - poetry run python scripts/check_import_ban.py
     - poetry run ruff check src tests
+    - poetry run ruff format --check src tests
     - poetry run mypy src/autopsy/domain src/autopsy/ai src/autopsy/readers
     - poetry run pytest
   rules:

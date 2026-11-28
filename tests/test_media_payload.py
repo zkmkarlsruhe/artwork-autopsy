@@ -7,6 +7,7 @@ import asyncio
 import struct
 from pathlib import Path
 
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.graph import build_run_graph
 from autopsy.domain.media_payload import media_container, media_container_of, media_text_chunks
 from autopsy.domain.model import IntakeReport, SourceInfo
@@ -114,7 +115,7 @@ def test_mdat_noise_yields_no_endpoint_and_no_reads_edge(tmp_path: Path) -> None
             "sibling.dat": b"data",
         },
     )
-    graph = build_run_graph(_kb(), tmp_path)
+    graph = build_run_graph(_kb(), tmp_path, analysis=STATIC_ANALYSIS)
     assert _endpoints(graph) == set()
     assert not [e for e in graph.edges if e.relation is EdgeRelation.READS]
     for name in ("clip.mov", "noext"):
@@ -134,9 +135,11 @@ def test_finder_type_media_skips_payload_and_resource_fork(tmp_path: Path) -> No
             "sibling.dat": b"data",
         },
     )
-    assert media_container_of(root / "Picture 1") == "pict"
-    assert media_container_of(root / "._Picture 1") == "pict"  # the sidecar as deep-read carrier
-    graph = build_run_graph(_kb(), tmp_path)
+    assert media_container_of(root / "Picture 1", analysis=STATIC_ANALYSIS) == "pict"
+    assert (
+        media_container_of(root / "._Picture 1", analysis=STATIC_ANALYSIS) == "pict"
+    )  # the sidecar as deep-read carrier
+    graph = build_run_graph(_kb(), tmp_path, analysis=STATIC_ANALYSIS)
     assert _endpoints(graph) == set()
     assert not [e for e in graph.edges if e.relation is EdgeRelation.READS]
 
@@ -150,7 +153,7 @@ def test_href_text_sample_url_is_kept(tmp_path: Path) -> None:
     kb.findings.extend(qt_behavior(str(root / "tour.mov"), kb))
     fetch = [f for f in kb.findings if f.kind == "fetch-mechanism"]
     assert fetch and fetch[0].detail["urls"] == ["http://www.netartwork.org/room2"]
-    graph = build_run_graph(kb, tmp_path)
+    graph = build_run_graph(kb, tmp_path, analysis=STATIC_ANALYSIS)
     eps = _endpoints(graph)
     assert any("netartwork.org" in e for e in eps), eps
     assert not any("payload-noise" in e or "wmr" in e.lower() for e in eps), eps
@@ -163,7 +166,7 @@ def test_dref_alias_becomes_a_reads_edge(tmp_path: Path) -> None:
     kb.findings.extend(qt_behavior(str(root / "ref.mov"), kb))
     refs = [f for f in kb.findings if f.kind == "file-reference"]
     assert refs and refs[0].detail["references"] == ["FOOTAGE.MOV"]
-    graph = build_run_graph(kb, tmp_path)
+    graph = build_run_graph(kb, tmp_path, analysis=STATIC_ANALYSIS)
     assert any(
         e.relation is EdgeRelation.READS and e.src == "ref.mov" and e.dst == "FOOTAGE.MOV"
         for e in graph.edges
@@ -173,7 +176,7 @@ def test_dref_alias_becomes_a_reads_edge(tmp_path: Path) -> None:
 def test_aiff_annotation_url_is_kept_sample_noise_is_not(tmp_path: Path) -> None:
     root = _ws(tmp_path, {"voice.aif": _aiff(b"recorded for http://www.netartwork.org/radio")})
     assert media_text_chunks(root / "voice.aif") == ["recorded for http://www.netartwork.org/radio"]
-    graph = build_run_graph(_kb(), tmp_path)
+    graph = build_run_graph(_kb(), tmp_path, analysis=STATIC_ANALYSIS)
     eps = _endpoints(graph)
     assert any("netartwork.org/radio" in e for e in eps), eps
     assert not any("wmr" in e.lower() for e in eps), eps
@@ -196,7 +199,7 @@ def test_relative_href_links_the_bundled_movie(tmp_path: Path) -> None:
     )
     kb = _kb()
     kb.findings.extend(qt_behavior(str(root / "tour.mov"), kb))
-    graph = build_run_graph(kb, tmp_path)
+    graph = build_run_graph(kb, tmp_path, analysis=STATIC_ANALYSIS)
     assert any(e.src == "tour.mov" and e.dst == "room2.mov" for e in graph.edges)
 
 
@@ -205,7 +208,7 @@ def test_iso_media_reaches_the_structural_parser() -> None:
     from autopsy.static.registry import REGISTRY
 
     spec = REGISTRY.get("qt_behavior")
-    assert _tool_applies("clip.mp4", spec.handles_ext, spec.handles_magic)
+    assert _tool_applies("clip.mp4", spec.handles_ext, spec.handles_magic, analysis=STATIC_ANALYSIS)
 
 
 def test_malformed_list_chunk_does_not_raise(tmp_path: Path) -> None:
@@ -237,6 +240,6 @@ def test_image_metadata_url_is_kept(tmp_path: Path) -> None:
             target_path=str(root / "still.png"),
         )
     )
-    eps = _endpoints(build_run_graph(kb, tmp_path))
+    eps = _endpoints(build_run_graph(kb, tmp_path, analysis=STATIC_ANALYSIS))
     assert any("netartwork.org/still" in e for e in eps), eps
     assert not any("payload-noise" in e for e in eps), eps

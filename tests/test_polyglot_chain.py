@@ -35,6 +35,7 @@ from pathlib import Path
 import pytest
 
 from autopsy.ai.pydanticai import StubReasoner
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.behavior_map import BehaviorMap, BehaviorNodeKind, BehaviorRelation
 from autopsy.domain.model import IntakeReport, Job, JobContext, JobStatus, SourceInfo
 from autopsy.domain.pipeline import run_pipeline
@@ -84,7 +85,11 @@ async def kb(tmp_path: Path) -> IntakeReport:
         NullDeepReader(), subreaders={"server_script": build_source_code_deep_reader()}
     )
     return await run_pipeline(
-        job, reasoner=StubReasoner(), storage=storage, deep_reader=deep_reader
+        job,
+        reasoner=StubReasoner(),
+        storage=storage,
+        deep_reader=deep_reader,
+        analysis=STATIC_ANALYSIS,
     )
 
 

@@ -23,7 +23,9 @@ python3 scripts/check_sizes.py
 ## Repo specifics
 
 - `docs/ENGINEERING.md` is this repo's architecture charter (hexagonal, framework isolation). It refines the shared rules; where it is more specific, it wins.
-- `domain/` is pure: no I/O, no framework imports. Concrete libraries are imported only in their adapter; `scripts/check_import_ban.py` and ruff `TID251` enforce it.
+- `domain/` imports no framework or adapter. It reads the unpacked workspace only through
+  `domain/workspace.py`, never writes, and never touches the network. Concrete libraries belong to their adapters.
+  `scripts/check_import_ban.py` and ruff `TID251` enforce the import boundaries.
 - A new runtime is catalog data in `src/autopsy/runtime/runtime-catalog.yaml` first, code only if a deep-reader is needed (see `docs/CONTRIBUTING-MODULES.md`).
 - Side-car tests carry the `integration` marker; the default `pytest` run stays without them.
 - Bench or test runs against the LLM gateway use rationed tokens: none without explicit approval.

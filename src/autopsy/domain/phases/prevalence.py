@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 from autopsy.domain.model import IntakeReport
 from autopsy.domain.phases._shared import _unpacked_members, _unpacked_root
 from autopsy.domain.ports import SessionHost
+from autopsy.domain.workspace import digest_member, file_size, regular_file
 
 #: A release version in a file name: ``-1.4.2`` / ``_2.0.1`` / ``.13.0.2`` before the extension(s).
 #: Three or more parts: a two-part ``app-2.1.js`` is too common a name to identify one library.
@@ -40,20 +41,18 @@ def name_key(rel: str) -> str:
 
 
 def member_digest(path: str | Path, sidecar: Path | None = None) -> str:
-    """The member's content digest — the run graph's (:func:`_digest_member`: data fork + a folded
+    """The member's content digest — the run graph's (:func:`~autopsy.domain.workspace.digest_member`: data fork + a folded
     AppleDouble resource fork, so two files sharing a data fork but not their authored resource
     fork are different files). ``""`` for an empty, unreadable or oversized file (an empty file's
     hash is shared by every work and says nothing)."""
-    from autopsy.domain.graph.build import _digest_member
-
     try:
         p = Path(path)
-        size = p.stat().st_size + (sidecar.stat().st_size if sidecar is not None else 0)
-        if not p.is_file() or not 0 < size <= _MAX_HASH_BYTES:
+        size = file_size(p) + (file_size(sidecar) if sidecar is not None else 0)
+        if not regular_file(p) or not 0 < size <= _MAX_HASH_BYTES:
             return ""  # (an empty data fork with a resource fork is a classic-Mac program: kept)
     except OSError:
         return ""
-    return _digest_member(p, sidecar)
+    return digest_member(p, sidecar)
 
 
 def work_key(kb: IntakeReport, job_id: str = "") -> str:

@@ -14,6 +14,7 @@ import re
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
+from autopsy.domain.analysis_ports import AnalysisTools, ToolRegistry
 from autopsy.domain.model import (
     Confidence,
     Finding,
@@ -41,10 +42,12 @@ from autopsy.domain.scoping import (
     work_provided_kind,
 )
 from autopsy.domain.scoping.opaque import _ARTWORK_SOURCE_EXTS, AUTHORED_DOC_EXTS
-from autopsy.static.registry import REGISTRY
+from autopsy.domain.workspace import read_prefix, resolved_path
 
 
-def _member_scan_ticker(progress: Progress | None, total_members: int) -> Callable[[], None] | None:
+def _member_scan_ticker(
+    progress: Progress | None, total_members: int, registry: ToolRegistry
+) -> Callable[[], None] | None:
     """A throttled per-(toolxtarget) tick → ``members_done/members_total`` progress events.
 
     ``_run_static_tools`` iterates tool-outer x target-inner, so raw ticks overcount members by the
@@ -53,7 +56,7 @@ def _member_scan_ticker(progress: Progress | None, total_members: int) -> Callab
     """
     if progress is None or total_members <= 0:
         return None
-    tools = max(1, len(REGISTRY.for_phase(1)))
+    tools = max(1, len(registry.for_phase(1)))
     total_ticks = tools * total_members
     step = max(25 * tools, total_ticks // 100)
     ticks = 0
@@ -83,31 +86,27 @@ _REF_READ_CAP = 8 << 20
 _REF_FILES_CAP = 400
 
 
-def _is_authored(path: Path) -> bool:
+def _is_authored(path: Path, analysis: AnalysisTools) -> bool:
     """An AUTHORED document by extension or content: a Director movie/cast, a Flash movie, a
     HyperStudio/HyperCard stack, or imperative source — the work's own decompilable content."""
     if path.name.startswith("._") or is_generated_file(path.name):
         return False  # a sidecar carries its data fork's name; a minified lib is not the artist's
     if path.suffix.lower() in AUTHORED_DOC_EXTS | _ARTWORK_SOURCE_EXTS:
         return True
-    # function-level: the static-tools package self-registers on import and imports the domain back.
-    from autopsy.readers.hyperstudio import looks_like_hyperstudio_stack
-    from autopsy.static.tools.director_cast import looks_like_director_container
-    from autopsy.static.tools.mac_resource import finder_type
+    formats = analysis.formats
 
     p = str(path)
     return (
-        looks_like_director_container(p)
-        or looks_like_hyperstudio_stack(p)
-        or finder_type(p) == "STAK"
+        formats.director_container(p)
+        or formats.hyperstudio_stack(p)
+        or formats.finder_type(p) == "STAK"
     )
 
 
 def _strings_of(path: Path) -> str:
     """The printable strings of a file (bounded read), joined — never raises."""
     try:
-        with path.open("rb") as fh:
-            data = fh.read(_REF_READ_CAP)
+        data = read_prefix(path, _REF_READ_CAP)
     except OSError:
         return ""
     return "\n".join(r.decode("mac_roman") for r in _STRING_RUN.findall(data))
@@ -119,6 +118,7 @@ def _keep_facts(
     members: list[str],
     candidates: list[ScopeCandidate],
     auto_roots: set[str],
+    analysis: AnalysisTools,
 ) -> dict[str, list[str]]:
     """Deterministic reasons an AMBIGUOUS candidate (not a named runtime) holds the WORK, per root.
 
@@ -132,13 +132,13 @@ def _keep_facts(
         return {}
     base = _unpacked_root(workspace)
     entry = kb.entry_point.path if kb.entry_point is not None else ""
-    authored = {m for m in members if _is_authored(base / m)}
-    base_prefix = f"{base.resolve()}/"
+    authored = {m for m in members if _is_authored(base / m, analysis)}
+    base_prefix = f"{resolved_path(base)}/"
     ref_findings: list[tuple[str, set[str]]] = []
     for f in kb.findings:
         refs = f.detail.get("references")
         if f.kind == "file-reference" and isinstance(refs, list) and f.target_path:
-            tp = str(Path(f.target_path).resolve())
+            tp = str(resolved_path(Path(f.target_path)))
             rel = tp[len(base_prefix) :] if tp.startswith(base_prefix) else f.target_path
             ref_findings.append((rel, name_tokens("\n".join(str(r) for r in refs))))
     strings: dict[str, set[str]] = {}
@@ -185,6 +185,7 @@ async def _scope_phase(
     workspace: Path,
     *,
     reasoner: Reasoner,
+    analysis: AnalysisTools,
     on_activity: Callable[[str], None] | None = None,
     cancel: Callable[[], bool] | None = None,
 ) -> None:
@@ -201,7 +202,7 @@ async def _scope_phase(
     # The deterministic VETO: an ambiguous candidate that holds / is referenced as the work is never
     # collapsed, whatever the specialist says (it collapsed a disc's whole movie folder once). The
     # specialist still sees the facts, so its reason can engage with them.
-    keep = _keep_facts(kb, workspace, members, candidates, auto_roots)
+    keep = _keep_facts(kb, workspace, members, candidates, auto_roots, analysis)
     candidates = [dataclasses.replace(c, facts=tuple(keep.get(c.root, ()))) for c in candidates]
     verdicts = []
     if cancel is None or not cancel():
@@ -251,6 +252,12 @@ async def _scope_phase(
                     judged_by="deterministic",
                 )
             )
+    _record_opaque_subtrees(kb, members, records)
+
+
+def _record_opaque_subtrees(
+    kb: IntakeReport, members: list[str], records: list[OpaqueSubtreeRecord]
+) -> None:
     for r in records:
         # Deterministic, whoever judged it: an installer of the work's own program and a disc's
         # "To Your System Folder" are the work's delivery, not a third-party runtime.
@@ -318,8 +325,7 @@ def _is_executable(path: Path) -> bool:
     """A member that runs: an executable by magic (PEF also behind a projector's 4-byte tag), or an
     AppleDouble sidecar whose FinderInfo (entry 9) says ``APPL``."""
     try:
-        with path.open("rb") as fh:
-            head = fh.read(512)
+        head = read_prefix(path, 512)
     except OSError:
         return False
     if head.startswith(_EXEC_MAGIC) or b"Joy!peff" in head[:16]:

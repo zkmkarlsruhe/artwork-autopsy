@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.model import (
     ContentCopies,
     DecompileResult,
@@ -69,7 +70,7 @@ def _missing(target: str) -> Finding:
 
 
 def _use(monkeypatch: pytest.MonkeyPatch, *specs: _Spec) -> None:
-    monkeypatch.setattr(static_phase.REGISTRY, "for_phase", lambda phase: list(specs))
+    monkeypatch.setattr(STATIC_ANALYSIS, "for_phase", lambda phase: list(specs))
 
 
 @pytest.mark.parametrize("workers", [1, 4])
@@ -79,8 +80,12 @@ def test_tool_missing_is_one_finding_per_job(
     _use(monkeypatch, _Spec("fake", lambda t: [_missing(t)]))
     kb = _kb()
     targets = [f"m{i}" for i in range(30)]
-    static_phase._run_static_tools(kb, tmp_path, 1, targets, max_workers=workers)
-    static_phase._run_static_tools(kb, tmp_path, 1, ["bundle.zip"])  # a later pass merges in
+    static_phase._run_static_tools(
+        kb, tmp_path, 1, targets, max_workers=workers, analysis=STATIC_ANALYSIS
+    )
+    static_phase._run_static_tools(
+        kb, tmp_path, 1, ["bundle.zip"], analysis=STATIC_ANALYSIS
+    )  # a later pass merges in
     hits = [f for f in kb.findings if f.kind == "tool-missing"]
     assert len(hits) == 1
     assert hits[0].target_path is None
@@ -98,7 +103,9 @@ def test_unpack_does_not_reextract_an_expanded_archive(
     (tmp_path / "disc.iso").write_bytes(b"x")
     (tmp_path / "disc.iso.unpacked").mkdir()
     (tmp_path / "other.zip").write_bytes(b"x")
-    static_phase._run_static_tools(_kb(), tmp_path, 1, ["disc.iso", "other.zip"])
+    static_phase._run_static_tools(
+        _kb(), tmp_path, 1, ["disc.iso", "other.zip"], analysis=STATIC_ANALYSIS
+    )
     assert calls == ["other.zip"]
 
 
@@ -115,7 +122,9 @@ def test_bulk_metadata_yields_to_structural_findings_under_budget(
         _Spec("z_struct", lambda t: [_f("runtime", t)]),
     )
     kb = _kb()
-    static_phase._run_static_tools(kb, tmp_path, 1, [f"m{i}" for i in range(8)])
+    static_phase._run_static_tools(
+        kb, tmp_path, 1, [f"m{i}" for i in range(8)], analysis=STATIC_ANALYSIS
+    )
     kinds = [f.kind for f in kb.findings]
     assert kinds.count("runtime") == 8
     assert kinds.count("metadata") == 2
@@ -186,7 +195,13 @@ async def test_identical_casts_are_decompiled_once_and_cap_counts_distinct(
 ) -> None:
     kb = _casts(tmp_path)
     reader = _Recorder()
-    await _deep_read_phase(kb, tmp_path, deep_reader=reader, limits=Limits(decompile_target_cap=2))
+    await _deep_read_phase(
+        kb,
+        tmp_path,
+        deep_reader=reader,
+        limits=Limits(decompile_target_cap=2),
+        analysis=STATIC_ANALYSIS,
+    )
     # cap 2 over 4 nodes used to read p1 + p2 (identical); now it reads both DISTINCT movies.
     assert sorted(reader.seen) == ["p1.cast-0.dir", "p4.cast-0.dir"]
     assert all(n.deep_read for n in kb.run_graph.nodes)
@@ -213,7 +228,13 @@ async def test_identical_casts_are_decompiled_once_and_cap_counts_distinct(
 async def test_cast_copy_of_a_top_n_read_is_not_reread(tmp_path: Path) -> None:
     kb = _casts(tmp_path, important="p2.cast-0.dir")
     reader = _Recorder()
-    await _deep_read_phase(kb, tmp_path, deep_reader=reader, limits=Limits(decompile_target_cap=1))
+    await _deep_read_phase(
+        kb,
+        tmp_path,
+        deep_reader=reader,
+        limits=Limits(decompile_target_cap=1),
+        analysis=STATIC_ANALYSIS,
+    )
     assert sorted(reader.seen) == ["p2.cast-0.dir", "p4.cast-0.dir"]
     notes = [f for f in kb.findings if f.source_tool == "deep-read (content dedup)"]
     assert notes[0].detail["read_as"] == "p2.cast-0.dir"
@@ -234,7 +255,7 @@ async def test_identical_executables_are_not_deduplicated(tmp_path: Path) -> Non
         ]
     )
     reader = _Recorder()
-    await _deep_read_phase(kb, tmp_path, deep_reader=reader)
+    await _deep_read_phase(kb, tmp_path, deep_reader=reader, analysis=STATIC_ANALYSIS)
     assert reader.seen == ["player.exe", "player.exe"]
     assert not [f for f in kb.findings if f.source_tool == "deep-read (content dedup)"]
 
@@ -327,7 +348,7 @@ async def test_same_basename_groups_keep_distinct_owners_through_to_causal(tmp_p
     kb.run_graph = RunGraph(
         nodes=[GraphNode(id=i, role=NodeRole.ASSET, important=True) for i in ids]
     )
-    await _deep_read_phase(kb, tmp_path, deep_reader=_Decompiler())
+    await _deep_read_phase(kb, tmp_path, deep_reader=_Decompiler(), analysis=STATIC_ANALYSIS)
     assert sorted(r.from_member for r in kb.decompile_results) == ["a/m.dir", "b/m.dir"]
     await _causal_phase(kb, tmp_path, list(ids), deep_reader=_Scanner("x.txt"))  # type: ignore[arg-type]
     owners = sorted(str(f.target_path) for f in kb.findings if f.kind == "causal-endpoint")
@@ -400,7 +421,9 @@ class _RiskRecorder(_Recorder):
 @pytest.mark.asyncio
 async def test_fidelity_risk_of_identical_copies_is_one_risk_naming_them(tmp_path: Path) -> None:
     kb = _casts(tmp_path)
-    await _deep_read_phase(kb, tmp_path, deep_reader=_RiskRecorder(), limits=Limits())
+    await _deep_read_phase(
+        kb, tmp_path, deep_reader=_RiskRecorder(), limits=Limits(), analysis=STATIC_ANALYSIS
+    )
     risks = [f for f in kb.findings if f.kind == "fidelity_risk"]
     assert len(risks) == 2  # one per DISTINCT movie (A, B), not one per copy
     by_movie = {Path(str(f.target_path)).name: f.detail.get("identical_copies") for f in risks}

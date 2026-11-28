@@ -19,6 +19,7 @@ from typing import Any
 
 import pytest
 
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.config import Settings
 from autopsy.domain.graph.build import build_run_graph
 from autopsy.domain.model import IntakeReport, SourceInfo
@@ -398,7 +399,7 @@ def test_extensionless_hunk_program_is_roled_binary_and_important(
     (tmp_path / "BorderControl").write_bytes(_hunk_exe(b"\x4e\x75" * 8))
     (tmp_path / "frame.iff").write_bytes(b"FORM" + b"\x00" * 16)
 
-    graph = build_run_graph(kb, tmp_path)
+    graph = build_run_graph(kb, tmp_path, analysis=STATIC_ANALYSIS)
 
     program = graph.get("BorderControl")
     assert program is not None

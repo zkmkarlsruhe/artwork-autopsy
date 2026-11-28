@@ -4,6 +4,8 @@
 [![ZKM Open Source](https://img.shields.io/badge/ZKM-Open%20Source-blue)](https://github.com/zkmkarlsruhe)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
+> **Made with and by AI.** The code, tests and documentation were written by AI agents. Verified by automated tests, a CI merge gate and a conservator in the loop. [How this was made](https://vmctl.org/how-this-was-made/)
+
 An automated analysis service that tears into an unknown, undocumented born-digital artwork and works out what it is, what it needs to run, and how to bring it back to life.
 
 ## Overview
@@ -100,38 +102,32 @@ running the decompiler side-cars. State (the Postgres job store + `/state` artif
 > *replaying* an archived server back to a running artwork is a **revival-time** concern that lives
 > in `research-vm-controller`, not here — analysis only asks the question, it does not serve the answer.
 
-## How this software was written: AI vibe-coded, on purpose
+## Made with and by AI
 
-**This codebase was written by AI agents, directed by one conservator at ZKM.** Not assisted,
-not autocompleted — the code, the tests and most of this documentation were produced by agents
-working from prompts and reviewed by a human. You should know that before you weigh anything this
-tool tells you about an artwork.
+**The code, the tests and the documentation in this repository were written by AI agents, directed
+by one conservator at ZKM.** Not assisted, not autocompleted. The full statement is at
+[vmctl.org/how-this-was-made](https://vmctl.org/how-this-was-made/).
 
-**Why we work this way.** Media-art conservation has an enormous surface and a tiny workforce.
-Every work is a different decade, a different runtime, a different undocumented format: a Max 2.x
-binary patcher, an Amiga video system, a DVD whose navigation program *is* the artwork. Covering
-that surface by hand, at the pace works are decaying, is not something a one-person team does. The
-honest comparison is not "AI-written tool vs. hand-written tool" — it is "this tool vs. no tool",
-and meanwhile the disks keep failing.
+**How it is verified.**
 
-**What we do about the obvious risk.** An agent that writes confident nonsense is worse than no
-tool at all, so the design pushes judgement out of the generated code and onto evidence:
+- **Automated tests.** Every change runs the test suite in CI, on synthetic bytes rather than lucky
+  fixtures.
+- **A CI merge gate.** A change reaches `main` only when its full pipeline is green.
+- **A conservator in the loop.** A conservator sets every task, checks the results against real
+  artworks and decides what ships.
+- **Evidence, not assertions.** Facts are extracted deterministically and carry their evidence.
+  Coverage is reported honestly, including where a walk only got halfway. Formats we
+  reverse-engineer are written down, so a finding can be re-derived by someone who does not trust
+  us.
 
-- **Deterministic extraction, agentic judgement.** Tools read bytes and report facts; an agent
-  interprets them. A finding without a byte behind it is a bug, not a feature.
-- **Every finding carries its evidence** — the file, the offset, the magic, the string. You can
-  check any claim against the artwork yourself.
-- **Coverage is reported honestly.** A walk that only got halfway says so ("partial, N bytes not
-  interpreted") instead of presenting a fragment as a whole.
-- **Tests are the contract**, and they run on synthetic bytes rather than a lucky fixture, so a
-  parser that works by accident fails visibly.
-- **Formats we reverse-engineer get written down** under `docs/formats/`, so a finding can be
-  re-derived by someone who does not trust us.
+**Why.** Media-art conservation has an enormous surface and a tiny workforce: every work is a
+different decade, a different runtime, a different undocumented format. Covering that by hand, at
+the pace works are decaying, is not something a one-person team does. The comparison is not
+"AI-written tool vs. hand-written tool". It is "this tool vs. no tool", while the disks keep
+failing.
 
-**What this does not fix.** Generated code carries generated blind spots, and reviews by the same
-family of models share them. Anything this tool asserts about an artwork is a starting point for a
-conservator, never a verdict — which is also why the pipeline separates what bytes prove from what
-a model concluded, and marks the latter as needing human verification.
+**Limits.** Generated code still carries generated blind spots, so anything these tools assert
+about an artwork is a starting point for a conservator, never a verdict.
 
 ## Stance: access-first, not precious
 

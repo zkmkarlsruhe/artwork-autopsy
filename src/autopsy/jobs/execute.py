@@ -74,6 +74,14 @@ def confirm_marker_path(reports_path: str) -> Path:
     return Path(reports_path) / _CONFIRM_MARKER
 
 
+def _job_settings(job: Job, settings: Settings) -> Settings:
+    if job.llm_api_key:  # BYO-AI: swap only the key; base_url + tier aliases stay the server's
+        settings = settings.model_copy(
+            update={"llm": settings.llm.model_copy(update={"api_key": job.llm_api_key})}
+        )
+    return settings
+
+
 async def execute_job(
     job: Job,
     settings: Settings,
@@ -92,10 +100,7 @@ async def execute_job(
     Bring-your-own-AI: ``job.llm_api_key`` (if set) overrides the server LLM key for THIS run — the
     whole job then runs on the caller's LiteLLM key (billed to their group), gateway + aliases unchanged.
     """
-    if job.llm_api_key:  # BYO-AI: swap only the key; base_url + tier aliases stay the server's
-        settings = settings.model_copy(
-            update={"llm": settings.llm.model_copy(update={"api_key": job.llm_api_key})}
-        )
+    settings = _job_settings(job, settings)
     storage = build_storage(settings)
     reports_path = storage.reports_path(job.job_id)
     confirmed = confirm_marker_path(reports_path).exists()
@@ -117,6 +122,7 @@ async def execute_job(
         storage=storage,
         deep_reader=comp.deep_reader,
         dispatcher=comp.dispatcher,
+        analysis=comp.analysis,
         limits=comp.limits,
         host=host,
         confirmed=confirmed,

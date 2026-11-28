@@ -13,6 +13,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from autopsy.domain.analysis_ports import AnalysisTools, RegisteredTool
 from autopsy.domain.context import seed_context
 from autopsy.domain.model import (
     Authority,
@@ -35,7 +36,7 @@ from autopsy.domain.phases.findings import _add_findings, _finding_index, _is_id
 from autopsy.domain.phases.scope import _member_scan_ticker, _sample_members
 from autopsy.domain.ports import Progress, Storage
 from autopsy.domain.scoping import detect_opaque_subtrees
-from autopsy.static.registry import REGISTRY
+from autopsy.domain.workspace import directory, files, path_exists, read_prefix
 
 #: Extensions kept in the member scan even inside an auto-opaque subtree, so ``binary_parse`` runs on
 #: them and the orient judge sees their metadata (they are what runs; the bulk non-exe files collapse).
@@ -72,6 +73,8 @@ def _tool_applies(
     handles: tuple[str, ...] | None,
     magic: tuple[bytes | tuple[int, bytes], ...],
     finder_types: tuple[str, ...] = (),
+    *,
+    analysis: AnalysisTools,
 ) -> bool:
     """Whether a tool should run on ``target`` — by extension, or by CONTENT when it declares magic.
 
@@ -85,16 +88,12 @@ def _tool_applies(
         return True
     if Path(target).suffix.lower() in handles:
         return True
-    if finder_types:
-        from autopsy.static.tools.mac_resource import finder_type
-
-        if finder_type(target) in finder_types:
-            return True
+    if finder_types and analysis.formats.finder_type(target) in finder_types:
+        return True
     if not magic:
         return False
     try:
-        with open(target, "rb") as fh:
-            head = fh.read(_MAGIC_PROBE_BYTES)
+        head = read_prefix(target, _MAGIC_PROBE_BYTES)
     except OSError:
         return False
     return any(
@@ -102,14 +101,16 @@ def _tool_applies(
     )
 
 
-def _run_static_one(spec: object, workspace: Path, target: str, kb: IntakeReport) -> list[Finding]:
+def _run_static_one(
+    spec: RegisteredTool, workspace: Path, target: str, kb: IntakeReport
+) -> list[Finding]:
     """Run ONE (tool, target) unit → its findings (never raises; a bad member yields []). Pure over
     the workspace (reads the file, reads ``kb`` for context) so it is safe to run in a worker thread —
     the MERGE into ``kb`` (``_add_findings``: dedup + cap) stays on the caller thread, deterministic."""
     tpath = Path(target)
     abspath = str(workspace / target) if not tpath.is_absolute() else target
     try:
-        return list(spec(abspath, kb))  # type: ignore[operator]
+        return list(spec(abspath, kb))
     except Exception as exc:  # isolate — one bad member never kills the round (DESIGN §3.3)
         kb.phase_trace.append(
             f"static: tool {getattr(spec, 'name', '?')} failed on {target}: {exc}"
@@ -124,6 +125,8 @@ def _run_static_tools(
     targets: list[str],
     on_tick: Callable[[], None] | None = None,
     max_workers: int = 1,
+    *,
+    analysis: AnalysisTools,
 ) -> int:
     """Run every registered tool for ``phase`` over ``targets``, folding deduped Findings into ``kb``.
 
@@ -138,11 +141,13 @@ def _run_static_tools(
     """
     workers = max(1, max_workers)
     collected: list[Finding] = []
-    for spec in REGISTRY.for_phase(phase):
+    for spec in analysis.for_phase(phase):
         handles = getattr(spec, "handles_ext", None)
         magic = getattr(spec, "handles_magic", ())
         finder = getattr(spec, "handles_finder_type", ())
-        applicable = [t for t in targets if _tool_applies(t, handles, magic, finder)]
+        applicable = [
+            t for t in targets if _tool_applies(t, handles, magic, finder, analysis=analysis)
+        ]
         if not handles:
             # An all-files tool (type ID, media probe, metadata) on an AppleDouble ``._name`` sidecar
             # only ever says "AppleDouble" / "unknown" / "no track" — a third of a classic-Mac disc's
@@ -192,7 +197,7 @@ def _run_static_tools(
 
 def _already_unpacked(workspace: Path, target: str) -> bool:
     p = Path(target) if Path(target).is_absolute() else workspace / target
-    return (p.parent / f"{p.name}.unpacked").is_dir()
+    return directory(p.parent / f"{p.name}.unpacked")
 
 
 def _is_bulk(f: Finding) -> bool:
@@ -261,7 +266,7 @@ def _collapse_tool_missing(kb: IntakeReport, found: list[Finding]) -> list[Findi
 def _is_fork_sidecar(workspace: Path, target: str) -> bool:
     """``target`` is an AppleDouble ``._name`` sidecar whose data fork ``name`` sits beside it."""
     p = Path(target) if Path(target).is_absolute() else workspace / target
-    return p.name.startswith("._") and len(p.name) > 2 and p.with_name(p.name[2:]).exists()
+    return p.name.startswith("._") and len(p.name) > 2 and path_exists(p.with_name(p.name[2:]))
 
 
 #: Kinds whose per-member copies are folded into one finding when they state the same fact.
@@ -395,7 +400,9 @@ _NESTED_ARCHIVE_EXTS = (
 )
 
 
-def _recursively_unpack(kb: IntakeReport, workspace: Path, *, max_rounds: int = 4) -> int:
+def _recursively_unpack(
+    kb: IntakeReport, workspace: Path, *, max_rounds: int = 4, analysis: AnalysisTools
+) -> int:
     """Recurse into NESTED archives until fixpoint, so entry-point resolution + member scans reach
     content buried in inner archives (run-graph-spec Stage 1). A ``.zip`` inside the bundle, a Mac
     ``.sit`` inside a folder, an extension packaged in a zip (a browser-extension work), a Director projector in a
@@ -407,8 +414,6 @@ def _recursively_unpack(kb: IntakeReport, workspace: Path, *, max_rounds: int = 
     ``phase1_static``): the ``unpack`` tool draws every extraction down from it, and once it is
     spent we STOP here and flag it — the per-archive bomb caps alone re-armed on every call, so a
     wide nest could expand to breadth x rounds times them with nothing bounding the job."""
-    from autopsy.static.tools.unpack import unpack as _unpack_tool
-
     root = _unpacked_root(workspace)
     total = 0
     attempted: set[str] = set()  # each candidate is tried ONCE across rounds (magic-gated exts that
@@ -418,12 +423,11 @@ def _recursively_unpack(kb: IntakeReport, workspace: Path, *, max_rounds: int = 
     def _candidates() -> list[Path]:
         return [
             f
-            for f in root.rglob("*")
-            if f.is_file()
-            and f.suffix.lower() in _NESTED_ARCHIVE_EXTS
+            for f in files(root)
+            if f.suffix.lower() in _NESTED_ARCHIVE_EXTS
             and not f.name.startswith("._")  # an AppleDouble sidecar OF an archive, not one
             and str(f) not in attempted
-            and not (f.parent / f"{f.name}.unpacked").is_dir()
+            and not directory(f.parent / f"{f.name}.unpacked")
         ]
 
     for _ in range(max_rounds):
@@ -433,9 +437,9 @@ def _recursively_unpack(kb: IntakeReport, workspace: Path, *, max_rounds: int = 
         for f in pending:
             attempted.add(str(f))
             try:
-                _add_findings(kb, _unpack_tool(str(f), kb), phase="static-1")
+                _add_findings(kb, analysis.unpack(str(f), kb), phase="static-1")
                 # Count only REAL expansions (a magic-gated non-wrapper leaves no .unpacked dir).
-                if (f.parent / f"{f.name}.unpacked").is_dir():
+                if directory(f.parent / f"{f.name}.unpacked"):
                     total += 1
             except Exception as exc:  # unpack must never crash the deterministic pass
                 kb.phase_trace.append(f"static-1: nested-unpack failed on {f.name}: {exc}")
@@ -500,6 +504,7 @@ def phase1_static(
     kb: IntakeReport,
     storage: Storage,
     *,
+    analysis: AnalysisTools,
     member_cap: int = _DEFAULT_STATIC1_MEMBER_CAP,
     static_workers: int = 1,
     unpack_bytes: int = _DEFAULT_UNPACK_BYTES,
@@ -527,11 +532,11 @@ def phase1_static(
     # tools. Tools that scan the unpacked tree (``entry_point``) may see nothing yet if they ran
     # before ``unpack`` in registration order — so we re-run the bundle pass below once the tree
     # exists (findings dedup, so the repeat is harmless).
-    _run_static_tools(kb, workspace, phase=1, targets=[job.source.filename])
+    _run_static_tools(kb, workspace, phase=1, targets=[job.source.filename], analysis=analysis)
 
     # Recurse into any NESTED archives so buried entry points / members become reachable before the
     # member scan (a manifest in a nested zip, a Director projector in an inner .zip, a Mac .sit).
-    _recursively_unpack(kb, workspace)
+    _recursively_unpack(kb, workspace, analysis=analysis)
 
     # Now that the bundle is unpacked, run the cheap deterministic phase-1 tools over EVERY
     # extracted member (DESIGN §3.1: format-ID/magika + hash + metadata + quick scan over all files
@@ -564,14 +569,15 @@ def phase1_static(
             workspace,
             phase=1,
             targets=member_targets,
-            on_tick=_member_scan_ticker(progress, len(member_targets)),
+            on_tick=_member_scan_ticker(progress, len(member_targets), analysis),
+            analysis=analysis,
             max_workers=static_workers,
         )
         # ...and re-run the bundle pass so workspace-scanning tools (entry_point) see the tree. The
         # first pass's documentation search saw the tree before nested containers (a disc image)
         # were expanded — its "none found" is stale; the re-run states the search afresh.
         kb.findings[:] = [f for f in kb.findings if f.kind != "documentation-search"]
-        _run_static_tools(kb, workspace, phase=1, targets=[job.source.filename])
+        _run_static_tools(kb, workspace, phase=1, targets=[job.source.filename], analysis=analysis)
 
     _apply_entry_point_finding(kb)
     if skipped:

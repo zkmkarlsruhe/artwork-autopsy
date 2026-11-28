@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.model.report import Workspace, WorkspaceRoot
 
 # --- E3: /enrich target ---------------------------------------------------------------------
@@ -29,7 +30,7 @@ def test_enrich_target_stays_in_the_job_workspace(tmp_path, monkeypatch):
             seen.append(path)
             return []
 
-    monkeypatch.setattr(enrich_mod.REGISTRY, "for_phase", lambda n: [_Spec()])
+    monkeypatch.setattr(STATIC_ANALYSIS, "for_phase", lambda n: [_Spec()])
     kb = IntakeReport(
         job_id="j", source=SourceInfo(key="local", filename="x"), status=JobStatus.RUNNING
     )
@@ -40,11 +41,11 @@ def test_enrich_target_stays_in_the_job_workspace(tmp_path, monkeypatch):
     victim.parent.mkdir(parents=True)
     victim.write_bytes(b"another job's artifact")
 
-    enrich_mod._phase1_over_binary(kb, str(victim), workspace)
+    enrich_mod._phase1_over_binary(kb, str(victim), workspace, registry=STATIC_ANALYSIS)
     assert seen == [str(workspace / "bundle.zip")], "an absolute target escaped the workspace"
 
     seen.clear()
-    enrich_mod._phase1_over_binary(kb, "../other/bundle.zip", workspace)
+    enrich_mod._phase1_over_binary(kb, "../other/bundle.zip", workspace, registry=STATIC_ANALYSIS)
     assert seen == [str(workspace / "bundle.zip")]
 
 

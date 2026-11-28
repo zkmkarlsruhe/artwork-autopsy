@@ -6,9 +6,7 @@ metadata (``category``, ``tool_class``, ``handles_mime[]``, ``handles_ext[]``,
 SINGLE ``analysis/think`` pass — no deep reflection loop, because the binary is known and bounded
 (DESIGN §3.5). The model proposes; a human promotes ``draft -> reviewed -> published``.
 
-PURE domain logic (charter): this calls only the PORTS (``Reasoner``, ``Storage``) and the static
-``REGISTRY``. It imports NO framework — no fastapi, no pydantic_ai, no taskiq. The concrete reasoner
-(``PydanticAIReasoner``) is injected by the API adapter; here we only know the ``Reasoner`` port.
+The API supplies the reasoner, storage and static-tool registry through domain ports.
 
 This is the lower-risk consumer (known in-catalog binaries) and is the FIRST AI value the service
 ships over safe inputs (DESIGN §8: build enrichment before the artwork-intake loop).
@@ -18,8 +16,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-# Importing the tools package triggers auto-registration of every static tool (charter plugin model).
-import autopsy.static.tools  # noqa: F401  (side-effect import: self-registers tools)
+from autopsy.domain.analysis_ports import ToolRegistry
 from autopsy.domain.context import seed_context
 from autopsy.domain.model import (
     Confidence,
@@ -33,14 +30,16 @@ from autopsy.domain.model import (
     WorkspaceRoot,
 )
 from autopsy.domain.ports import Reasoner, Storage
-from autopsy.static.registry import REGISTRY
+from autopsy.domain.workspace import resolved_path
 
 # ---------------------------------------------------------------------------
 # Phase 1 over a single known binary (deterministic — NO LLM)
 # ---------------------------------------------------------------------------
 
 
-def _phase1_over_binary(kb: IntakeReport, target: str, workspace: Path) -> None:
+def _phase1_over_binary(
+    kb: IntakeReport, target: str, workspace: Path, registry: ToolRegistry
+) -> None:
     """Run every Phase-1 static tool over the single ``target`` binary, folding Findings into ``kb``.
 
     Mirrors the intake pipeline's static round (parse-only, never executed — DESIGN §4), but scoped
@@ -58,7 +57,7 @@ def _phase1_over_binary(kb: IntakeReport, target: str, workspace: Path) -> None:
     if not name or name in (".", ".."):
         raise ValueError(f"enrich target must be a file name, got {target!r}")
     resolved = str(workspace / name)
-    for spec in REGISTRY.for_phase(1):
+    for spec in registry.for_phase(1):
         if spec.handles_ext and tpath.suffix.lower() not in spec.handles_ext:
             continue
         try:
@@ -128,6 +127,7 @@ async def enrich(
     *,
     reasoner: Reasoner,
     storage: Storage,
+    registry: ToolRegistry,
 ) -> EnrichmentProposal:
     """Enrich ONE known catalog binary: Phase-1 static + a SINGLE analyst pass -> EnrichmentProposal.
 
@@ -154,7 +154,7 @@ async def enrich(
 
     # Phase 1 — deterministic ground truth over the single known binary (NO LLM).
     workspace = Path(storage.workspace_path(job.job_id))
-    _phase1_over_binary(kb, tool_id, workspace)
+    _phase1_over_binary(kb, tool_id, workspace, registry)
     kb.phase_trace.append(f"enrich/static-1: {len(kb.findings)} finding(s) over {tool_id}")
 
     # A SINGLE analyst pass (no session loop — the binary is known and bounded, DESIGN §3.5):
@@ -162,7 +162,7 @@ async def enrich(
     # for every work (agentic-investigation-design.md) — the retired one-shot ``plan`` seam is
     # superseded here too.
     static_findings = list(kb.findings)
-    ews = Workspace(roots=[WorkspaceRoot(label="unpacked", path=str(workspace.resolve()))])
+    ews = Workspace(roots=[WorkspaceRoot(label="unpacked", path=str(resolved_path(workspace)))])
     report = await reasoner.investigate(kb, ews)
     if report.entry_point is not None:
         kb.entry_point = report.entry_point

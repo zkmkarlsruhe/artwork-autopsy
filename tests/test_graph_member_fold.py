@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.graph import build_run_graph
 from autopsy.domain.graph_dot import _MAX_NODES, _select_run_nodes
 from autopsy.domain.member_id import MemberIndex
@@ -38,7 +39,7 @@ def test_sidecar_folds_into_its_data_fork_and_its_strings_are_scanned(tmp_path: 
     (root / "sounds.aif").write_bytes(b"FORM....AIFF")
     (root / "._orphan").write_bytes(b"sidecar without a data fork")
 
-    graph = build_run_graph(_kb(), tmp_path)
+    graph = build_run_graph(_kb(), tmp_path, analysis=STATIC_ANALYSIS)
     ids = {n.id for n in graph.nodes}
     assert "._movie.dat" not in ids
     assert "._orphan" in ids  # no data fork to fold into: stays its own node
@@ -63,7 +64,9 @@ def test_node_budget_records_what_it_leaves_out_by_kind(tmp_path: Path) -> None:
         (root / "deep" / f"._s{i}.aif").write_bytes(f"fork {i}".encode())
     (root / "entry.txt").write_text("x")
 
-    graph = build_run_graph(_kb(entry="entry.txt"), tmp_path, node_budget=3)
+    graph = build_run_graph(
+        _kb(entry="entry.txt"), tmp_path, node_budget=3, analysis=STATIC_ANALYSIS
+    )
     ids = {n.id for n in graph.nodes}
     assert "entry.txt" in ids
     assert not any("._" in i for i in ids)
@@ -91,7 +94,7 @@ def test_a_folded_resource_fork_is_part_of_content_identity(tmp_path: Path) -> N
         (root / d).mkdir()
         (root / d / "Icon\r").write_bytes(b"")
         (root / d / "._Icon\r").write_bytes(fork)
-    graph = build_run_graph(_kb(), tmp_path)
+    graph = build_run_graph(_kb(), tmp_path, analysis=STATIC_ANALYSIS)
     digest = {n.id: n.digest for n in graph.nodes if n.id.endswith("Icon\r")}
     assert digest["a/Icon\r"] == digest["c/Icon\r"] != digest["b/Icon\r"]
 

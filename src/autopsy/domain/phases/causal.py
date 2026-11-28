@@ -26,6 +26,7 @@ from autopsy.domain.phases._shared import _member_target
 from autopsy.domain.phases.codesem import _SOURCE_EXTS
 from autopsy.domain.phases.findings import _add_findings_priority
 from autopsy.domain.ports import DeepReader, Limits
+from autopsy.domain.workspace import files as workspace_files
 
 #: Extensions the seam-first causal pass can parse (a tree-sitter grammar exists) — the ORIGINAL
 #: source members a work ships PLUS the decompiled outputs (.as from FFDec, .java from JADX/CFR, .cs
@@ -266,7 +267,7 @@ async def _causal_phase(
             continue
         seen_outdirs.add(dr.outdir)
         try:
-            files = sorted(p for p in Path(dr.outdir).rglob("*") if p.is_file())
+            files = sorted(workspace_files(Path(dr.outdir)))
         except OSError:
             continue
         before = len(decompiled_sources)

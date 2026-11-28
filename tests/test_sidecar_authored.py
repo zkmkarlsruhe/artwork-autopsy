@@ -5,6 +5,7 @@ Findings. No decompiler, no docker — just fake output trees the extractor walk
 
 from __future__ import annotations
 
+import io
 import sys
 import zipfile
 from pathlib import Path
@@ -105,7 +106,7 @@ def test_authored_dispatch_folds_into_meta(tmp_path: Path) -> None:
     orig = ss._ARGV["dotnet"]
     ss._ARGV["dotnet"] = _fake_argv
     try:
-        _tar, _v, _log, status, extra = ss._decompile_sync("dotnet", b"MZ", "x.dll", {})
+        _tar, _v, _log, status, extra = ss._decompile_sync("dotnet", io.BytesIO(b"MZ"), "x.dll", {})
     finally:
         ss._ARGV["dotnet"] = orig
     assert status == "ok"

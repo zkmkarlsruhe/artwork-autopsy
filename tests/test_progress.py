@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from autopsy.ai.pydanticai import StubReasoner
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.model import Job, JobContext, JobStatus, SourceInfo
 from autopsy.domain.pipeline import _member_scan_ticker, run_pipeline
 from autopsy.domain.ports import NullSessionHost
@@ -88,7 +89,11 @@ async def test_pipeline_emits_progress_events(tmp_path: Path) -> None:
     sink = RecordingProgress()
 
     kb = await run_pipeline(
-        job, reasoner=StubReasoner(), storage=storage, host=NullSessionHost(sink)
+        job,
+        reasoner=StubReasoner(),
+        storage=storage,
+        host=NullSessionHost(sink),
+        analysis=STATIC_ANALYSIS,
     )
 
     # Every phase_trace line surfaced as an event, phases parsed from the message prefix.
@@ -106,7 +111,11 @@ async def test_raising_progress_sink_never_fails_pipeline(tmp_path: Path) -> Non
     job = _stage_bundle(storage, "job-raising")
 
     kb = await run_pipeline(
-        job, reasoner=StubReasoner(), storage=storage, host=NullSessionHost(RaisingProgress())
+        job,
+        reasoner=StubReasoner(),
+        storage=storage,
+        host=NullSessionHost(RaisingProgress()),
+        analysis=STATIC_ANALYSIS,
     )
 
     assert kb.phase_trace  # analysis ran to completion despite the broken sink
@@ -115,7 +124,7 @@ async def test_raising_progress_sink_never_fails_pipeline(tmp_path: Path) -> Non
 def test_member_scan_ticker_normalizes_and_throttles() -> None:
     sink = RecordingProgress()
     total_members = 300
-    tick = _member_scan_ticker(sink, total_members)
+    tick = _member_scan_ticker(sink, total_members, registry=STATIC_ANALYSIS)
     assert tick is not None
     from autopsy.static.registry import REGISTRY
 
@@ -134,5 +143,5 @@ def test_member_scan_ticker_normalizes_and_throttles() -> None:
 
 
 def test_ticker_absent_without_sink() -> None:
-    assert _member_scan_ticker(None, 100) is None
-    assert _member_scan_ticker(RecordingProgress(), 0) is None
+    assert _member_scan_ticker(None, 100, registry=STATIC_ANALYSIS) is None
+    assert _member_scan_ticker(RecordingProgress(), 0, registry=STATIC_ANALYSIS) is None

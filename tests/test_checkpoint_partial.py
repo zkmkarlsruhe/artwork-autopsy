@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.kb import build_kb
 from autopsy.domain.model import IntakeReport, JobStatus, SourceInfo
 from autopsy.domain.orchestration import Phase, PhaseCtx, run_plan
@@ -34,6 +35,7 @@ def _ctx(kb: IntakeReport, cb) -> PhaseCtx:
         reasoner=None,
         storage=None,
         checkpoint_cb=cb,
+        analysis=STATIC_ANALYSIS,
     )
 
 

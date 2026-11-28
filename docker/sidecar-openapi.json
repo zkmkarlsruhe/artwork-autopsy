@@ -81,6 +81,9 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "description": "artifact exceeds upload byte limit"
+          },
           "422": {
             "description": "not this format"
           }

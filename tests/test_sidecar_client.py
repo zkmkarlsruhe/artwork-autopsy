@@ -18,14 +18,14 @@ import pytest
 from autopsy.readers._sidecar_client import decompile, sidecar_availability
 
 
-def _tar_response(files: dict[str, bytes], meta: dict) -> bytes:
+def _tar_response(files: dict[str, bytes], meta: object) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
         for name, data in files.items():
             info = tarfile.TarInfo(name)
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
-        m = json.dumps(meta).encode()
+        m = meta if isinstance(meta, bytes) else json.dumps(meta).encode()
         info = tarfile.TarInfo("_meta.json")
         info.size = len(m)
         tar.addfile(info, io.BytesIO(m))
@@ -46,7 +46,7 @@ async def test_decompile_extracts_tar_into_outdir(
         {
             "cast0/casts/Internal/MovieScript 1 - net.ls": b'on mouseUp\n  gotoNetPage "http://x"\nend\n'
         },
-        {"version": "Director 8.5", "log": "decompiled", "status": "ok"},
+        {"version": "Director 8.5", "log": "decompiled", "status": "ok", "extra": {"n": 1}},
     )
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -67,6 +67,7 @@ async def test_decompile_extracts_tar_into_outdir(
     res = await decompile("http://sidecar:8000", str(src), "director", outdir=out, timeout=30)
 
     assert res.status == "ok" and res.version == "Director 8.5" and res.log == "decompiled"
+    assert res.meta["extra"] == {"n": 1}
     ls = out / "cast0" / "casts" / "Internal" / "MovieScript 1 - net.ls"
     assert ls.is_file() and b"gotoNetPage" in ls.read_bytes()
     assert not (out / "_meta.json").exists()  # meta consumed, not left in the tree
@@ -195,3 +196,40 @@ def test_static_sidecar_seam_caps_the_response(monkeypatch: pytest.MonkeyPatch) 
     )
     resp = _sidecar_http.post("http://s:8000/x", files={"file": ("a", b"b")}, timeout=5)
     assert resp is not None and resp.json == {"ok": True}
+
+
+@pytest.mark.parametrize(
+    ("meta", "limit", "cap", "error"),
+    [
+        (b"{", None, 0, "_meta.json"),
+        ([], None, 0, "_meta.json"),
+        ({"version": []}, None, 0, "_meta.json"),
+        ({"authored": [7]}, None, 0, "_meta.json"),
+        ({}, "_MAX_UNPACK_ENTRIES", 2, "entry count"),
+        ({}, "_MAX_UNPACK_TOTAL_BYTES", 3, "uncompressed size"),
+    ],
+)
+async def test_rejects_invalid_tar_before_extraction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    meta: object,
+    limit: str | None,
+    cap: int,
+    error: str,
+) -> None:
+    from autopsy.static.tools import unpack
+
+    if limit:
+        monkeypatch.setattr(unpack, limit, cap)
+    body = _tar_response({"first": b"aa", "../outside": b"b"}, meta)
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, content=body))
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=transport))
+    src = tmp_path / "input"
+    src.write_bytes(b"x")
+    out = tmp_path / "out"
+
+    with pytest.raises(ValueError, match=error):
+        await decompile("http://sidecar", str(src), "director", outdir=out, timeout=5)
+    assert not list(out.rglob("*"))
+    assert not (tmp_path / "outside").exists()

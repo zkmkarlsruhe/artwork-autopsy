@@ -19,6 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
+from autopsy.domain.analysis_ports import Tool as Tool
 from autopsy.domain.model import (
     Finding,
     IntakeReport,
@@ -36,37 +37,6 @@ from autopsy.domain.scoping import (
     ScopeCandidate,
     ScopeVerdict,
 )
-
-# ---------------------------------------------------------------------------
-# Tool — a deterministic static analyzer (charter rule #2)
-# ---------------------------------------------------------------------------
-
-
-@runtime_checkable
-class Tool(Protocol):
-    """A plain in-process callable: (a file/context) -> Findings.
-
-    Tools are NEVER written as ``@agent.tool`` functions (charter rule #2 — the highest-value
-    isolation rule). They return plain pydantic ``Finding`` objects. Only
-    ``autopsy.ai.pydanticai`` may wrap a *subset* of them as agent tools for the LLM loop.
-
-    A tool is identified by ``name`` and self-registers via ``@register_tool`` in
-    ``autopsy.static.registry`` — adding a tool = dropping ONE file, zero shared-file edits.
-    """
-
-    @property
-    def name(self) -> str:
-        """Stable, unique tool identity (read-only — a tool never renames itself)."""
-        ...
-
-    def __call__(self, target: str, context: IntakeReport) -> list[Finding]:
-        """Analyze ``target`` (a path inside the workspace), reading prior facts from ``context``.
-
-        MUST be pure-ish and side-effect-free w.r.t. the artwork (parse, never execute — DESIGN §4).
-        Returns evidence-linked findings; never mutates ``context``.
-        """
-        ...
-
 
 # ---------------------------------------------------------------------------
 # LLM — the lowest-level inference seam (charter: best-isolated seam, LiteLLM today)

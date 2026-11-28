@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.model import IntakeReport
 from autopsy.static.tools import _hfs
 from autopsy.static.tools import unpack as U
@@ -381,7 +382,7 @@ def test_finder_info_sidecar_is_read_by_magic_and_lands_on_its_data_fork(
     side = tmp_path / "._Stack"
     side.write_bytes(_hfs.appledouble_header(b"StakHSTU", 0))
     spec = REGISTRY.get("mac_resource")
-    assert _tool_applies(str(side), spec.handles_ext, spec.handles_magic)
+    assert _tool_applies(str(side), spec.handles_ext, spec.handles_magic, analysis=STATIC_ANALYSIS)
 
     findings = mac_resource(str(side), empty_kb)
     # a type/creator label is the member's format — not a classic-Mac carrier / platform evidence

@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from autopsy.ai.pydanticai import _bounded_digest
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain import pipeline as _pipeline
 from autopsy.domain.model import Finding, IntakeReport, Layer, SourceInfo
 from autopsy.domain.phases.findings import _add_findings
@@ -102,8 +103,10 @@ def test_all_files_tools_skip_appledouble_sidecars(
         (tmp_path / name).write_bytes(b"x")
     seen: list[str] = []
     tool = _AllFiles(lambda t: seen.append(Path(t).name) or [])
-    monkeypatch.setattr(static_phase.REGISTRY, "for_phase", lambda phase: [tool])
-    static_phase._run_static_tools(_kb(), tmp_path, 1, ["movie", "._movie", "._orphan"])
+    monkeypatch.setattr(STATIC_ANALYSIS, "for_phase", lambda phase: [tool])
+    static_phase._run_static_tools(
+        _kb(), tmp_path, 1, ["movie", "._movie", "._orphan"], analysis=STATIC_ANALYSIS
+    )
     # the sidecar of a present data fork is that member's resource fork; an orphan stays a member
     assert sorted(seen) == ["._orphan", "movie"]
 
@@ -221,7 +224,7 @@ def test_extensionless_director_movie_becomes_a_deep_read_node(tmp_path: Path) -
     root.mkdir()
     (root / "3:1_Chapter").write_bytes(_rifx(b"MV93"))
     (root / "notes").write_bytes(b"plain data")
-    graph = build_run_graph(_kb(), tmp_path)
+    graph = build_run_graph(_kb(), tmp_path, analysis=STATIC_ANALYSIS)
     movie = graph.get("3:1_Chapter")
     assert movie is not None and movie.role is NodeRole.BINARY and movie.important
     other = graph.get("notes")

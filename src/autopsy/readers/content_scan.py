@@ -25,6 +25,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.media_payload import media_container_of
 from autopsy.domain.model import Confidence, Finding, IntakeReport, Layer
 from autopsy.readers import net_probe
@@ -294,7 +295,7 @@ class ContentScanDeepReader:
         # A media container's payload is compressed samples: chance bytes spell hostnames and
         # filenames there. Its references come from its structural fields (qt_behavior, the
         # metadata tools), never from a strings pass over the payload.
-        media = media_container_of(target)
+        media = media_container_of(target, analysis=STATIC_ANALYSIS)
         if media:
             return [
                 _note(

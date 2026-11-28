@@ -33,8 +33,9 @@ move. Everything below serves that, plus: self-contained, small/modular, fully t
 
 ## Architecture — ports & adapters (hexagonal)
 
-The **domain core imports no framework.** It depends only on `Protocol`s (ports); concrete
-frameworks live in adapter packages.
+The **domain core imports no framework and no adapter**. The composition root supplies concrete
+tools and readers through domain ports. The domain may read the unpacked workspace only through
+`domain/workspace.py`. It never writes and never touches the network.
 
 | Port (stable) | Adapter today | When it churns/breaks |
 |---|---|---|
@@ -81,7 +82,8 @@ validated at startup, **injected** (never read ad-hoc deep in the code). Ship `.
 src/autopsy/
   config.py            # pydantic-settings: env + config.toml
   composition.py       # the ONE composition root: builds the wired pipeline from Settings
-  domain/              # STABLE core — imports NO framework
+  domain/              # STABLE core — imports no framework and no adapter
+    workspace.py       #   read-only workspace walks, metadata and bounded reads
     model/             #   Finding, Layer(host/guest/network), IntakeReport, manifest, fidelity_risk
     pipeline.py        #   thin orchestrator: declares the Phase plan (each phase names reads/writes)
     orchestration/     #   the tiny plan engine: validate_plan (read-before-write proof) + run_plan
@@ -133,7 +135,7 @@ runs **autopsy-db** (Postgres — the job store) and **optional minio**. Every b
 
 ## Testing
 
-- `domain/` tested in isolation — pure, no I/O, fast.
+- `domain/` tested in isolation with synthetic workspaces. The import gate and filesystem AST test enforce its boundaries.
 - Adapters tested against fakes; integration tests behind a `pytest` marker.
 - Each static-tool plugin ships a tiny fixture-based test.
 

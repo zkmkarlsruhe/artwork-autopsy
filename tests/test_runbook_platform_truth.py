@@ -4,6 +4,7 @@ move for an endpoint whose archive capture was never measured. Synthetic fixture
 
 from __future__ import annotations
 
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.graph import build_run_graph, project
 from autopsy.domain.model import (
     Finding,
@@ -187,7 +188,7 @@ def test_catalog_fidelity_notes_render_as_templates() -> None:
             source_tool="a-reader",
         )
     )
-    kb.run_graph = build_run_graph(kb, None)
+    kb.run_graph = build_run_graph(kb, None, analysis=STATIC_ANALYSIS)
     project(kb)
     # no import/display evidence for any native_pe note: only the reader's measurement is a risk
     assert [fr.basis for fr in kb.fidelity_risks] == ["observed"]
@@ -223,7 +224,7 @@ def test_catalog_note_listed_only_with_its_trigger_and_cites_it() -> None:
         *_module_findings(_module("native_pe"), None),
         _imports("WINMM.dll", "timeGetTime"),
     ]
-    kb.run_graph = build_run_graph(kb, None)
+    kb.run_graph = build_run_graph(kb, None, analysis=STATIC_ANALYSIS)
     project(kb)
     winmm = [fr for fr in kb.fidelity_risks if "WinMM" in fr.note]
     assert len(winmm) == 1 and winmm[0].basis == "inferred"
@@ -307,7 +308,7 @@ def test_observed_risk_wins_dedup_over_same_property_flag() -> None:
                 source_tool="t",
             )
         )
-    kb.run_graph = build_run_graph(kb, None)
+    kb.run_graph = build_run_graph(kb, None, analysis=STATIC_ANALYSIS)
     project(kb)
     kept = [fr for fr in kb.fidelity_risks if fr.property == "p"]
     assert [fr.note for fr in kept] == ["observed text"]
@@ -492,7 +493,7 @@ def _gl_kb(entry_name: str) -> IntakeReport:
             source_tool="pefile",
         ),
     ]
-    kb.run_graph = build_run_graph(kb, None)
+    kb.run_graph = build_run_graph(kb, None, analysis=STATIC_ANALYSIS)
     project(kb)
     return kb
 
@@ -524,7 +525,7 @@ def test_investigator_risk_is_inferred_reader_risk_observed() -> None:
                 source_tool="t",
             )
         )
-    kb.run_graph = build_run_graph(kb, None)
+    kb.run_graph = build_run_graph(kb, None, analysis=STATIC_ANALYSIS)
     project(kb)
     basis = {fr.note: fr.basis for fr in kb.fidelity_risks}
     assert basis == {"measured interlace": "observed", "analyst flag": "inferred"}
@@ -550,7 +551,7 @@ def test_legacy_manifest_catalog_risk_stays_template() -> None:
             source_tool="runtime-dispatch (catalog)",
         )
     ]
-    kb.run_graph = build_run_graph(kb, None)
+    kb.run_graph = build_run_graph(kb, None, analysis=STATIC_ANALYSIS)
     project(kb)
     assert not kb.fidelity_risks  # no when: clause -> never the work's risk
     assert kb.generic_risks[0].basis == "template"

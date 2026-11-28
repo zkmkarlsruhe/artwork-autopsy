@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from autopsy.ai.pydanticai import StubReasoner
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.model import (
     Confidence,
     Finding,
@@ -132,7 +133,7 @@ async def test_investigate_supersedes_opine_network_and_identify(tmp_path: Path)
     )
     reasoner = _RecordingReasoner([report])
 
-    kb = await run_pipeline(job, reasoner=reasoner, storage=storage)
+    kb = await run_pipeline(job, reasoner=reasoner, storage=storage, analysis=STATIC_ANALYSIS)
 
     assert len(reasoner.calls) == 1  # complete session → no retry
     assert kb.investigation is report
@@ -161,7 +162,13 @@ async def test_incomplete_session_retried_with_prior_report_seed(tmp_path: Path)
     complete = InvestigationReport(complete=True, note="investigate: session ok")
     reasoner = _RecordingReasoner([partial, complete])
 
-    kb = await run_pipeline(job, reasoner=reasoner, storage=storage, limits=Limits(max_sessions=3))
+    kb = await run_pipeline(
+        job,
+        reasoner=reasoner,
+        storage=storage,
+        limits=Limits(max_sessions=3),
+        analysis=STATIC_ANALYSIS,
+    )
 
     assert len(reasoner.calls) == 2  # partial → one retry → complete → stop
     assert reasoner.calls[0]["prior"] is None  # first session starts blind
@@ -176,7 +183,13 @@ async def test_session_cap_bounds_retries(tmp_path: Path) -> None:
     always_partial = InvestigationReport(partial=True, complete=False, note="investigate: PARTIAL")
     reasoner = _RecordingReasoner([always_partial])
 
-    kb = await run_pipeline(job, reasoner=reasoner, storage=storage, limits=Limits(max_sessions=2))
+    kb = await run_pipeline(
+        job,
+        reasoner=reasoner,
+        storage=storage,
+        limits=Limits(max_sessions=2),
+        analysis=STATIC_ANALYSIS,
+    )
 
     assert len(reasoner.calls) == 2  # bounded by max_sessions, no other gating
     assert kb.status in (JobStatus.DONE, JobStatus.DONE_PARTIAL)
@@ -197,7 +210,13 @@ async def test_permanent_error_death_fails_fast(tmp_path: Path) -> None:
     )
     reasoner = _RecordingReasoner([dead])  # would run max_sessions times if it retried
 
-    kb = await run_pipeline(job, reasoner=reasoner, storage=storage, limits=Limits(max_sessions=3))
+    kb = await run_pipeline(
+        job,
+        reasoner=reasoner,
+        storage=storage,
+        limits=Limits(max_sessions=3),
+        analysis=STATIC_ANALYSIS,
+    )
 
     assert len(reasoner.calls) == 1  # FAILED FAST — no retry on the deterministic 400
     assert any("permanent error" in t for t in kb.phase_trace)
@@ -216,7 +235,13 @@ async def test_transient_error_death_still_retries(tmp_path: Path) -> None:
     )
     reasoner = _RecordingReasoner([transient])
 
-    await run_pipeline(job, reasoner=reasoner, storage=storage, limits=Limits(max_sessions=2))
+    await run_pipeline(
+        job,
+        reasoner=reasoner,
+        storage=storage,
+        limits=Limits(max_sessions=2),
+        analysis=STATIC_ANALYSIS,
+    )
 
     assert len(reasoner.calls) == 2  # transient → retried up to the cap (not failed fast)
 
@@ -233,7 +258,11 @@ async def test_converged_stops_without_a_time_cap(tmp_path: Path) -> None:
 
     # High ceiling: if convergence did NOT bound it, this would run 100 sessions.
     kb = await run_pipeline(
-        job, reasoner=reasoner, storage=storage, limits=Limits(max_sessions=100)
+        job,
+        reasoner=reasoner,
+        storage=storage,
+        limits=Limits(max_sessions=100),
+        analysis=STATIC_ANALYSIS,
     )
 
     assert (
@@ -258,7 +287,11 @@ async def test_headless_diminishing_returns_stops_a_churn(tmp_path: Path) -> Non
     reasoner = _RecordingReasoner(churn)
 
     kb = await run_pipeline(
-        job, reasoner=reasoner, storage=storage, limits=Limits(max_sessions=100)
+        job,
+        reasoner=reasoner,
+        storage=storage,
+        limits=Limits(max_sessions=100),
+        analysis=STATIC_ANALYSIS,
     )  # ask=None
 
     assert len(reasoner.calls) <= 3, (
@@ -288,6 +321,7 @@ async def test_diminishing_returns_does_not_fire_when_a_researcher_is_present(
         storage=storage,
         limits=Limits(max_sessions=3),
         host=FakeSessionHost(ask=lambda _q: None),
+        analysis=STATIC_ANALYSIS,
     )
 
     assert (
@@ -309,7 +343,9 @@ async def test_report_unknowns_ride_the_kb_digest(tmp_path: Path) -> None:
         unexplored=["assets/ left unread"],
         complete=True,
     )
-    kb = await run_pipeline(job, reasoner=_RecordingReasoner([report]), storage=storage)
+    kb = await run_pipeline(
+        job, reasoner=_RecordingReasoner([report]), storage=storage, analysis=STATIC_ANALYSIS
+    )
 
     digest = _kb_digest(kb)
     assert "what builds the query string?" in digest
@@ -323,7 +359,7 @@ async def test_stub_reasoner_runs_one_noop_session(tmp_path: Path) -> None:
     storage = LocalStorage(root=str(tmp_path / "state"))
     job = _stage(storage, "job-stub")
 
-    kb = await run_pipeline(job, reasoner=StubReasoner(), storage=storage)
+    kb = await run_pipeline(job, reasoner=StubReasoner(), storage=storage, analysis=STATIC_ANALYSIS)
 
     assert kb.status in (JobStatus.DONE, JobStatus.DONE_PARTIAL)
     assert kb.investigation is not None and kb.investigation.complete is True
@@ -364,6 +400,7 @@ async def test_preflight_pauses_then_resumes_over_same_workspace(
         storage=storage,
         host=FakeSessionHost(preflight_mode="async", on_preflight=seen.append),
         confirmed=False,
+        analysis=STATIC_ANALYSIS,
     )
     assert paused.status == JobStatus.AWAITING_CONFIRMATION
     assert paused.investigation is None
@@ -376,6 +413,7 @@ async def test_preflight_pauses_then_resumes_over_same_workspace(
         storage=storage,
         host=FakeSessionHost(preflight_mode="async", on_preflight=seen.append),
         confirmed=True,
+        analysis=STATIC_ANALYSIS,
     )
     assert done.status in (JobStatus.DONE, JobStatus.DONE_PARTIAL)
     assert done.investigation is not None

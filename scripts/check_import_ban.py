@@ -10,13 +10,16 @@ TID251 ignore is coarse, so THIS is the authoritative check wired into pre-commi
 (``make import-ban``).
 
 Greps the source tree and FAILS (exit 1) on any import of a seam-owned library outside its allowed
-path(s). Adding a new moving part = one row in ``SEAMS`` below (and the matching ruff ban).
+path(s). Domain imports of adapters are checked with the AST, including local and relative imports.
+Adding a new moving part = one row in ``SEAMS`` below (and the matching ruff ban).
 """
 
 from __future__ import annotations
 
+import ast
 import re
 import sys
+from importlib.util import resolve_name
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -67,30 +70,49 @@ def _allowed(rel_posix: str, allows: tuple[str, ...]) -> bool:
     return False
 
 
+DOMAIN_ADAPTERS = {"static", "readers", "storage", "ai", "jobs", "api", "web"}
+
+
+def domain_adapter_imports(source: str, relative: Path) -> list[str]:
+    package = ".".join(("autopsy", *relative.parent.parts))
+    violations = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            module = resolve_name("." * node.level + (node.module or ""), package)
+            names = [f"{module}.{alias.name}" for alias in node.names]
+        else:
+            continue
+        for name in names:
+            parts = name.split(".")
+            if parts[0] == "autopsy" and len(parts) > 1 and parts[1] in DOMAIN_ADAPTERS:
+                violations.append(f"{name} in src/autopsy/{relative}:{node.lineno}")
+    return violations
+
+
 def main() -> int:
     patterns = {lib: _pattern(lib) for lib in SEAMS}
     violations: list[str] = []
     for path in SRC.rglob("*.py"):
         rel = path.relative_to(SRC).as_posix()
         text = path.read_text(encoding="utf-8")
+        if rel.startswith("domain/"):
+            violations.extend(domain_adapter_imports(text, path.relative_to(SRC)))
         for lib, pat in patterns.items():
             if pat.search(text) and not _allowed(rel, SEAMS[lib]):
                 allowed = ", ".join(SEAMS[lib])
                 violations.append(f"{lib}  in  src/autopsy/{rel}  (allowed only in: {allowed})")
 
     if violations:
-        print(
-            "IMPORT-BAN VIOLATION (charter framework-isolation): a seam-owned library was imported"
-        )
-        print(
-            "outside the adapter that owns it. Move it behind the seam (or, if this is a deliberate"
-        )
-        print("new owner, widen SEAMS in scripts/check_import_ban.py + the ruff ban in pyproject):")
+        print("IMPORT-BAN VIOLATION: dependency outside its allowed boundary")
         for v in sorted(violations):
             print(f"  - {v}")
         return 1
 
-    print(f"import-ban OK: {len(SEAMS)} seam-owned libs each confined to their adapter.")
+    print(
+        f"import-ban OK: {len(SEAMS)} seam-owned libs each confined to their adapter; domain imports no adapters."
+    )
     return 0
 
 

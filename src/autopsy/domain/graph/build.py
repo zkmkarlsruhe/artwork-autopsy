@@ -19,11 +19,11 @@ Build (STRUCTURAL_LOOP.md):
 
 from __future__ import annotations
 
-import hashlib
 import re
 from pathlib import Path
 from typing import Any
 
+from autopsy.domain.analysis_ports import AnalysisTools
 from autopsy.domain.graph._common import _XREF_MAX_BYTES, _log, _under_any
 from autopsy.domain.graph.edges import (
     _add_backend_call_edges,
@@ -51,6 +51,9 @@ from autopsy.domain.member_id import MemberIndex
 from autopsy.domain.model import IntakeReport
 from autopsy.domain.runtime_graph import EdgeRelation, NodeRole, RunGraph
 from autopsy.domain.scoping import WORK_PROVIDED_KINDS, detect_opaque_subtrees
+from autopsy.domain.workspace import digest_member as _digest_member
+from autopsy.domain.workspace import files, path_exists, read_prefix, regular_file
+from autopsy.domain.workspace import unpacked_root as _unpacked_root
 
 
 def _resolve_opaque(kb: IntakeReport, members: list[str]) -> list[Any]:
@@ -138,53 +141,25 @@ def _member_paths(workspace: Path) -> list[str]:
     """Workspace-relative POSIX paths of every real member, minus OS/FS cruft + our own pipeline
     outputs (:func:`is_cruft_member` drops ``analysis/`` docs, ``report.html``/``manifest.json``,
     NTFS ADS, ``.DS_Store`` …) — so those never pollute the run graph with spurious nodes."""
-    members: list[str] = []
-    if not workspace.exists():
-        return members
-    for f in workspace.rglob("*"):
-        if not f.is_file():
-            continue
-        rel = f.relative_to(workspace).as_posix()
-        if is_cruft_member(rel):
-            continue
-        members.append(rel)
-    return members
+    if not path_exists(workspace):
+        return []
+    return [
+        rel
+        for f in files(workspace)
+        if not is_cruft_member(rel := f.relative_to(workspace).as_posix())
+    ]
 
 
 def _resolve_member_path(workspace: Path, rel: str) -> Path | None:
     p = workspace / rel
-    return p if p.is_file() else None
+    return p if regular_file(p) else None
 
 
 def _head(path: Path, n: int) -> bytes:
     try:
-        with path.open("rb") as fh:
-            return fh.read(n)
+        return read_prefix(path, n)
     except OSError:
         return b""
-
-
-def _digest_member(path: Path, sidecar: Path | None = None) -> str:
-    """sha256 of a member's bytes (streamed, so a large asset never loads whole), or '' on error.
-
-    Content identity: byte-identical copies of a file (the same patch shipped in several folders)
-    share a digest, so the report graph can fold them into one node; a same-named file with different
-    bytes gets a different digest and stays a distinct node (a different version, not a copy). A
-    folded AppleDouble ``sidecar`` (resource fork + Finder info) is part of the file, so it is hashed
-    too: two same-named files with one data fork but different resource forks are not copies."""
-    h = hashlib.sha256()
-    try:
-        for part in (path, sidecar):
-            if part is None:
-                continue
-            if part is sidecar:
-                h.update(b"\0appledouble\0")
-            with part.open("rb") as fh:
-                while chunk := fh.read(1 << 20):
-                    h.update(chunk)
-    except OSError:
-        return ""
-    return h.hexdigest()
 
 
 def _sidecar_fork(member: str, present: set[str]) -> str | None:
@@ -244,6 +219,7 @@ def build_run_graph(
     kb: IntakeReport,
     workspace: str | Path | None = None,
     *,
+    analysis: AnalysisTools,
     node_budget: int | None = None,
     network_budget: int | None = None,
 ) -> RunGraph:
@@ -264,7 +240,7 @@ def build_run_graph(
     ws = Path(workspace) if workspace is not None else None
     # When the workspace holds a single ``*.unpacked`` tree (the unpack tool's output), descend so
     # member ids match the entry-point tool's relative paths.
-    scan_root = _unpacked_root(ws) if ws is not None else None
+    scan_root = _unpacked_root(ws) if ws is not None and path_exists(ws) else ws
 
     members = _member_paths(scan_root) if scan_root is not None else []
     # Collapse OPAQUE dependency subtrees (a bundled runtime/installer/vendored libs) to ONE node
@@ -336,12 +312,6 @@ def build_run_graph(
         entry_node.important = True
 
     # --- seed nodes for every member (so reads/contains can target them) ---
-    # function-level: the static-tools package self-registers every tool on import, and one of
-    # those imports this package back — a module-level import here is a cycle.
-    from autopsy.readers.hyperstudio import looks_like_hyperstudio_stack
-    from autopsy.static.tools.amiga import hunk_kind
-    from autopsy.static.tools.director_cast import looks_like_director_container
-
     for m in members:
         node = graph.upsert(m, _role_for_member(m), label=Path(m).name)
         if m in sidecar_of:
@@ -364,10 +334,10 @@ def build_run_graph(
                 # the Mach-O magic says it is the bundle's executable. And a Director movie named
                 # without ``.dir`` (``3:1_Book``) is found by its RIFX codec / Finder type.
                 if node.role is NodeRole.DATA and (
-                    hunk_kind(mp) == "executable"
-                    or looks_like_hyperstudio_stack(str(mp))
+                    analysis.formats.hunk_kind(mp) == "executable"
+                    or analysis.formats.hyperstudio_stack(str(mp))
                     or macho_kind(_head(mp, 8))
-                    or looks_like_director_container(str(mp))
+                    or analysis.formats.director_container(str(mp))
                 ):
                     node.role = NodeRole.BINARY
                     node.important = True
@@ -467,7 +437,7 @@ def build_run_graph(
             # and sound is most of a disc's graph-build time. Its references come only from its
             # structural fields: text chunks + the data references/HREF samples ``qt_behavior``
             # parsed. Its resource fork is skipped with it (``qt_behavior`` reads a fork ``moov``).
-            if media_container_of(mpath):
+            if media_container_of(mpath, analysis):
                 sblob = "\n".join([*media_text_chunks(mpath), *media_urls.get(m, [])])
                 if sblob:
                     _add_reads_edges(graph, m, sblob, reads_index)
@@ -602,16 +572,3 @@ def _tree_member_prefix(dest: object, scan_root: Path | None) -> str | None:
     if d.is_relative_to(scan_root):
         return d.relative_to(scan_root).as_posix()
     return None
-
-
-def _unpacked_root(workspace: Path | None) -> Path | None:
-    """Prefer a single ``*.unpacked/`` subtree (the unpack tool's output) as the member root.
-
-    Mirrors ``entry_point._workspace_root`` so member ids line up with the entry-point path.
-    """
-    if workspace is None or not workspace.exists():
-        return workspace
-    unpacked = sorted(p for p in workspace.glob("*.unpacked") if p.is_dir())
-    if unpacked:
-        return unpacked[0]
-    return workspace

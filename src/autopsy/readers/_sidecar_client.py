@@ -29,6 +29,7 @@ from pathlib import Path
 # This module is the deep-read transport SEAM (async, tar-returning) — the sibling of
 # static.tools._sidecar_http (sync, JSON). It is a sanctioned httpx owner (SEAMS + the ruff ban).
 import httpx  # noqa: TID251
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 _log = logging.getLogger(__name__)
 
@@ -38,6 +39,16 @@ _log = logging.getLogger(__name__)
 # ValueError, which every reader's existing degrade-to-flagged-note guard absorbs. Generous:
 # real decompile targets are tens of MB; anything bigger needs a higher AUTOPSY_SIDECAR_MAX_BYTES.
 _MAX_XFER_BYTES = int(os.environ.get("AUTOPSY_SIDECAR_MAX_BYTES", str(512 * 1024 * 1024)))
+
+
+class _SidecarMeta(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    version: str = ""
+    log: str = ""
+    status: str = ""
+    jdeps: str = ""
+    authored: list[dict[str, str]] = []
 
 
 @dataclass(frozen=True)
@@ -78,7 +89,37 @@ def _safe_extract(tar: tarfile.TarFile, member: tarfile.TarInfo, outdir: Path) -
     if src is None:
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(src.read())
+    with src, dest.open("wb") as output:
+        shutil.copyfileobj(src, output)
+
+
+def _check_response_tar(tar: tarfile.TarFile) -> dict:
+    from autopsy.static.tools.unpack import _caps
+
+    unpack_bytes, max_entries = _caps(None)
+    max_bytes = min(unpack_bytes, _MAX_XFER_BYTES)
+    total = 0
+    meta: dict = {}
+    # Iterate headers directly: getmembers() buffers every header before checking the count.
+    for count, member in enumerate(tar, start=1):
+        if count > max_entries:
+            raise ValueError(f"side-car tar entry count exceeds {max_entries}")
+        if member.size < 0:
+            raise ValueError("side-car tar contains a negative member size")
+        if member.isfile():
+            total += member.size
+            if total > max_bytes:
+                raise ValueError(f"side-car tar uncompressed size exceeds {max_bytes} bytes")
+        if member.name == "_meta.json":
+            if not member.isfile() or (src := tar.extractfile(member)) is None:
+                raise ValueError("side-car _meta.json must be a regular file")
+            with src:
+                try:
+                    parsed = _SidecarMeta.model_validate_json(src.read())
+                except ValidationError as exc:
+                    raise ValueError("invalid side-car _meta.json") from exc
+            meta = parsed.model_dump(exclude_unset=True)
+    return meta
 
 
 async def decompile(
@@ -95,7 +136,8 @@ async def decompile(
     server folded into the tar's ``_meta.json``. Raises ``httpx.HTTPError`` on transport failure — the
     reader's existing degrade-to-flagged-note guard turns that into a note, never a crash."""
     outdir = Path(outdir)
-    shutil.rmtree(outdir, ignore_errors=True)
+    if outdir.exists():
+        shutil.rmtree(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     tp = Path(target)
     # A DIRECTORY target (unity's bundle root) is uploaded as a tar the server expands; a single file
@@ -147,21 +189,14 @@ async def decompile(
                 raise ValueError(
                     f"side-car response for {tp.name} exceeds the {_MAX_XFER_BYTES}-byte cap"
                 )
-    version = resp_headers.get("X-Sidecar-Version", "")
-    status = resp_headers.get("X-Sidecar-Status", "")
-    log = ""
-    meta: dict = {}
-    with tarfile.open(fileobj=io.BytesIO(bytes(buf)), mode="r") as tar:
-        for member in tar.getmembers():
-            if member.name == "_meta.json" and member.isfile():
-                extracted = tar.extractfile(member)
-                if extracted is not None:
-                    meta = json.loads(extracted.read().decode("utf-8", "replace"))
-                    version = meta.get("version", version)
-                    log = meta.get("log", log)
-                    status = meta.get("status", status)
-                continue
-            _safe_extract(tar, member, outdir)
+    with tarfile.open(fileobj=io.BytesIO(buf), mode="r") as tar:
+        meta = _check_response_tar(tar)
+        for member in tar:
+            if member.name != "_meta.json":
+                _safe_extract(tar, member, outdir)
+    version = meta.get("version", resp_headers.get("X-Sidecar-Version", ""))
+    status = meta.get("status", resp_headers.get("X-Sidecar-Status", ""))
+    log = meta.get("log", "")
     _log.info("side-car %s decompiled %s -> %s (%s)", runtime, tp.name, outdir, status)
     return SidecarResult(outdir, version=version, log=log, status=status, meta=meta)
 

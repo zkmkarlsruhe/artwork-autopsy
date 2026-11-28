@@ -16,6 +16,7 @@ from autopsy.ai.understand import (
     render_understand_md,
     template_understand_doc,
 )
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.behavior import build_behavior_map
 from autopsy.domain.behavior_map import (
     BehaviorMap,
@@ -181,7 +182,7 @@ def _lifted(tmp_path: Path) -> tuple[IntakeReport, BehaviorMap]:
             source_tool="pefile",
         )
     )
-    kb.run_graph = build_run_graph(kb, ws)
+    kb.run_graph = build_run_graph(kb, ws, analysis=STATIC_ANALYSIS)
     project(kb)  # populate layers/runtime/verdict so the lift has canonical inputs
     kb.behavior_map = build_behavior_map(kb)  # ride on the kb, as the pipeline does
     return kb, kb.behavior_map

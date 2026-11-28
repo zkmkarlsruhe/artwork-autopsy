@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.graph.build import build_run_graph
 from autopsy.domain.model import IntakeReport, SourceInfo
 from autopsy.domain.runtime_graph import EdgeRelation
@@ -290,7 +291,7 @@ def test_data_reference_edges_carry_the_field_as_provenance(tmp_path: Path) -> N
     assert score is not None
     kb = IntakeReport(job_id="j", source=SourceInfo(key="local", filename="work.zip"))
     kb.findings.extend(_score_findings(str(target), score))
-    graph = build_run_graph(kb, tmp_path / "work.zip.unpacked")
+    graph = build_run_graph(kb, tmp_path / "work.zip.unpacked", analysis=STATIC_ANALYSIS)
     edges = [e for e in graph.edges if e.src == "Files/SHARED.DIR" and e.dst == "Files/284_A.DIR"]
     assert edges and edges[0].relation is EdgeRelation.NAVIGATES
     assert 'field member "nodes"' in (edges[0].evidence or "")
@@ -555,7 +556,7 @@ def test_cast_library_under_a_movie_name_is_a_reads_edge(tmp_path: Path) -> None
     kb.findings.extend(_score_findings(str(target), score))
     ref = next(f for f in kb.findings if f.detail.get("via") == "data-reference")
     assert ref.detail["reads"] == ["lib.dir"] and ref.detail["navigates"] == ["284_A.DIR"]
-    graph = build_run_graph(kb, tmp_path / "work.zip.unpacked")
+    graph = build_run_graph(kb, tmp_path / "work.zip.unpacked", analysis=STATIC_ANALYSIS)
     rel = {
         e.dst: e.relation
         for e in graph.edges

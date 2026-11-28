@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from autopsy.ai.pydanticai import StubReasoner
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.model import Finding, IntakeReport, Layer, SourceInfo
 from autopsy.domain.pipeline import (
     _deep_read_phase,
@@ -186,7 +187,9 @@ async def test_deep_read_phase_routes_binary_to_deep_reader(tmp_path: Path) -> N
     kb.run_graph = graph
     (tmp_path / "play.exe").write_bytes(b"MZ\x90\x00")
 
-    added = await _deep_read_phase(kb, tmp_path, deep_reader=NullDeepReader())
+    added = await _deep_read_phase(
+        kb, tmp_path, deep_reader=NullDeepReader(), analysis=STATIC_ANALYSIS
+    )
     assert added >= 1  # the flagged note re-entered the KB
     assert node.deep_read is True
     assert any(f.kind == "re-deep-read" for f in kb.findings)
@@ -228,9 +231,9 @@ async def test_director_cast_routes_to_deep_reader(tmp_path: Path) -> None:
 
     kb = _kb()
     (tmp_path / "front.dir").write_bytes(b"RIFX\x00\x00\x00\x10MV93imap\x00\x00\x00\x00")
-    kb.run_graph = build_run_graph(kb, tmp_path)
+    kb.run_graph = build_run_graph(kb, tmp_path, analysis=STATIC_ANALYSIS)
     reader = _RecordingDeepReader()
-    await _deep_read_phase(kb, tmp_path, deep_reader=reader)
+    await _deep_read_phase(kb, tmp_path, deep_reader=reader, analysis=STATIC_ANALYSIS)
     assert any(p.endswith("front.dir") for p in reader.seen)  # the cast was deep-read
 
 
@@ -269,6 +272,7 @@ async def test_investigate_failure_does_not_abort_pipeline(tmp_path: Path) -> No
         storage=storage,
         deep_reader=None,
         limits=Limits(member_cap=2000),
+        analysis=STATIC_ANALYSIS,
     )
 
     # The pipeline finished (did NOT raise) and returned an accumulated KB; the failure was traced
@@ -315,7 +319,7 @@ async def test_deep_read_records_a_reader_that_answers_nothing(tmp_path: Path) -
     kb.run_graph = RunGraph(nodes=[GraphNode(id="app.exe", role=NodeRole.ENTRY, important=True)])
     (tmp_path / "app.exe").write_bytes(b"MZ\x00\x00")
 
-    await _deep_read_phase(kb, tmp_path, deep_reader=MuteReader())
+    await _deep_read_phase(kb, tmp_path, deep_reader=MuteReader(), analysis=STATIC_ANALYSIS)
 
     gap = [t for t in kb.phase_trace if "COVERAGE GAP" in t]
     assert gap, kb.phase_trace

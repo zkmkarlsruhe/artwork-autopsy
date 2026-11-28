@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.graph import build_run_graph
 from autopsy.domain.model import (
     Authority,
@@ -337,7 +338,7 @@ def test_graph_collapses_vendored_runtime_to_one_node(tmp_path: Path) -> None:
     for i in range(5):
         (mrj / f"demo{i}.jar").write_bytes(b"PK\x03\x04 runtime")
 
-    graph = build_run_graph(_kb(entry="app/launcher.jar"), tmp_path)
+    graph = build_run_graph(_kb(entry="app/launcher.jar"), tmp_path, analysis=STATIC_ANALYSIS)
     ids = {n.id for n in graph.nodes}
     # the 5 MRJ files are NOT nodes; the runtime root IS one opaque node
     assert not any("Applets/demo" in i for i in ids)
@@ -358,7 +359,9 @@ def test_graph_node_budget_caps_member_seeding(tmp_path: Path) -> None:
         (d / f"page{i:03d}.html").write_text("<html>x</html>")
     (unpacked / "entry.html").write_text("<html>entry</html>")
 
-    graph = build_run_graph(_kb(entry="entry.html"), tmp_path, node_budget=10)
+    graph = build_run_graph(
+        _kb(entry="entry.html"), tmp_path, node_budget=10, analysis=STATIC_ANALYSIS
+    )
     member_nodes = [n for n in graph.nodes if n.id.startswith("content/") or n.id == "entry.html"]
     assert len(member_nodes) <= 10
     assert "entry.html" in {n.id for n in graph.nodes}  # entry always kept
@@ -406,11 +409,11 @@ async def test_scope_phase_specialist_verdict_promotes_ambiguous_tree(tmp_path: 
             )
         ]
     )
-    await _scope_phase(kb, ws, reasoner=reasoner)
+    await _scope_phase(kb, ws, reasoner=reasoner, analysis=STATIC_ANALYSIS)
 
     rec = [r for r in kb.opaque_subtrees if r.root == "site/_archive"]
     assert rec and rec[0].opaque and rec[0].judged_by == "specialist"
-    graph = build_run_graph(kb, ws)
+    graph = build_run_graph(kb, ws, analysis=STATIC_ANALYSIS)
     assert not any(n.id.startswith("site/_archive/") for n in graph.nodes)  # collapsed
     assert "site/index.html" in {n.id for n in graph.nodes}  # artwork kept
 
@@ -421,7 +424,7 @@ async def test_scope_phase_no_llm_falls_back_to_deterministic_auto(tmp_path: Pat
 
     ws = _tree_with_archive(tmp_path)
     kb = _kb(entry="site/index.html")
-    await _scope_phase(kb, ws, reasoner=_FakeReasoner([]))
+    await _scope_phase(kb, ws, reasoner=_FakeReasoner([]), analysis=STATIC_ANALYSIS)
 
     rec = [r for r in kb.opaque_subtrees if r.root == "site/_archive"]
     assert rec and rec[0].opaque is False and rec[0].judged_by == "deterministic"
@@ -564,14 +567,14 @@ async def test_scope_veto_keeps_subtree_referenced_by_entry(tmp_path: Path) -> N
 
     ws = _disc(tmp_path, entry_bytes=b'\x00\x01on startMovie\r  play movie ":Content:SCENE007"\x00')
     kb = _kb(entry="disc/Player")
-    await _scope_phase(kb, ws, reasoner=_say_collapse("disc/Content"))
+    await _scope_phase(kb, ws, reasoner=_say_collapse("disc/Content"), analysis=STATIC_ANALYSIS)
 
     rec = next(r for r in kb.opaque_subtrees if r.root == "disc/Content")
     assert rec.opaque is False and rec.judged_by == "deterministic-veto"
     assert "referenced by name" in rec.reason and "SCENE007" in rec.reason
     assert "specialist judged it opaque" in rec.reason
     assert not any(f.detail.get("opaque_subtree") == "disc/Content" for f in kb.findings)
-    graph = build_run_graph(kb, ws)
+    graph = build_run_graph(kb, ws, analysis=STATIC_ANALYSIS)
     assert "disc/Content/SCENE007" in {n.id for n in graph.nodes}  # not collapsed
 
 
@@ -584,7 +587,7 @@ async def test_scope_veto_reference_from_authored_member_outside(tmp_path: Path)
         b'RIFX\x00\x00\x10\x00MV93 go to movie "Content/SCENE042"'
     )
     kb = _kb(entry="disc/Player")
-    await _scope_phase(kb, ws, reasoner=_say_collapse("disc/Content"))
+    await _scope_phase(kb, ws, reasoner=_say_collapse("disc/Content"), analysis=STATIC_ANALYSIS)
     rec = next(r for r in kb.opaque_subtrees if r.root == "disc/Content")
     assert rec.opaque is False and "SCENE042" in rec.reason
 
@@ -595,7 +598,7 @@ async def test_scope_veto_keeps_subtree_holding_the_authored_content(tmp_path: P
 
     ws = _disc(tmp_path, entry_bytes=b"\x00\x00", movie_magic=True)
     kb = _kb(entry="disc/Player")
-    await _scope_phase(kb, ws, reasoner=_say_collapse("disc/Content"))
+    await _scope_phase(kb, ws, reasoner=_say_collapse("disc/Content"), analysis=STATIC_ANALYSIS)
     rec = next(r for r in kb.opaque_subtrees if r.root == "disc/Content")
     assert rec.opaque is False and "holds 10 of the bundle's 10 authored document(s)" in rec.reason
 
@@ -605,7 +608,7 @@ async def test_scope_veto_keeps_subtree_holding_the_entry(tmp_path: Path) -> Non
 
     ws = _disc(tmp_path, entry_bytes=b"\x00\x00")
     kb = _kb(entry="disc/Content/SCENE000")
-    await _scope_phase(kb, ws, reasoner=_say_collapse("disc/Content"))
+    await _scope_phase(kb, ws, reasoner=_say_collapse("disc/Content"), analysis=STATIC_ANALYSIS)
     rec = next(r for r in kb.opaque_subtrees if r.root == "disc/Content")
     assert rec.opaque is False and "holds the entry point" in rec.reason
 
@@ -620,7 +623,7 @@ async def test_scope_no_veto_without_facts_and_named_runtime_exempt(tmp_path: Pa
     xtras.mkdir()
     (xtras / "NetLingo.x32").write_bytes(b"MZ")
     kb = _kb(entry="disc/Player")
-    await _scope_phase(kb, ws, reasoner=_say_collapse("disc/Content"))
+    await _scope_phase(kb, ws, reasoner=_say_collapse("disc/Content"), analysis=STATIC_ANALYSIS)
     recs = {r.root: r for r in kb.opaque_subtrees}
     assert recs["disc/Content"].opaque and recs["disc/Content"].judged_by == "specialist"
     assert recs["disc/Xtras"].opaque and recs["disc/Xtras"].judged_by == "deterministic"
@@ -670,6 +673,6 @@ async def test_scope_veto_ignores_generated_libs(tmp_path: Path) -> None:
         (vend / f"f{i}.bin").write_bytes(b"\x00")
     (unpacked / "index.html").write_text("<p>no refs</p>")
     kb = _kb(entry="w/index.html")
-    await _scope_phase(kb, tmp_path, reasoner=_say_collapse("w/vendor"))
+    await _scope_phase(kb, tmp_path, reasoner=_say_collapse("w/vendor"), analysis=STATIC_ANALYSIS)
     rec = next(r for r in kb.opaque_subtrees if r.root == "w/vendor")
     assert rec.opaque and rec.judged_by == "specialist"

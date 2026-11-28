@@ -16,6 +16,7 @@ from autopsy.domain.phases._shared import _member_target
 from autopsy.domain.phases.findings import _add_findings
 from autopsy.domain.ports import Reasoner
 from autopsy.domain.scoping import is_generated_file
+from autopsy.domain.workspace import read_prefix
 
 #: Fast-tier classify calls in flight at once (the process-wide LLM throttle's default allowance).
 _QUICK_PASS_CONCURRENCY = 4
@@ -69,7 +70,7 @@ async def _quick_pass_phase(
     skipped_generated = 0
     for rel in text:
         try:
-            sample = Path(_member_target(workspace, rel)).read_bytes()[:4096]
+            sample = read_prefix(_member_target(workspace, rel), 4096)
         except OSError:
             sample = b""
         if is_generated_file(rel, sample):

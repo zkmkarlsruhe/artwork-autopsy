@@ -16,6 +16,7 @@ from pathlib import Path
 
 from autopsy.domain.model import Confidence, Finding, Layer
 from autopsy.domain.own_records import is_own_record
+from autopsy.domain.workspace import directory, files, read_prefix
 from autopsy.textutil import decode_source, mask_personal_contacts
 
 #: Per-extension LINE-comment lead. Lingo/Lua use ``--``; C-family ``//``; scripting ``#``.
@@ -198,7 +199,7 @@ def _harvest_roots(workspace: Path) -> list[Path]:
     """
     roots = [workspace]
     analysis = workspace.parent / "analysis"
-    if analysis.is_dir() and analysis not in roots:
+    if directory(analysis) and analysis not in roots:
         roots.append(analysis)
     return roots
 
@@ -211,14 +212,14 @@ def harvest_artist_hand(workspace: Path, exclude_roots: list[str] | None = None)
     exclude = exclude_roots or []
     findings: list[Finding] = []
     seen: set[str] = set()
-    files = sorted(
+    candidates = sorted(
         f
         for root in _harvest_roots(workspace)
-        for f in root.rglob("*")
-        if f.is_file() and f.suffix.lower() in _SOURCE_EXTS and not is_own_record(f)
+        for f in files(root)
+        if f.suffix.lower() in _SOURCE_EXTS and not is_own_record(f)
     )
     scanned = 0
-    for f in files:
+    for f in candidates:
         if scanned >= _MAX_FILES or len(findings) >= _MAX_NOTES:
             break
         # Relative to whichever root the file came from: a decompiled file lives under the sibling
@@ -229,7 +230,7 @@ def harvest_artist_hand(workspace: Path, exclude_roots: list[str] | None = None)
         if any(rel == r or f"/{r}/" in f"/{rel}" or rel.startswith(r + "/") for r in exclude):
             continue
         try:
-            text = decode_source(f.read_bytes()[:_MAX_BYTES])
+            text = decode_source(read_prefix(f, _MAX_BYTES))
         except OSError:
             continue
         scanned += 1

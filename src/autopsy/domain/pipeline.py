@@ -1,7 +1,6 @@
 """The structural loop — run-graph-driven targeted analysis (STRUCTURAL_LOOP.md + DESIGN §3).
 
-PURE domain logic: imports the model, the ports, the graph builder, and the static registry — NO
-framework. It builds a RUN GRAPH of the artwork first, then reads deeply only the important nodes
+Domain logic uses the model, the ports, the graph builder, and the read-only workspace. It builds a RUN GRAPH of the artwork first, then reads deeply only the important nodes
 (marc's "build a run diagram, then read the most important files").
 
 The shape (STRUCTURAL_LOOP.md + agentic-investigation-design.md):
@@ -33,8 +32,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-# Importing the tools package triggers auto-registration of every static tool (charter plugin model).
-import autopsy.static.tools  # noqa: F401  (side-effect import: self-registers tools)
+from autopsy.domain.analysis_ports import AnalysisTools
 from autopsy.domain.behavior import build_behavior_map
 from autopsy.domain.graph import deep_read_targets, project, remark_reachability
 from autopsy.domain.model import (
@@ -77,9 +75,13 @@ from autopsy.domain.phases.causal import (
 from autopsy.domain.phases.codesem import (
     _SOURCE_EXTS,  # noqa: F401  (re-exported)
     _code_semantics_phase,
-    _routes_to_deep_reader,
+    _routes_to_deep_reader,  # noqa: F401 (re-exported)
 )
-from autopsy.domain.phases.deepread import _deep_read_phase, _no_interaction_found
+from autopsy.domain.phases.deepread import (
+    _deep_read_phase,
+    _no_interaction_found,
+    unread_decompile_targets,
+)
 from autopsy.domain.phases.dispatch import (
     RuntimeDispatcher,
     _dispatch_phase,
@@ -106,7 +108,7 @@ from autopsy.domain.phases.gates import (
     settle_representatives,
     unrecorded_representatives,
 )
-from autopsy.domain.phases.graph import _build_graph_phase
+from autopsy.domain.phases.graph import rebuild_graph, record_graph_coverage
 from autopsy.domain.phases.orient import _orient_phase, orient_keep_members
 from autopsy.domain.phases.quickpass import (
     _quick_pass_phase,
@@ -145,7 +147,7 @@ from autopsy.domain.preflight import preflight
 from autopsy.domain.runbook import build_runbook
 from autopsy.domain.runtime_graph import NodeRole
 from autopsy.domain.scoping import BundleVerdict
-from autopsy.domain.url_hygiene import endpoint_template
+from autopsy.domain.workspace import directory, resolved_path
 
 # ---------------------------------------------------------------------------
 # Orchestrator-local knobs (the analyst session loop; see run_pipeline)
@@ -216,7 +218,7 @@ def _evidence_workspace(workspace: Path, reports_dir: str | None) -> Workspace:
     on a drive — see ``reason._analysis_root``). On a local-storage layout the reports dir nests
     INSIDE the workspace; the duplicate root is skipped (the jail covers it either way).
     """
-    ws = workspace.resolve()
+    ws = resolved_path(workspace)
     # Descend into the single ``*.unpacked/`` subtree exactly like ``build_run_graph`` (``_unpacked_root``)
     # so the analyst's node ids (workspace-relative) MATCH the deterministic graph's member ids. Without
     # this, the cartographer overlay builds a disconnected shadow graph (ids prefixed ``<bundle>.unpacked/``)
@@ -225,10 +227,10 @@ def _evidence_workspace(workspace: Path, reports_dir: str | None) -> Workspace:
     member_root = _unpacked_root(ws) or ws
     roots = [WorkspaceRoot(label="unpacked", path=str(member_root))]
     if reports_dir:
-        rp = Path(reports_dir).resolve()
+        rp = resolved_path(Path(reports_dir))
         # analysis is a sibling of the .unpacked tree — add it as its own root (it is no longer covered
         # by the descended member root, so the jail must include it explicitly for decompiled output).
-        if rp.is_dir() and rp != member_root and not rp.is_relative_to(member_root):
+        if directory(rp) and rp != member_root and not rp.is_relative_to(member_root):
             roots.append(WorkspaceRoot(label="analysis", path=str(rp)))
     return Workspace(roots=roots)
 
@@ -290,28 +292,19 @@ async def _deep_read_loop(ctx: PhaseCtx) -> None:
     runaway backstop only. Generic: no per-format gating.
     """
     kb, workspace, limits = ctx.kb, ctx.workspace, ctx.limits
-    _build_graph_phase(
-        kb, workspace, node_budget=limits.node_budget, network_budget=limits.network_budget
-    )
+    rebuild_graph(ctx)
     prev_fp = kb.fingerprint()
     rnd = 0
     while True:
         ctx.check_cancel()  # cooperative stop between fixpoint rounds
         rnd += 1
-        await _deep_read_phase(kb, workspace, deep_reader=ctx.deep_reader, limits=limits)
-        _build_graph_phase(
-            kb, workspace, node_budget=limits.node_budget, network_budget=limits.network_budget
+        await _deep_read_phase(
+            kb, workspace, analysis=ctx.analysis, deep_reader=ctx.deep_reader, limits=limits
         )
+        rebuild_graph(ctx)
         new_fp = kb.fingerprint()
         targets_left = deep_read_targets(kb.run_graph)
-        unread_casts = [
-            n
-            for n in kb.run_graph.nodes
-            if not n.deep_read
-            and n.role is not NodeRole.NETWORK
-            and not n.id.startswith("__")
-            and _routes_to_deep_reader(n.id, n.role)
-        ]
+        unread_casts = unread_decompile_targets(kb)
         force = bool(unread_casts) and _no_interaction_found(kb)
         if not targets_left and not force and kb_unchanged(prev_fp, new_fp):
             kb.phase_trace.append(f"deep-read: converged after {rnd} round(s)")
@@ -334,10 +327,10 @@ async def _causal(ctx: PhaseCtx) -> None:
 async def _identity_clues(ctx: PhaseCtx) -> None:
     """One ``identity-clues`` finding: the names, titles, © lines and dates the carrier holds
     (deterministic, after the deep reads so their extracted text is in the KB)."""
-    from autopsy.static.tools.identity_clues import identity_clues
-
     ctx.kb.findings[:] = [f for f in ctx.kb.findings if f.kind != "identity-clues"]
-    clue = await asyncio.to_thread(identity_clues, ctx.kb, _unpacked_root(ctx.workspace))
+    clue = await asyncio.to_thread(
+        ctx.analysis.identity_clues, ctx.kb, _unpacked_root(ctx.workspace)
+    )
     if clue is not None:
         _add_findings(ctx.kb, [clue], phase="identity-clues")
 
@@ -423,9 +416,7 @@ async def _investigate_loop(ctx: PhaseCtx) -> None:
         kb.phase_trace.append(report.note or f"investigate: session {session} — {added} finding(s)")
         # The session's extraction tools (unpack/deep_read) may have grown the tree; re-graph +
         # re-project so its endpoints/components reach the manifest layers + behavior map.
-        _build_graph_phase(
-            kb, workspace, node_budget=limits.node_budget, network_budget=limits.network_budget
-        )
+        rebuild_graph(ctx)
         project(kb)
         # the analyst loop is the only phase that runs for hours — flush after every session
         ctx.checkpoint()
@@ -1176,6 +1167,7 @@ async def run_pipeline(
     storage: Storage,
     deep_reader: DeepReader | None = None,
     dispatcher: RuntimeDispatcher | None = None,
+    analysis: AnalysisTools,
     limits: Limits | None = None,
     host: SessionHost | None = None,
     confirmed: bool = False,
@@ -1224,6 +1216,7 @@ async def run_pipeline(
         job,
         kb,
         storage,
+        analysis=analysis,
         member_cap=limits.member_cap,
         static_workers=_static_workers(limits.static_workers),
         unpack_bytes=limits.unpack_bytes,
@@ -1293,7 +1286,7 @@ async def run_pipeline(
     # SCOPING — resolve OPAQUE dependency subtrees (the scoping specialist judges; the deterministic
     # detector is the fallback) BEFORE the graph is built, so a bundled runtime never explodes it.
     # The resolved-opaque members are dropped from quick-pass + dispatch too (not artwork logic).
-    await _scope_phase(kb, workspace, reasoner=reasoner, cancel=host.cancelled)
+    await _scope_phase(kb, workspace, analysis=analysis, reasoner=reasoner, cancel=host.cancelled)
     opaque_roots = [r.root for r in kb.opaque_subtrees if r.opaque]
     if opaque_roots:
         # ANCHOR-AWARE collapse (design note §3/§5): drop the commodity BULK, but NEVER the artwork's
@@ -1320,6 +1313,7 @@ async def run_pipeline(
         storage=storage,
         deep_reader=deep_reader,
         dispatcher=dispatcher,
+        analysis=analysis,
         confirmed=confirmed,
         job=job,
         members=members,
@@ -1369,40 +1363,7 @@ async def run_pipeline(
     else:
         kb.status = JobStatus.DONE_PARTIAL
         kb.phase_trace.append("done-partial: open questions remain (see unknowns/flags)")
-    # Coverage ledger — an AUDITABLE partial (prior art: forensics/Coverity report analyzed-vs-skipped
-    # so a partial is never a silent truncation). What did this run cover?
-    opaque = [r for r in kb.opaque_subtrees if r.opaque]
-    collapsed = sum(r.member_count for r in opaque)
-    # Surface the network-node cap here (no silent truncation): the graph bounds NETWORK nodes to
-    # network_budget, but the network LAYER still records every mined endpoint — so a delta means the
-    # graph was trimmed to its most-referenced endpoints while the findings kept them all.
-    graphed_net = sum(1 for n in kb.run_graph.nodes if n.role is NodeRole.NETWORK)
-    all_endpoints = len(kb.layers.network.endpoints)
-    cap_note = ""
-    if all_endpoints > graphed_net:
-        n_clusters = len({endpoint_template(e.url) for e in kb.layers.network.endpoints})
-        cap_note = (
-            f"; network graph capped to {graphed_net} most-referenced of {all_endpoints} "
-            f"endpoint(s) in {n_clusters} host+path-pattern cluster(s), one representative per "
-            "cluster first (all kept in the network layer/findings)"
-        )
-    folded = len(kb.run_graph.member_aliases())
-    fold_note = (
-        f"; {folded} AppleDouble sidecar(s) folded into their data fork's node" if folded else ""
-    )
-    ungraphed = kb.run_graph.ungraphed
-    budget_note = (
-        f"; node budget left {sum(ungraphed.values())} member(s) not graphed (by kind: "
-        + ", ".join(f"{k} {v}" for k, v in sorted(ungraphed.items(), key=lambda kv: -kv[1])[:10])
-        + ")"
-        if ungraphed
-        else ""
-    )
-    kb.phase_trace.append(
-        f"coverage: {len(kb.run_graph.nodes)} graph node(s), {len(kb.findings)} finding(s); "
-        f"{len(opaque)} opaque dependency subtree(s) collapsed ({collapsed} member(s) not graphed)"
-        f"{fold_note}{budget_note}; status={kb.status.value}{cap_note}"
-    )
+    record_graph_coverage(kb)
     return kb
 
 

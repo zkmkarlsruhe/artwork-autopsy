@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.model import IntakeReport
 from autopsy.domain.phases.static import _tool_applies
 from autopsy.static.registry import REGISTRY
@@ -118,10 +119,14 @@ def test_extensionless_movie_reaches_the_quicktime_tools_by_atom_magic(tmp_path:
     movie = _split_movie(tmp_path, "2_Scene", _MDAT_TO_EOF, _moov(b"cvid"))
     for name in ("quicktime", "qt_behavior"):
         spec = REGISTRY.get(name)
-        assert _tool_applies(str(movie), spec.handles_ext, spec.handles_magic), name
+        assert _tool_applies(
+            str(movie), spec.handles_ext, spec.handles_magic, analysis=STATIC_ANALYSIS
+        ), name
     other = tmp_path / "notes"
     other.write_bytes(b"plain text, not an atom stream")
-    assert not _tool_applies(str(other), spec.handles_ext, spec.handles_magic)
+    assert not _tool_applies(
+        str(other), spec.handles_ext, spec.handles_magic, analysis=STATIC_ANALYSIS
+    )
 
 
 @pytest.mark.skipif(
@@ -314,7 +319,11 @@ def test_empty_data_fork_movie_routes_by_finder_type(
     for name in ("quicktime", "qt_behavior"):
         spec = REGISTRY.get(name)
         assert _tool_applies(
-            str(movie), spec.handles_ext, spec.handles_magic, spec.handles_finder_type
+            str(movie),
+            spec.handles_ext,
+            spec.handles_magic,
+            spec.handles_finder_type,
+            analysis=STATIC_ANALYSIS,
         ), name
     findings = quicktime(str(movie), empty_kb)
     assert any(f.detail.get("codecs") == ["rpza"] for f in findings)
@@ -326,7 +335,11 @@ def test_empty_data_fork_movie_routes_by_finder_type(
         _appledouble(_fork((b"PICT", 128, b"\x00" * 8)), b"PICTttxt")
     )
     assert not _tool_applies(
-        str(other), spec.handles_ext, spec.handles_magic, spec.handles_finder_type
+        str(other),
+        spec.handles_ext,
+        spec.handles_magic,
+        spec.handles_finder_type,
+        analysis=STATIC_ANALYSIS,
     )
 
 

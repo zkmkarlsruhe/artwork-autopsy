@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from autopsy.domain.analysis_ports import AnalysisTools
+
 if TYPE_CHECKING:
     from autopsy.domain.model import IntakeReport, Job
     from autopsy.domain.phases.dispatch import RuntimeDispatcher
@@ -104,6 +106,7 @@ class PhaseCtx:
     #: injected adapters (built at the entry point; a phase uses only the ones it needs)
     reasoner: Reasoner
     storage: Storage
+    analysis: AnalysisTools
     deep_reader: DeepReader | None = None
     dispatcher: RuntimeDispatcher | None = None
     #: STEP-1.5 preflight already confirmed out-of-band (async/store path)

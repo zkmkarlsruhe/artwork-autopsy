@@ -16,6 +16,9 @@ from __future__ import annotations
 import struct
 from pathlib import Path
 
+from autopsy.domain.analysis_ports import AnalysisTools
+from autopsy.domain.workspace import read_prefix, read_ranges
+
 #: Bytes of a file head :func:`media_container` needs (MPEG-TS second sync byte at 188, PICT v2
 #: version opcode after a 512-byte header at 522).
 MEDIA_HEAD_BYTES = 1024
@@ -97,20 +100,16 @@ def media_container(head: bytes, finder_type: str | None = None) -> str:
     return _FINDER_TYPES.get(finder_type or "", "")
 
 
-def media_container_of(path: str | Path) -> str:
+def media_container_of(path: str | Path, analysis: AnalysisTools) -> str:
     """:func:`media_container` of the file at ``path`` — its head + the Finder type of its AppleDouble
     ``._name`` sidecar, or, when ``path`` IS such a sidecar (a deep-read carrier for an empty data
     fork), the Finder type it records itself."""
-    # function-level: the static-tools package imports the domain back on registration.
-    from autopsy.static.tools.mac_resource import appledouble_finder_info, finder_type
-
     try:
-        with open(path, "rb") as fh:
-            head = fh.read(MEDIA_HEAD_BYTES)
+        head = read_prefix(path, MEDIA_HEAD_BYTES)
     except OSError:
         return ""
-    own = appledouble_finder_info(head)[:4].decode("mac_roman")
-    return media_container(head, own or finder_type(str(path)))
+    own = analysis.formats.finder_info(head)[:4].decode("mac_roman")
+    return media_container(head, own or analysis.formats.finder_type(str(path)))
 
 
 #: IFF/RIFF text chunks that carry authored text (name/author/copyright/annotation, RIFF ``INFO``).
@@ -125,8 +124,8 @@ def media_text_chunks(path: str | Path) -> list[str]:
     headers only (never reads the sample payload); ``[]`` for any other file or on a short read."""
     out: list[str] = []
     try:
-        with open(path, "rb") as fh:
-            head = fh.read(12)
+        with read_ranges(path) as read_at:
+            head = read_at(0, 12)
             if head[:4] not in (b"FORM", b"RIFF"):
                 return []
             info = head[:4] == b"RIFF"  # RIFF: little-endian, text in LIST/INFO
@@ -136,15 +135,14 @@ def media_text_chunks(path: str | Path) -> list[str]:
             for _ in range(_MAX_CHUNKS):
                 if off + 8 > end:
                     break
-                fh.seek(off)
-                hdr = fh.read(8)
+                hdr = read_at(off, 8)
                 if len(hdr) < 8:
                     break
                 cid, size = hdr[:4], struct.unpack(order + "I", hdr[4:])[0]
                 if not info and cid in _FORM_TEXT_CHUNKS:
-                    out.append(_text(fh.read(min(size, _MAX_TEXT))))
-                elif info and cid == b"LIST" and size >= 4 and fh.read(4) == b"INFO":
-                    out.extend(_riff_info(fh.read(min(size - 4, _MAX_TEXT))))
+                    out.append(_text(read_at(off + 8, min(size, _MAX_TEXT))))
+                elif info and cid == b"LIST" and size >= 4 and read_at(off + 8, 4) == b"INFO":
+                    out.extend(_riff_info(read_at(off + 12, min(size - 4, _MAX_TEXT))))
                 off += 8 + size + (size & 1)  # chunks are padded to an even length
     except (OSError, struct.error):
         return out

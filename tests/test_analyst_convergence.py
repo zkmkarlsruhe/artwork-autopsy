@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from autopsy.ai.pydanticai import StubReasoner
+from autopsy.composition import STATIC_ANALYSIS
 from autopsy.domain.enums import Authority, Confidence, Layer
 from autopsy.domain.graph import project
 from autopsy.domain.model import (
@@ -160,7 +161,12 @@ async def test_findings_without_endpoint_verdicts_stop_and_ask_once(tmp_path: Pa
     limits = Limits(max_sessions=20, auto_network_cap=10, ask_interval_s=-1)
     analyst, host = _Churner(), _Host()
     kb = await run_pipeline(
-        _stage(storage, "job-r7"), reasoner=analyst, storage=storage, limits=limits, host=host
+        _stage(storage, "job-r7"),
+        reasoner=analyst,
+        storage=storage,
+        limits=limits,
+        host=host,
+        analysis=STATIC_ANALYSIS,
     )
     assert kb.network_scope_required, kb.phase_trace
     # session 1 'complete' with 12 pending → one extra session; it records no verdict → stop
@@ -179,7 +185,12 @@ async def test_findings_without_endpoint_verdicts_stop_and_ask_once(tmp_path: Pa
     analyst, host = _Churner(complete=False), _Host()
     limits = Limits(max_sessions=4, auto_network_cap=10, ask_interval_s=-1)
     await run_pipeline(
-        _stage(storage, "job-r7b"), reasoner=analyst, storage=storage, limits=limits, host=host
+        _stage(storage, "job-r7b"),
+        reasoner=analyst,
+        storage=storage,
+        limits=limits,
+        host=host,
+        analysis=STATIC_ANALYSIS,
     )
     assert analyst.calls == 4
     assert sum(q.startswith("Still investigating") for q in host.questions) == 1, host.questions

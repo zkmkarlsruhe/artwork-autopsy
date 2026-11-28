@@ -34,6 +34,7 @@ async def enrich_tool(
     multipart ``file`` or be referenced by ``source_uri`` (already in storage).
     """
     from autopsy.ai.pydanticai import PydanticAIReasoner
+    from autopsy.composition import STATIC_ANALYSIS
     from autopsy.domain.enrich import enrich
 
     job_id = f"enrich-{uuid.uuid4().hex[:12]}"
@@ -72,5 +73,5 @@ async def enrich_tool(
         context=build_context(context, host_os, runtime, year),
     )
     reasoner = PydanticAIReasoner(settings)
-    proposal = await enrich(job, reasoner=reasoner, storage=storage)
+    proposal = await enrich(job, reasoner=reasoner, storage=storage, registry=STATIC_ANALYSIS)
     return proposal.model_dump(mode="json")

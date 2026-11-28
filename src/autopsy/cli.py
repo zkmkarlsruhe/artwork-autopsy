@@ -199,6 +199,7 @@ async def _analyze(
         storage=storage,
         deep_reader=comp.deep_reader,
         dispatcher=comp.dispatcher,
+        analysis=comp.analysis,
         limits=comp.limits,
         host=host,
     )

@@ -8,9 +8,9 @@ System libraries are NEVER decompiled (the graph distinguishes them by role).
 
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 
+from autopsy.domain.analysis_ports import AnalysisTools
 from autopsy.domain.graph import deep_read_targets
 from autopsy.domain.model import Confidence, ContentCopies, Finding, IntakeReport, Layer
 from autopsy.domain.orchestration.context import cancel_requested
@@ -20,6 +20,7 @@ from autopsy.domain.phases.findings import _add_findings
 from autopsy.domain.phases.static import _run_static_tools
 from autopsy.domain.ports import DeepReader, Limits
 from autopsy.domain.runtime_graph import GraphNode, NodeRole
+from autopsy.domain.workspace import sha256_file
 
 
 def _no_interaction_found(kb: IntakeReport) -> bool:
@@ -39,6 +40,7 @@ async def _deep_read_phase(
     kb: IntakeReport,
     workspace: Path,
     *,
+    analysis: AnalysisTools,
     deep_reader: DeepReader | None = None,
     limits: Limits | None = None,
 ) -> int:
@@ -122,7 +124,7 @@ async def _deep_read_phase(
             binaries_read += 1
         else:
             # text / config / data -> the registered deterministic deep tools (deep_text).
-            added += _run_static_tools(kb, workspace, phase=2, targets=[abspath])
+            added += _run_static_tools(kb, workspace, phase=2, targets=[abspath], analysis=analysis)
         node.deep_read = True
 
     # Unconditional decompile-target pass — carved runtime casts (.dir/.dcr/.dxr/.swf/.jar/.class)
@@ -133,14 +135,7 @@ async def _deep_read_phase(
     # not just the important ranks) so ProjectorRays/FFDec/JADX actually run on them. Cap-bounded.
     casts_read = 0
     if deep_reader is not None:
-        extra = [
-            n
-            for n in kb.run_graph.nodes
-            if not n.deep_read
-            and n.role is not NodeRole.NETWORK
-            and not n.id.startswith("__")
-            and _routes_to_deep_reader(n.id, n.role)
-        ]
+        extra = unread_decompile_targets(kb)
         # Cap DISTINCT contents, not nodes — copies of a movie already read (here or above) cost nothing.
         groups: dict[str, list[tuple[GraphNode, str]]] = {}
         for n in sorted(extra, key=lambda n: (n.role is not NodeRole.ENTRY, n.id)):
@@ -234,8 +229,7 @@ def _dedup_key(node_id: str, carrier: str) -> str | None:
     if Path(node_id).suffix.lower() not in _DECOMPILE_EXTS:
         return None
     try:
-        with open(carrier, "rb") as fh:
-            return hashlib.file_digest(fh, "sha256").hexdigest()
+        return sha256_file(carrier)
     except OSError:
         return None
 
@@ -298,3 +292,14 @@ def _silent_reader_note(reader: str, nodes: list[str]) -> Finding:
         source_tool="deep-read (coverage guard)",
         confidence=Confidence.LOW,
     )
+
+
+def unread_decompile_targets(kb: IntakeReport) -> list[GraphNode]:
+    return [
+        n
+        for n in kb.run_graph.nodes
+        if not n.deep_read
+        and n.role is not NodeRole.NETWORK
+        and not n.id.startswith("__")
+        and _routes_to_deep_reader(n.id, n.role)
+    ]
